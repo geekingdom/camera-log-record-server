@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 改密对话框不保存成功后的口令；关闭、成功和退出均立即清除两个输入值。
+// 改密对话框不保存成功后的口令；关闭、成功和退出均立即清除三个输入值。
 import { ref, watch } from "vue";
 
 const props = defineProps<{
@@ -14,16 +14,20 @@ const emit = defineEmits<{
 }>();
 const currentPassword = ref("");
 const nextPassword = ref("");
+const confirmPassword = ref("");
 
 function clear() {
   currentPassword.value = "";
   nextPassword.value = "";
+  confirmPassword.value = "";
 }
 function close() {
   clear();
   emit("update:open", false);
 }
 async function save() {
+  if (!currentPassword.value || !nextPassword.value || !confirmPassword.value) return;
+  if (nextPassword.value !== confirmPassword.value) return;
   if (await props.changePassword(currentPassword.value, nextPassword.value)) clear();
 }
 watch(
@@ -55,6 +59,12 @@ watch(
           v-model="nextPassword"
           type="password"
           show-password
+          autocomplete="new-password" /></el-form-item
+      ><el-form-item label="确认新密码"
+        ><el-input
+          v-model="confirmPassword"
+          type="password"
+          show-password
           autocomplete="new-password" /></el-form-item></el-form
     ><template #footer
       ><el-button
@@ -65,7 +75,7 @@ watch(
         "
         >退出登录</el-button
       ><el-button v-else @click="close">取消</el-button
-      ><el-button type="primary" :loading="saving" @click="save"
+      ><el-button type="primary" :loading="saving" :disabled="!currentPassword || !nextPassword || !confirmPassword || nextPassword !== confirmPassword" @click="save"
         >保存新密码</el-button
       ></template
     ></el-dialog

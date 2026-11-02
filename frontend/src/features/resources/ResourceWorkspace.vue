@@ -40,9 +40,11 @@ const sortOrder = ref<"asc" | "desc">();
 const deleting = ref(new Set<string>());
 const authenticating = ref(new Set<string>());
 const selected = ref<Resource[]>([]);
+const selectedIds = ref(new Set<string>());
 const batchDeleting = ref(false);
 const selectionGeneration = ref(0);
 const table = ref<{ clearSelection: () => void; toggleRowSelection: (row: Resource, selected?: boolean) => void }>();
+let restoringSelection = false;
 const narrowViewport = ref(false);
 const narrowViewportQuery = window.matchMedia("(max-width: 767px)");
 function syncViewport(event?: MediaQueryListEvent) {
@@ -101,7 +103,7 @@ function load(quiet = false, force = false): Promise<void> {
 }
 function clearSelection(invalidate = false) {
   if (invalidate) selectionGeneration.value += 1;
-  selected.value = []; table.value?.clearSelection();
+  selected.value = []; selectedIds.value = new Set(); table.value?.clearSelection();
 }
 function filter() { clearSelection(true); if (page.value === 1) void load(); else page.value = 1; }
 function changeSort({ prop, order }: { prop: string; order: "ascending" | "descending" | null }) {
@@ -138,7 +140,28 @@ function canAuthenticate(resource?: Resource) {
 }
 function canDelete(resource?: Resource) { return Boolean(resource && !resource.deletedAt && owns(resource) && (expiredOwn(resource) || (props.canWrite && props.canControl))); }
 function canBulkDelete(resource?: Resource) { return Boolean(!batchDeleting.value && canDelete(resource)); }
-function updateSelection(items: Resource[]) { selected.value = items.filter(canBulkDelete); }
+function replaceSelection(items: Resource[]) {
+  const next = items.filter(canBulkDelete);
+  selected.value = next;
+  selectedIds.value = new Set(next.map(resource => resource.id));
+  selectionGeneration.value += 1;
+}
+function sameSelectedIds(ids: Set<string>, items: Resource[]) {
+  return ids.size === items.length && items.every(item => ids.has(item.id));
+}
+function updateSelection(items: Resource[]) {
+  if (restoringSelection) return;
+  const next = items.filter(canBulkDelete);
+  // Element Plus 在替换 data 时可能先发出空选择；这不是用户取消，必须等待
+  // 最新资源对象恢复后再更新，否则自动刷新会丢失批量选择。
+  if (!next.length && selectedIds.value.size) return;
+  replaceSelection(next);
+}
+// select/select-all 是表格复选框（含键盘激活）的明确用户意图；不能以整表
+// pointerdown 推断操作，否则普通点击会污染下一次自动刷新产生的空选择事件。
+function updateExplicitSelection(items: Resource[]) {
+  if (!restoringSelection) replaceSelection(items);
+}
 function canCreateTask(resource: Resource) { return Boolean(props.canCreateTask && !resource.deletedAt); }
 function edit(resource?: Resource) { if (resource && !permitted(resource)) return; selectedResource.value = resource; editorOpen.value = true; }
 function viewCoredumps(resource: Resource) { coredumpResource.value = resource; coredumpOpen.value = true; }
@@ -184,10 +207,39 @@ async function completeBatch(entries: BulkOperationEntry[]) {
   const failed = new Set(entries.filter(entry => entry.status !== "success").map(entry => entry.id));
   await load(false, true);
   selected.value = resources.value.filter(resource => failed.has(resource.id) && canBulkDelete(resource));
+  selectedIds.value = new Set(selected.value.map(resource => resource.id));
   await nextTick();
   table.value?.clearSelection();
   selected.value.forEach(resource => table.value?.toggleRowSelection(resource, true));
 }
+async function reconcileSelection(items: Resource[], invalidate = false) {
+  // 批量删除运行中仍须保留既有选择；canBulkDelete 会因运行态变为 false，
+  // 这里只检查实际删除权限，避免一次普通轮询意外清空已冻结的提交范围。
+  const current = items.filter(resource => selectedIds.value.has(resource.id) && canDelete(resource));
+  if (current.length === selected.value.length && current.every((item, index) => item === selected.value[index])) return;
+  selected.value = current;
+  selectedIds.value = new Set(current.map(resource => resource.id));
+  if (invalidate) selectionGeneration.value += 1;
+  const restoreGeneration = selectionGeneration.value;
+  await nextTick();
+  // 筛选、分页或新的明确选择可在渲染批次之间发生。旧协程只能恢复仍属于
+  // 同一选择代次且 ID 集合未变化的行，不能把旧查询的复选状态写回新页面。
+  if (restoreGeneration !== selectionGeneration.value || !sameSelectedIds(selectedIds.value, current)) return;
+  restoringSelection = true;
+  table.value?.clearSelection();
+  current.forEach(resource => table.value?.toggleRowSelection(resource, true));
+  await nextTick();
+  setTimeout(() => { restoringSelection = false; }, 0);
+}
+watch(resources, items => {
+  void reconcileSelection(items);
+});
+// 权限和有效期由会话刷新异步下发，即使列表数据未换页，也必须立即剔除
+// 失去批量删除资格的资源，避免确认框继续使用已失效的操作范围。
+watch(
+  () => [props.userId, props.isAdmin, props.canWrite, props.canControl, props.permissionsExpired],
+  () => { void reconcileSelection(resources.value, true); },
+);
 watch(page, () => { clearSelection(true); void load(); });
 watch(() => [props.userId, props.isAdmin], ([userId, isAdmin], previous) => {
   if (previous && (userId !== previous[0] || isAdmin !== previous[1])) {
@@ -240,7 +292,7 @@ defineExpose({ reload: load });
       </div>
     </div>
   </div>
-  <el-table ref="table" row-key="id" reserve-selection :data="resources" v-loading="loading" scrollbar-always-on class="data-table resource-table" empty-text="暂无设备资源" @selection-change="updateSelection" @sort-change="changeSort">
+  <el-table ref="table" row-key="id" reserve-selection :data="resources" v-loading="loading" scrollbar-always-on class="data-table resource-table" empty-text="暂无设备资源" @select="updateExplicitSelection" @select-all="updateExplicitSelection" @selection-change="updateSelection" @sort-change="changeSort">
     <el-table-column type="selection" width="48" :selectable="canBulkDelete" />
     <el-table-column label="资源身份" prop="identity" sortable="custom" min-width="250"><template #default="{ row }"><div class="resource-identity"><span class="resource-kind-icon" :class="row.kind === 'HIKVISION_NETWORK' ? 'network' : 'serial'"><component :is="kindIcon(row.kind)" :size="17" /></span><div><strong>{{ row.name }}</strong><div class="resource-type-line"><span>{{ kindLabel(row.kind) }}</span><el-tag v-if="row.deletedAt" type="info" size="small">已删除 · 日志保留</el-tag></div></div></div></template></el-table-column>
     <el-table-column label="网络地址" prop="ip" sortable="custom" min-width="165"><template #default="{ row }"><span class="resource-ip">{{ row.ip }}</span><small class="resource-subtle">{{ row.kind === 'HIKVISION_NETWORK' ? 'HTTP 设备入口' : 'Telnet 串口入口' }}</small></template></el-table-column>

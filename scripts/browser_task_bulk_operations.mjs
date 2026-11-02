@@ -170,8 +170,8 @@ try {
   await admin.context.close();
 
   const member = await newPage(false);
-  assert.equal(await member.page.getByRole("checkbox", { name: "查看全部", exact: true }).isChecked(), false, "普通用户默认只查看本人");
-  assert.ok(!operations.some(item => item.startsWith("other:")), "普通用户查询不应包含其他创建者任务");
+  assert.equal(await member.page.getByRole("checkbox", { name: "查看全部", exact: true }).isChecked(), true, "普通用户默认查看全部可读任务");
+  assert.equal(await row(member.page, "他人任务").count(), 1, "普通用户默认列表应保留服务端授权的其他创建者任务");
   await member.context.close();
   assert.deepEqual(errors, [], `浏览器控制台异常：${errors.join("；")}`);
   console.log(JSON.stringify({ passed: true, operations, deletes, viewports: [1440, 390, 320], consoleErrors: 0 }));

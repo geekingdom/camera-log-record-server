@@ -18,19 +18,30 @@ const failures = computed(() => results.value.filter(item => item.status === "er
 const taskCount = computed(() => props.items.reduce((total, item) => total + (item.taskCount ?? 0), 0));
 const unsettledTaskCount = computed(() => props.items.reduce((total, item) => total + (item.unsettledTaskCount ?? 0), 0));
 const selectedNames = computed(() => props.items.map(item => `“${item.name}”`).join("、"));
+function snapshotStillCurrent(snapshot: Array<Pick<Resource, "id" | "version">>) {
+  return props.items.length === snapshot.length && snapshot.every(item =>
+    props.items.some(current => current.id === item.id && current.version === item.version),
+  );
+}
+function pendingItemStillCurrent(item: Pick<Resource, "id" | "version">) {
+  return props.items.some(current => current.id === item.id && current.version === item.version);
+}
 
 async function removeSelected() {
   if (deleting.value || props.disabled || !props.items.length) return;
   const current = [...props.items];
+  const snapshot = current.map(({ id, version }) => ({ id, version }));
   const currentGeneration = props.selectionGeneration;
   const message = `确认删除 ${current.length} 个设备资源：${selectedNames.value}？关联 ${taskCount.value} 个采集任务，其中 ${unsettledTaskCount.value} 个尚未收束。删除已提交后会停止关联采集，已有日志保留，可继续查询和下载。`;
   if (!await confirmAction(message, "确认批量删除设备资源")) return;
-  if (!mounted || currentGeneration !== props.selectionGeneration) return;
+  if (!mounted || currentGeneration !== props.selectionGeneration || !snapshotStillCurrent(snapshot)) return;
   deleting.value = true;
   emit("processing", true);
   results.value = await runSequentially(current, async (id, version) => {
     await api.deleteResource(id, version);
-  }, { shouldContinue: () => mounted && currentGeneration === props.selectionGeneration });
+  }, { shouldContinue: item =>
+    mounted && currentGeneration === props.selectionGeneration && pendingItemStillCurrent(item),
+  });
   deleting.value = false;
   if (!mounted) return;
   emit("processing", false);

@@ -7,6 +7,7 @@ from typing import Any
 
 _SENSITIVE_ENV = {
     "password": "CAMERA_LOGS_PASSWORD",
+    "confirmpassword": "CAMERA_LOGS_PASSWORD",
     "currentpassword": "CAMERA_LOGS_CURRENT_PASSWORD",
     "newpassword": "CAMERA_LOGS_NEW_PASSWORD",
     "token": "CAMERA_LOGS_TOKEN",

@@ -17,15 +17,15 @@ import { sshTargetLabel } from "./sshTarget";
 
 const loadTaskDiagnostics = () => import("./TaskDiagnostics.vue");
 
-const props = defineProps<{ items: Task[]; loading: boolean; canWrite?: boolean; canControl?: boolean; permissionsExpired?: boolean; userId?: string; isAdmin?: boolean; createdBy?: string; showAll?: boolean; includeDeleted?: boolean; selectionKey?: string }>();
-const emit = defineEmits<{ edit: [Task]; view: [Task]; changed: []; filters: [filters: { createdBy: string; showAll: boolean; includeDeleted: boolean }]; sort: [sort: { sortBy?: string; sortOrder?: "asc" | "desc" }] }>();
+const props = defineProps<{ items: Task[]; loading: boolean; canWrite?: boolean; canControl?: boolean; permissionsExpired?: boolean; userId?: string; isAdmin?: boolean; createdBy?: string; showAll?: boolean; onlyMine?: boolean; includeDeleted?: boolean; selectionKey?: string }>();
+const emit = defineEmits<{ edit: [Task]; view: [Task]; changed: []; filters: [filters: { createdBy: string; showAll: boolean; onlyMine: boolean; includeDeleted: boolean }]; sort: [sort: { sortBy?: string; sortOrder?: "asc" | "desc" }] }>();
 const pendingIds = ref(new Set<string>());
 const diagnosticId = ref<string>();
 const diagnosticsOpen = ref(false);
 const blockedRestartTask = ref<Task>();
 const selected = ref<Task[]>([]), selectedIds = ref(new Set<string>()), applying = ref(false), deleting = ref(false), results = ref<BulkOperationEntry[]>([]), deleteResults = ref<BulkOperationEntry[]>([]);
 const table = ref<{ clearSelection: () => void; toggleRowSelection: (row: Task, selected?: boolean) => void }>();
-let pageGeneration = 0, mounted = true, restoringSelection = false, selectionInteraction = false;
+let pageGeneration = 0, selectionGeneration = 0, mounted = true, restoringSelection = false;
 // 轮询替换任务对象后仍按 ID 选择新快照，不保留打开弹窗时的过期错误。
 const diagnosticTask = computed(() => props.items.find(task => task.id === diagnosticId.value));
 function showDiagnostics(task: Task) {
@@ -60,31 +60,51 @@ function showsAction(task: Task, action: TaskAction) {
 function selectable(task?: Task) { return Boolean(task && !task.deletedAt && !task.resourceDeleted && props.canControl && owns(task)); }
 function batchDeletable(task?: Task) { return Boolean(selectable(task) && props.canWrite && task?.version != null); }
 const deletableSelected = computed(() => selected.value.filter(batchDeletable));
-function clearSelection() { selected.value = []; selectedIds.value = new Set(); table.value?.clearSelection(); }
+function clearSelection() { selectionGeneration += 1; selected.value = []; selectedIds.value = new Set(); table.value?.clearSelection(); }
+function replaceSelection(items: Task[]) {
+  const next = items.filter(selectable);
+  selected.value = next;
+  selectedIds.value = new Set(next.map(item => item.id));
+  selectionGeneration += 1;
+}
+function sameSelectedIds(ids: Set<string>, items: Task[]) {
+  return ids.size === items.length && items.every(item => ids.has(item.id));
+}
 function updateSelection(items: Task[]) {
   if (restoringSelection) return;
   const next = items.filter(selectable);
-  if (!next.length && selectedIds.value.size && !selectionInteraction) return;
-  selected.value = next;
-  selectedIds.value = new Set(selected.value.map(item => item.id));
-  selectionInteraction = false;
+  // 自动替换 data 时 Element Plus 可能先报告空选择；显式 select/select-all
+  // 会直接走 updateExplicitSelection，因此这里不能将刷新过程误判为用户取消。
+  if (!next.length && selectedIds.value.size) return;
+  replaceSelection(next);
 }
-function markSelectionInteraction() { selectionInteraction = true; }
-const pageIds = computed(() => props.items.map(item => item.id).join("\u0000"));
-watch(pageIds, () => { pageGeneration += 1; clearSelection(); });
+function updateExplicitSelection(items: Task[]) {
+  if (!restoringSelection) replaceSelection(items);
+}
+// 自动刷新可替换或删除当前页对象；只有真实查询上下文变化才失效用户选择。下方
+// watcher 会按 ID 绑定最新行版本，删除或失权对象自然不再参与批量操作。
 watch(() => props.selectionKey, () => { pageGeneration += 1; clearSelection(); });
-watch(() => props.items, async items => {
+async function reconcileSelection(items: Task[]) {
   const ids = new Set(selectedIds.value);
   const current = items.filter(item => ids.has(item.id) && selectable(item));
   if (current.length === selected.value.length && current.every((item, index) => item === selected.value[index])) return;
   selected.value = current;
   selectedIds.value = new Set(current.map(item => item.id));
+  const restoreGeneration = selectionGeneration;
   await nextTick();
+  if (restoreGeneration !== selectionGeneration || !sameSelectedIds(selectedIds.value, current)) return;
   restoringSelection = true;
   current.forEach(item => table.value?.toggleRowSelection(item, true));
   await nextTick();
   setTimeout(() => { restoringSelection = false; }, 0);
+}
+watch(() => props.items, items => {
+  void reconcileSelection(items);
 });
+watch(
+  () => [props.userId, props.isAdmin, props.canWrite, props.canControl, props.permissionsExpired],
+  () => { void reconcileSelection(props.items); },
+);
 function applicable(action: TaskAction) { return applicableTaskActions(selected.value, action); }
 function actionLabel(action: TaskAction) { return ({ start: "启动", restart: "重新启动", stop: "停止", pause: "暂停", resume: "继续" } as const)[action]; }
 function openBlockedRestart(task: Task) {
@@ -124,10 +144,16 @@ function deleteSnapshotAllowed(snapshot: Array<Pick<Task, "id" | "version">>) {
   return Boolean(props.canWrite && props.canControl && matchesSelection(snapshot)
     && selected.value.every(batchDeletable));
 }
+function pendingDeletionStillAllowed(item: Pick<Task, "id" | "version">) {
+  return Boolean(props.canWrite && props.canControl && selected.value.some(task =>
+    task.id === item.id && task.version === item.version && batchDeletable(task),
+  ));
+}
 // 确认框开启后仍复核选中快照，防止筛选、轮询或用户改选后删除已确认但已过期的任务集合。
 async function removeSelected() {
   if (deleting.value || applying.value || !deletableSelected.value.length) return;
   const generation = pageGeneration;
+  const selectionRevision = selectionGeneration;
   const selectionSnapshot = selected.value.map(({ id, version }) => ({ id, version }));
   const current = deletableSelected.value.map(({ id, name, version }) => ({ id, name, version }));
   const names = current.map(item => `“${item.name}”`).join("、");
@@ -138,7 +164,8 @@ async function removeSelected() {
   const submitted = await runSequentially(current, async (id, version) => {
     await api.deleteTask(id, version);
   }, {
-    shouldContinue: () => mounted && pageGeneration === generation && deleteSnapshotAllowed(selectionSnapshot),
+    shouldContinue: item => mounted && pageGeneration === generation
+      && selectionGeneration === selectionRevision && pendingDeletionStillAllowed(item),
     onProgress: entries => { deleteResults.value = entries; },
   });
   deleteResults.value = submitted;
@@ -151,7 +178,7 @@ async function removeSelected() {
   selected.value.forEach(item => table.value?.toggleRowSelection(item, true));
   if (submitted.some(item => item.status === "success")) emit("changed");
 }
-function applyFilters(change: Partial<{ createdBy: string; showAll: boolean; includeDeleted: boolean }>) { emit("filters", { createdBy: props.createdBy || "", showAll: Boolean(props.showAll), includeDeleted: Boolean(props.includeDeleted), ...change }); }
+function applyFilters(change: Partial<{ createdBy: string; showAll: boolean; onlyMine: boolean; includeDeleted: boolean }>) { emit("filters", { createdBy: props.createdBy || "", showAll: Boolean(props.showAll), onlyMine: Boolean(props.onlyMine), includeDeleted: Boolean(props.includeDeleted), ...change }); }
 function changeSort({ prop, order }: { prop: string; order: "ascending" | "descending" | null }) {
   emit("sort", { sortBy: order ? prop : undefined, sortOrder: order === "ascending" ? "asc" : order === "descending" ? "desc" : undefined });
 }
@@ -198,7 +225,7 @@ const rows = computed(() => props.items);
 </script>
 
 <template>
-  <div class="table-actions"><CreatorFilter v-if="props.showAll" :model-value="props.createdBy || ''" @change="(value: string) => applyFilters({ createdBy: value })" /><el-checkbox :model-value="Boolean(props.showAll)" @change="(value: boolean | string | number) => applyFilters({ showAll: Boolean(value) })">查看全部</el-checkbox><el-checkbox :model-value="Boolean(props.includeDeleted)" @change="(value: boolean | string | number) => applyFilters({ includeDeleted: Boolean(value) })">包含已删除任务</el-checkbox><el-button v-for="action in taskActions" :key="action" :disabled="!selected.length || applying || deleting" :loading="applying" @click="applySelected(action)">批量{{ actionLabel(action) }} ({{ applicable(action).applicable.length }}/{{ selected.length }})</el-button><el-button type="danger" :icon="Trash2" :disabled="!deletableSelected.length || applying || deleting" :loading="deleting" @click="removeSelected">删除已选 {{ deletableSelected.length ? `(${deletableSelected.length})` : "" }}</el-button></div>
+  <div class="table-actions"><CreatorFilter v-if="props.showAll" :model-value="props.createdBy || ''" @change="(value: string) => applyFilters({ createdBy: value })" /><el-checkbox :model-value="Boolean(props.showAll)" @change="(value: boolean | string | number) => applyFilters({ showAll: Boolean(value), onlyMine: !Boolean(value), createdBy: '' })">查看全部</el-checkbox><el-checkbox :model-value="Boolean(props.onlyMine)" @change="(value: boolean | string | number) => applyFilters({ onlyMine: Boolean(value), showAll: !Boolean(value), createdBy: '' })">仅查看自己</el-checkbox><el-checkbox :model-value="Boolean(props.includeDeleted)" @change="(value: boolean | string | number) => applyFilters({ includeDeleted: Boolean(value) })">包含已删除任务</el-checkbox><el-button v-for="action in taskActions" :key="action" :disabled="!selected.length || applying || deleting" :loading="applying" @click="applySelected(action)">批量{{ actionLabel(action) }} ({{ applicable(action).applicable.length }}/{{ selected.length }})</el-button><el-button type="danger" :icon="Trash2" :disabled="!deletableSelected.length || applying || deleting" :loading="deleting" @click="removeSelected">删除已选 {{ deletableSelected.length ? `(${deletableSelected.length})` : "" }}</el-button></div>
   <div v-if="results.length" class="bulk-operation-result" aria-live="polite"><p>已提交 {{ results.filter(item => item.status === 'success').length }} 项控制请求；失败 {{ results.filter(item => item.status === 'error').length }} 项；跳过 {{ results.filter(item => item.status === 'skipped').length }} 项。</p><ul><li v-for="item in results" :key="item.id">{{ item.name }}：{{ item.status === 'success' ? '已提交控制请求' : item.status === 'error' ? `失败${item.error ? `（${item.error}）` : ''}` : '跳过' }}</li></ul></div>
   <div v-if="deleteResults.length" class="bulk-delete-result" aria-live="polite"><p>已删除 {{ deleteResults.filter(item => item.status === 'success').length }} 项；失败 {{ deleteResults.filter(item => item.status === 'error').length }} 项；未执行 {{ deleteResults.filter(item => item.status === 'skipped').length }} 项。</p><ul><li v-for="item in deleteResults" :key="item.id">{{ item.name }}：{{ item.status === 'success' ? '已删除，日志按保留期保存' : item.status === 'error' ? `删除失败${item.error ? `（${item.error}）` : ''}` : '未执行' }}</li></ul></div>
   <el-table
@@ -208,7 +235,8 @@ const rows = computed(() => props.items);
     :data="rows"
     row-key="id"
     reserve-selection
-    @pointerdown.capture="markSelectionInteraction"
+    @select="updateExplicitSelection"
+    @select-all="updateExplicitSelection"
     @selection-change="updateSelection"
     @sort-change="changeSort"
     class="data-table"

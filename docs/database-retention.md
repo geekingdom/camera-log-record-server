@@ -234,3 +234,9 @@ python scripts/backfill_runtime_event_time.py --apply
 下载元数据复用 `jobs`：每个下载作业保存创建人ID/展示名快照，成功时每个实际写入制品的分卷增加一条 fileId、逻辑小时和首末接收时间摘要及总数，不保存正文、不新增集合。增长与已有冻结files目录同阶，单作业受168小时和20GB下载预算限制；复用jobs现有保留/恢复规则，不能为此对历史jobs增加TTL。普通历史列表只投影前8条摘要和总数，完整明细按用户展开时读取既有作业详情，避免列表批量传输全部目录。
 
 2026-10-30下午写入隔离复用节点心跳文档增加固定大小 `writeAdmission` 判断，不新建集合、不修改历史日志保留期或TTL；每节点覆盖更新。写压诊断和归档生命周期只写受既有保留期约束的服务日志，正常批次不逐条记录。API请求事件仍按既有规则存储；副写失败合并进对应服务访问日志而非重复告警。索引独立执行不改变可重建属性、版本指纹校验与原文权威性。恢复清单仍在文件系统持久化，不能靠Mongo TTL推断物理I/O完成。
+
+### 注册审批（2026-11-03）
+
+`registration_requests` 每次公开注册申请新增一条小型身份与审批状态记录，不保存明文密码；`passwordHash` 仅在 `PENDING` 期间用于批准时创建账户，批准或拒绝在同一事务清除。请求量按公开入口流量线性增长，每来源IP每五分钟最多10次提交尝试；当前没有自动删除审批历史，以保留管理员安全审计关联；容量与保留期调整前必须先确认是否仍需支持拒绝原因、申请人争议和用户名重申追溯，不能对状态字段直接加 TTL。默认管理员列表以 `status,createdAt,id` 倒序分页，全部状态列表以 `createdAt,id` 倒序分页，对应索引 `registration_requests_status_created`、`registration_requests_created`；用户名和显示名称的子串检索不能由普通 B-tree 消除扫描，接口限制 pageSize 至 100。
+
+`username_claims` 每个新建未软删账户或待审批申请至多一条，用 `_id=username` 唯一键在申请、批准、管理员创建和软删释放之间建立事务围栏，防止跨集合写偏差。它不是历史表，无 TTL：账户软删除或申请拒绝才删除本对象 claim；批准将 claim 原子转移至新账户。已批准申请由 `registration_requests_active_username` 部分唯一索引及事务内查询继续阻止公开重申，账号软删除后仍允许管理员直接同名重建。`registration_limits` 是来源地址哈希的五分钟限流桶，只含次数和 `expiresAt`，TTL 十分钟自动删除，不存用户名、密码或请求正文。`scripts/verify_registration_transactions.py` 必须用真实副本集随机库验证八路同名 claim 仅一方提交、异常事务回滚不残留 claim、默认待审批列表 Explain 命中 `registration_requests_status_created`；脚本 finally 删除随机库，不触及业务库。

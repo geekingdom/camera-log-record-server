@@ -200,6 +200,77 @@ def test_deleted_username_can_be_recreated_with_new_identity_without_reviving_ol
     assert duplicate.status_code == 409
 
 
+def test_public_registration_requires_review_and_approval_uses_original_password(client):
+    """公开申请只返回最小回执，批准后才以原始口令创建无需改密的普通用户。"""
+    submitted = client.post("/api/v1/auth/registrations", json={
+        "displayName": "待审批操作员", "username": "pending.operator", "password": "pending-password", "confirmPassword": "pending-password",
+    }, headers=CSRF)
+    assert submitted.status_code == 201, submitted.text
+    receipt = submitted.json()
+    assert set(receipt) == {"id", "status", "createdAt"} and receipt["status"] == "PENDING"
+    assert client.post("/api/v1/auth/login", json={"username": "pending.operator", "password": "pending-password"}, headers=CSRF).status_code == 401
+
+    change_initial_password(client)
+    page = client.get("/api/v1/users/registration-requests?status=PENDING")
+    assert page.status_code == 200 and page.json()["total"] == 1
+    request = page.json()["items"][0]
+    assert "passwordHash" not in request
+    approved = client.post(f"/api/v1/users/registration-requests/{receipt['id']}/review", json={
+        "version": request["version"], "decision": "APPROVE", "scopes": ["tasks:write"], "permissionsExpiresOn": None,
+    }, headers=CSRF)
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "APPROVED"
+    assert client.post("/api/v1/auth/logout", headers=CSRF).status_code == 204
+    login_response = login(client, "pending.operator", "pending-password")
+    assert login_response.status_code == 200
+    assert login_response.json()["user"]["mustChangePassword"] is False
+
+
+def test_rejected_registration_releases_username_but_pending_and_active_claims_conflict(client):
+    """重复申请、管理员直接建号与审批都共享用户名围栏；拒绝后才允许同名重申。"""
+    payload = {"displayName": "申请人", "username": "repeatable.request", "password": "pending-password", "confirmPassword": "pending-password"}
+    first = client.post("/api/v1/auth/registrations", json=payload, headers=CSRF)
+    assert first.status_code == 201
+    assert client.post("/api/v1/auth/registrations", json=payload, headers=CSRF).status_code == 409
+    change_initial_password(client)
+    pending = client.get("/api/v1/users/registration-requests?status=PENDING").json()["items"][0]
+    rejected = client.post(f"/api/v1/users/registration-requests/{first.json()['id']}/review", json={
+        "version": pending["version"], "decision": "REJECT", "reason": "信息不完整",
+    }, headers=CSRF)
+    assert rejected.status_code == 200 and rejected.json()["status"] == "REJECTED"
+    repeated = client.post("/api/v1/auth/registrations", json=payload, headers=CSRF)
+    assert repeated.status_code == 201
+
+
+def test_registration_claim_blocks_direct_administrator_create_and_rejects_stale_review(client):
+    """申请占用的用户名必须同时阻断管理员建号；审批 CAS 不能重复创建账户。"""
+    payload = {"displayName": "围栏申请", "username": "claimed.request", "password": "pending-password", "confirmPassword": "pending-password"}
+    submitted = client.post("/api/v1/auth/registrations", json=payload, headers=CSRF)
+    assert submitted.status_code == 201
+    change_initial_password(client)
+    duplicate_user = client.post("/api/v1/users", json={
+        "displayName": "管理员创建", "username": "claimed.request", "password": "operator-password",
+    }, headers=CSRF)
+    assert duplicate_user.status_code == 409
+    pending = client.get("/api/v1/users/registration-requests?status=PENDING").json()["items"][0]
+    approved = client.post(f"/api/v1/users/registration-requests/{submitted.json()['id']}/review", json={
+        "version": pending["version"], "decision": "APPROVE",
+    }, headers=CSRF)
+    assert approved.status_code == 200
+    repeated_review = client.post(f"/api/v1/users/registration-requests/{submitted.json()['id']}/review", json={
+        "version": pending["version"], "decision": "APPROVE",
+    }, headers=CSRF)
+    assert repeated_review.status_code == 409
+
+    async def only_one_account_and_cleared_hash():
+        account_count = await client.app.state.repo.db.users.count_documents({"username": "claimed.request", "deletedAt": None})
+        registration = await client.app.state.repo.db.registration_requests.find_one({"id": submitted.json()["id"]})
+        return account_count, registration
+
+    account_count, registration = client.portal.call(only_one_account_and_cleared_hash)
+    assert account_count == 1 and registration["passwordHash"] is None
+
+
 def test_delete_user_requires_resource_disposition_and_reuses_resource_lifecycle(client):
     """有活动资源的账户必须显式处置，DELETE 走资源软删除及任务停止语义。"""
     change_initial_password(client)

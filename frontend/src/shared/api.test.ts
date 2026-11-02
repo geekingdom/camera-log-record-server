@@ -73,6 +73,18 @@ describe("设备身份模糊筛选 API", () => {
       new URLSearchParams({ page: "2", pageSize: "20", mine: "true", includeDeleted: "true" }),
     );
   });
+
+  it("任务仅看自己使用服务端 mine 参数，不退化为创建者筛选", async () => {
+    vi.stubGlobal("sessionStorage", { getItem: () => null });
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ items: [], total: 0 })));
+    vi.stubGlobal("fetch", fetch);
+
+    await api.tasks(2, 20, { mine: "true", includeDeleted: "true" });
+
+    expect(new URL(fetch.mock.calls[0][0], "http://localhost").searchParams).toEqual(
+      new URLSearchParams({ page: "2", pageSize: "20", mine: "true", includeDeleted: "true" }),
+    );
+  });
 });
 
 describe("资源共享 API", () => {

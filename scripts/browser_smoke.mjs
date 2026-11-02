@@ -94,7 +94,9 @@ async function loginTemporaryUser(user) {
   const passwordDialog = page.getByRole("dialog", { name: "修改密码", exact: true });
   await passwordDialog.waitFor();
   await passwordDialog.getByLabel("当前密码", { exact: true }).fill(user.initialPassword);
-  await passwordDialog.getByLabel("新密码", { exact: true }).fill(password());
+  const nextPassword = password();
+  await passwordDialog.getByLabel("新密码", { exact: true }).fill(nextPassword);
+  await passwordDialog.getByLabel("确认新密码", { exact: true }).fill(nextPassword);
   await passwordDialog.getByRole("button", { name: "保存新密码", exact: true }).click();
   await page.getByRole("dialog", { name: "确认修改密码", exact: true })
     .getByRole("button", { name: "确认", exact: true }).click();

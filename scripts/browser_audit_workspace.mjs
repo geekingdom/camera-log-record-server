@@ -64,7 +64,9 @@ async function login() {
     .then(() => true).catch(() => false);
   if (passwordChangeRequired) {
     await passwordDialog.getByLabel("当前密码", { exact: true }).fill(initialPassword);
-    await passwordDialog.getByLabel("新密码", { exact: true }).fill(randomPassword());
+    const nextPassword = randomPassword();
+    await passwordDialog.getByLabel("新密码", { exact: true }).fill(nextPassword);
+    await passwordDialog.getByLabel("确认新密码", { exact: true }).fill(nextPassword);
     await passwordDialog.getByRole("button", { name: "保存新密码", exact: true }).click();
     await page.getByRole("dialog", { name: "确认修改密码", exact: true })
       .getByRole("button", { name: "确认", exact: true }).click();

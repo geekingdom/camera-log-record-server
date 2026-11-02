@@ -2,6 +2,7 @@
 // 登录面板只保留输入态；认证网络请求和会话副作用由 usePlatformSession 统一处理。
 import { ref } from "vue";
 import { KeyRound, Terminal } from "lucide-vue-next";
+import RegistrationDialog from "./RegistrationDialog.vue";
 
 const props = defineProps<{
   busy: boolean;
@@ -12,6 +13,7 @@ const props = defineProps<{
 }>();
 const username = ref("");
 const password = ref("");
+const registerOpen = ref(false);
 
 async function submit() {
   if (await props.login(username.value, password.value)) password.value = "";
@@ -46,5 +48,7 @@ async function submit() {
         >登录</el-button
       >
     </form>
+    <el-button text type="primary" :disabled="restoring" @click="registerOpen = true">注册申请</el-button>
+    <RegistrationDialog v-model:open="registerOpen" />
   </section>
 </template>

@@ -294,6 +294,20 @@ class Repository:
             name="tokens_active_user_expiry",
         )
         await self.db.users.create_index("id", unique=True)
+        # 用户名围栏在公开申请、审批和管理员直接建号之间形成同一事务冲突点，避免跨集合写偏差。
+        await self.db.username_claims.create_index("claimedAt", name="username_claims_claimed_at")
+        await self.db.registration_requests.create_index("id", unique=True)
+        await self.db.registration_requests.create_index(
+            [("status", 1), ("createdAt", -1), ("id", -1)], name="registration_requests_status_created",
+        )
+        await self.db.registration_requests.create_index(
+            [("createdAt", -1), ("id", -1)], name="registration_requests_created",
+        )
+        await self.db.registration_requests.create_index(
+            "username", unique=True, name="registration_requests_active_username",
+            partialFilterExpression={"status": {"$in": ["PENDING", "APPROVED"]}},
+        )
+        await self.db.registration_limits.create_index("expiresAt", expireAfterSeconds=0)
         # 软删除用户保留审计、创建人和旧令牌归属；用户名只在活动账号中唯一，
         # 新建同名账号必须使用新 ID，不能让旧授权或共享关系复活。
         user_indexes = await self.db.users.index_information()

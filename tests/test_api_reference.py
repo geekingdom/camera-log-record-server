@@ -279,6 +279,9 @@ def test_reference_documents_actual_session_and_download_authentication_paths(cl
 
     login = operations["POST /api/v1/auth/login"]
     assert login["permission"] == "无需预先认证（仍受平台来源IP策略约束）"
+    registration = operations["POST /api/v1/auth/registrations"]
+    assert registration["permission"] == login["permission"]
+    assert registration["title"] == "提交注册申请"
     assert login["headers"] == {"X-Requested-With": "XMLHttpRequest", "Content-Type": "application/json"}
 
     me = operations["GET /api/v1/auth/me"]

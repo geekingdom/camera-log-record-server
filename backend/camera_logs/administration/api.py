@@ -9,6 +9,7 @@ from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Gauge, generate_latest
 from pydantic import BaseModel, Field
 
+from camera_logs.administration.event_actor_filter import actor_or_ip_clause
 from camera_logs.administration.event_presenter import audit_event_summary_clause
 from camera_logs.administration.event_queries import (
     event_cursor_page,
@@ -101,6 +102,7 @@ def install_admin_routes(app):
         action: str | None = Query(default=None, max_length=128, description='按审计操作类型筛选，例如 create_task 或 control:PAUSED。'), level: Annotated[EventLevel | None, Query(description='按事件级别筛选：DEBUG 调试、INFO 信息、WARNING 警告、ERROR 错误。')] = None,
         summary: str | None = Query(default=None, max_length=128, description='按审计或运行事件的中文摘要字面子串筛选，也兼容输入内部操作或事件代码。'),
         outcome: Annotated[EventOutcome | None, Query(description='按处理结果筛选：PENDING 待处理、SUCCEEDED 成功、FAILED 失败、CANCELLED 取消、UNKNOWN 结果未知。')] = None, request_id: str | None = Query(default=None, alias="requestId", max_length=128, description='按平台分配的请求追踪编号筛选审计或请求记录。'),
+        actor_or_ip: str | None = Query(default=None, alias="actorOrIp", max_length=128, description='按操作者显示名称、登录用户名、主体ID或来源IP的字面子串筛选，不区分英文大小写；包含已删除账号的历史记录，空文本不筛选。'),
         actor_id: str | None = Query(default=None, alias="actor", max_length=128, description='按执行该审计操作的平台用户标识筛选。'),
         task_id: str | None = Query(default=None, alias="taskId", max_length=128, description='只查询关联此采集任务 ID 的事件，ID 由任务列表返回。'),
         start: str | None = Query(default=None, max_length=64, description='事件时间下界，包含该时刻；如 2026-10-19T12:00:00，无时区按北京时间解释。须与 end 同时提供，范围大于零且不超过 31 天。'),
@@ -112,6 +114,8 @@ def install_admin_routes(app):
         query = {key: value for key, value in {
             "action": action, "actor": actor_id, "targetId": task_id, "level": level, "outcome": outcome, "requestId": request_id,
         }.items() if value}
+        if actor_or_ip and actor_or_ip.strip():
+            query = {"$and": [query, await actor_or_ip_clause(db, actor_or_ip)]}
         if summary:
             query = {"$and": [query, audit_event_summary_clause(summary)]}
         if stamp := _utc_range(start, end):
@@ -161,12 +165,15 @@ def install_admin_routes(app):
                              method: str | None = Query(default=None, max_length=16, description='按 HTTP 请求方法筛选请求记录。'), route: str | None = Query(default=None, max_length=256, description='按 API 路由模板筛选请求记录。'),
                              status: int | None = Query(default=None, ge=100, le=599, description='按 HTTP 响应状态码筛选请求记录。'), level: Annotated[EventLevel | None, Query(description='按事件级别筛选：DEBUG 调试、INFO 信息、WARNING 警告、ERROR 错误。')] = None,
                              outcome: Annotated[EventOutcome | None, Query(description='按处理结果筛选：PENDING 待处理、SUCCEEDED 成功、FAILED 失败、CANCELLED 取消、UNKNOWN 结果未知。')] = None, request_id: str | None = Query(default=None, alias="requestId", max_length=128, description='按平台分配的请求追踪编号筛选审计或请求记录。'),
+                             actor_or_ip: str | None = Query(default=None, alias="actorOrIp", max_length=128, description='按操作者显示名称、登录用户名、主体ID或来源IP的字面子串筛选，不区分英文大小写；包含已删除账号的历史记录，空文本不筛选。'),
                              client_ip: str | None = Query(default=None, alias="clientIp", max_length=64, description='按实际访问平台的调用方来源 IP 筛选请求记录。'), task_id: str | None = Query(default=None, alias="taskId", max_length=128, description='只查询关联此采集任务 ID 的事件，ID 由任务列表返回。'),
                              start: str | None = Query(default=None, max_length=64, description='事件时间下界，包含该时刻；如 2026-10-19T12:00:00，无时区按北京时间解释。须与 end 同时提供，范围大于零且不超过 31 天。'), end: str | None = Query(default=None, max_length=64, description='事件时间上界，不包含该时刻；如 2026-10-20T12:00:00，无时区按北京时间解释。须与 start 同时提供，范围大于零且不超过 31 天。')):
         """查询失败或写请求的无正文访问事件，供管理员关联 API 排障信息。"""
         authorize(user, "admin")
         query = {key: value for key, value in {"method": method, "route": route, "httpStatus": status,
                  "level": level, "outcome": outcome, "requestId": request_id, "clientIp": client_ip, "taskId": task_id}.items() if value is not None}
+        if actor_or_ip and actor_or_ip.strip():
+            query = {"$and": [query, await actor_or_ip_clause(request.app.state.repo.db, actor_or_ip)]}
         if stamp := _utc_range(start, end): query["createdAt"] = stamp
         if cursor is not None:
             if page != 1:

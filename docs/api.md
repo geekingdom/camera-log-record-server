@@ -302,6 +302,8 @@ GET /api/v1/runtime-events?taskId=task-example&nodeId=node-a&summary=%E9%87%87%E
 GET /api/v1/request-events?method=POST&route=%2Fapi%2Fv1%2Ftasks&status=202&requestId=request-example&taskId=task-example
 ```
 
+`audit-events` 和 `request-events` 同时支持 `actorOrIp`：按操作者显示名称、登录用户名、历史主体 ID 或来源 IP 作不区分大小写的字面子串查询，包含已删除账户；空白不筛选。与其它条件取交集，筛选先于分页和统计。名称按当前保留的用户目录解析；匹配超过 1000 个账户时返回 422，需缩小关键词。原 `actor` 和 `clientIp` 参数继续兼容。任意子串不承诺 B-tree 索引加速，建议同时限定事件时间范围。
+
 `audit-events` 可按 `summary`（中文事件摘要，兼容输入操作代码）、`actor`、`taskId`（审计目标）、`level`、`outcome`、`requestId` 和时间范围筛选。旧 `action` 参数保留为内部操作代码精确筛选，页面不再要求用户输入它；`runtime-events` 可按 `taskId`、`nodeId`、`summary`（中文事件摘要，兼容输入事件代码）、`object`（资源、任务、节点或核心转储文件的名称、IP 或标识）、`level`、`outcome`、`requestId` 和时间范围筛选。旧 `type` 参数保留为内部事件类型精确筛选，页面不再要求用户输入它。`request-events` 可按 `method`、`route`、`status`（HTTP 状态）、`level`、`outcome`、`requestId`、`clientIp`、`taskId` 和时间范围筛选。
 
 三类接口支持可选游标分页：`cursor=`表示首屏，后续传入上页的`nextCursor`，并保持相同筛选与时间范围。响应为`items`、`pageSize`、`hasMore`、`nextCursor`及`total`；默认`total:null`，仅`includeTotal=true`额外统计匹配条件的精确总数。默认读取至多`pageSize+1`条匹配记录判断下一页，不执行深层skip或精确count；低选择性派生条件仍可能扫描较多候选。游标绑定集合、筛选和时间兼容模式，错误或跨条件游标返回422，不能与`page>1`同时使用。未传cursor的旧page/pageSize调用保持不变。游标不提供跨请求快照；新增事件需刷新首屏，TTL删除的记录不会补回。
@@ -494,3 +496,11 @@ Content-Type: application/json
 实时订阅首帧合同不变；节点没有新帧时最多等待1秒，有帧立即唤醒，断开仍取消在途请求。每轮重新验证用户/令牌、IP权限和任务状态，撤销在后续轮次关闭订阅，不跨请求缓存授权。设备重启与会话重建时客户端应携带最后已接收游标重订阅；正常任务停止/删除的1000关闭应停止自动重试。
 
 节点响应新增运行时校验的 `writeAdmission`：`blocked` 表示写入压力是否阻止新任务，`scope` 区分NODE整体判断与SESSION少数慢会话告警，`reason` 给出原因，`limitMs` 是做出结论时的配置阈值。计数仅在诊断充分时出现。`writeLatencyMs` 保留最慢会话的真实最大P99/未完成年龄；少数会话异常但其它会话成功写入且执行器和缓冲有余量时，可告警而继续接入。配置阈值变化或旧Worker缺字段时使用保守规则。各字段、枚举与空值说明以站内从实际模型生成的接口表为准。
+
+## 公开注册申请与审批
+
+登录页注册只提交申请，不创建可用会话。`POST /api/v1/auth/registrations` 接收 `displayName`、`username`、`password`、`confirmPassword`；成功返回 201 和待审批申请标识。与公司 OA 中文名/拼音格式一致的文字仅作填写提示，不接入或校验 OA 身份。密码遵循现有账号密码规则，只保存哈希；非拒绝的同名申请或未删除的同名账户阻止重复申请。拒绝后可重新申请。
+
+管理员和超级管理员在账户管理中分页筛选申请，或使用 `GET /api/v1/users/registration-requests`。支持状态、综合查询、用户名、显示名称及申请时间筛选。`POST /api/v1/users/registration-requests/{identifier}/review` 携带当前 `version` 和 `APPROVE`/`REJECT` 决定；过期版本及重复审批返回 409。批准只创建普通用户，`scopes` 省略或为空时使用固定基础权限；可另行指定额外权限与 `permissionsExpiresOn`。批准账户使用申请时密码，首次登录无需再修改默认密码。批量操作逐项提交，部分失败按项核对，不把结果未知当作未执行后自动重试。实际字段、限制和返回合同以站内动态 OpenAPI 文档为准。
+
+采集任务 `GET /api/v1/tasks?mine=true` 使用当前认证身份筛选本人创建或主设备资源显式共享给本人的任务；与指定创建人条件取交集，不接受客户端指定“本人”身份。页面默认全部，切换“仅查看自己”会重置页码与多选；后台自动刷新保留仍可操作的当前页选择，并使用最新对象版本执行批量操作。

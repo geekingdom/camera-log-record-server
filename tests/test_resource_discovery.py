@@ -71,6 +71,29 @@ def test_resources_mine_filter_includes_owned_and_shared_resources(resource_clie
     assert archived.json()["total"] == 3
 
 
+def test_tasks_mine_filter_includes_created_and_explicitly_shared_resource_tasks(resource_client):
+    """任务仅看自己以当前身份匹配创建者或主资源显式共享，不能由客户端指定其他用户。"""
+    repo = resource_client.app.state.repo
+    resource_client.portal.call(repo.db.resources.insert_many, [
+        {"id": "mine-task-resource", "createdBy": "other", "sharedUserIds": ["bootstrap"], "deletedAt": None},
+        {"id": "private-task-resource", "createdBy": "other", "sharedUserIds": [], "deletedAt": None},
+    ])
+    resource_client.portal.call(repo.db.tasks.insert_many, [
+        {"id": "mine-created-task", "name": "我创建的任务", "createdBy": "bootstrap", "resourceId": "private-task-resource", "status": "STOPPED", "deletedAt": None},
+        {"id": "mine-shared-task", "name": "共享资源任务", "createdBy": "other", "resourceId": "mine-task-resource", "status": "STOPPED", "deletedAt": None},
+        {"id": "other-private-task", "name": "私有诱饵任务", "createdBy": "other", "resourceId": "private-task-resource", "status": "STOPPED", "deletedAt": None},
+        {"id": "mine-deleted-task", "name": "已删除我的任务", "createdBy": "bootstrap", "resourceId": "private-task-resource", "status": "STOPPED", "deletedAt": "2026-11-02T00:00:00Z"},
+    ])
+
+    current = resource_client.get("/api/v1/tasks", params={"mine": "true"})
+    assert current.status_code == 200
+    assert {item["id"] for item in current.json()["items"]} == {"mine-created-task", "mine-shared-task"}
+
+    archived = resource_client.get("/api/v1/tasks", params={"mine": "true", "includeDeleted": "true", "createdBy": "bootstrap"})
+    assert archived.status_code == 200
+    assert {item["id"] for item in archived.json()["items"]} == {"mine-created-task", "mine-deleted-task"}
+
+
 def test_user_bound_service_token_sees_all_tasks_in_shared_resource(resource_client):
     repo = resource_client.app.state.repo
     resource_client.portal.call(repo.db.resources.insert_one, {"id": "shared", "name": "共享资源"})

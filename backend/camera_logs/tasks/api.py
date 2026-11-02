@@ -76,7 +76,8 @@ def install_task_routes(app, repo, listing):
     @app.get("/api/v1/tasks")
     async def tasks(user: User, page: int = Query(1, ge=1, description='从 1 开始的分页页码。'), pageSize: int = Query(20, ge=1, le=100, description='每页返回的记录数，受接口允许的最大值限制。'),
                     status: Annotated[str | None, Query(description='按采集任务的实际状态精确筛选，例如 COLLECTING（采集中）、PAUSED（已暂停）、STOPPED（已停止）或 BLOCKED（等待隔离处理）；省略不过滤。')] = None, search: Annotated[str | None, Query(description='按资源名称、地址、型号、序列号或软件版本进行综合检索。')] = None,
-                    resourceId: Annotated[str | None, Query(description='按所属设备资源标识筛选采集任务或日志任务选择结果。')] = None, createdBy: Annotated[str | None, Query(description='按资源、任务或模板的创建用户标识筛选。')] = None,
+                    resourceId: Annotated[str | None, Query(description='按所属设备资源标识筛选采集任务或日志任务选择结果。')] = None, createdBy: Annotated[str | None, Query(description='按资源、任务或模板的创建用户标识筛选；与mine同时传递时取交集。')] = None,
+                    mine: Annotated[bool, Query(description='是否仅返回当前认证用户创建，或其主资源已显式共享给该用户的任务；服务端只使用当前身份，不能指定其他用户。')] = False,
                     includeDeleted: Annotated[bool, Query(description='是否包含软删除的采集任务；默认 false。true 同时返回未删除和已删除任务，历史日志仍按保留期保存。')] = False,
                     sortBy: str | None = Query(None, max_length=32, description='列表排序字段，须与sortOrder同时指定；在全部筛选结果排序后分页，相同值以稳定ID排序。省略恢复创建时间倒序。'), sortOrder: str | None = Query(None, max_length=4, description='排序方向：asc升序或desc降序；与sortBy同时指定。')):
         authorize(user, "tasks:read")
@@ -87,6 +88,13 @@ def install_task_routes(app, repo, listing):
             conditions.append({"$or": [{"resourceId": resourceId}, {"serialServerResourceId": resourceId}]})
         if createdBy:
             conditions.append({"createdBy": createdBy})
+        if mine:
+            # 共享资格只沿主资源传播，与任务操作授权保持一致；串口服务器资源不能
+            # 因被共享而扩大其它设备任务的可见筛选范围。
+            shared_resources = [resource["id"] async for resource in repo().db.resources.find(
+                {"deletedAt": None, "sharedUserIds": user["id"]}, {"id": 1},
+            )]
+            conditions.append({"$or": [{"createdBy": user["id"]}, {"resourceId": {"$in": shared_resources}}]})
         if search:
             import re
             conditions.append({"$or": [{key: {"$regex": re.escape(search), "$options": "i"}} for key in ("name", "ip")]})

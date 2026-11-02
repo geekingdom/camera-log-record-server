@@ -112,6 +112,17 @@ def _mapping() -> dict[str, dict[str, Any]]:
     summary = obj("用户摘要。", {"id": field("string", "用户标识。"), "username": field("string", "登录名。"), "displayName": field("string", "展示名。")}, ("id", "username", "displayName"))
     add("GET", ("/api/v1/users/creators", "/api/v1/users/share-targets"), json(page(summary)))
     add("GET", ("/api/v1/users/permissions",), json(obj("可授权权限。", {"scopes": array("权限枚举。", obj("权限项。", {"value": field("string", "权限值。"), "label": field("string", "中文名称。"), "fixed": field("boolean", "是否所有有效账户始终拥有的固定基础权限；不受额外权限有效期控制。")}, ("value", "label", "fixed")))}, ("scopes",))))
+    registration = obj("管理员可见的注册审批申请，不含密码或密码哈希。", {
+        "id": field("string", "申请 ID。"), "status": field("string", "PENDING、APPROVED 或 REJECTED。"),
+        "displayName": field("string", "申请展示名称。"), "username": field("string", "规范化登录用户名。"),
+        "createdAt": field("string", "服务器收到申请时间。"), "updatedAt": field("string", "最近状态变更时间。"),
+        "version": field("integer", "审批乐观锁版本。"), "reviewedAt": field("string", "最终审批时间；待审批为 null。", nullable=True),
+        "reviewedBy": field("string", "审批管理员 ID；待审批为 null。", nullable=True), "reason": field("string", "审批说明。", nullable=True),
+        "permissionsExpiresOn": field("string", "额外权限截止日期；null 表示长期有效。", nullable=True), "scopes": array("批准授予的附加权限。", field("string", "权限标识。")),
+    }, ("id", "status", "displayName", "username", "createdAt", "updatedAt", "version", "reviewedAt", "reviewedBy", "reason", "permissionsExpiresOn", "scopes"))
+    add("POST", ("/api/v1/auth/registrations",), json(obj("公开注册提交回执。", {"id": field("string", "申请 ID。"), "status": field("string", "固定 PENDING。"), "createdAt": field("string", "提交时间。")}, ("id", "status", "createdAt")), PUBLIC + [(409, "用户名已有账户或未拒绝申请。"), (429, "公开申请过于频繁。")]))
+    add("GET", ("/api/v1/users/registration-requests",), json(page(registration)))
+    add("POST", ("/api/v1/users/registration-requests/{identifier}/review",), json(registration, MUTATE))
     add("GET", ("/api/v1/tasks",), json(page(TASK))); add("POST", ("/api/v1/tasks",), json(TASK, MUTATE))
     add("GET", ("/api/v1/tasks/{task_id}",), json(TASK, NOT_FOUND)); add("PATCH", ("/api/v1/tasks/{task_id}",), json(TASK, MUTATE + [(404, "任务不存在。")]))
     add("DELETE", ("/api/v1/tasks/{task_id}",), json(TASK, MUTATE + [(404, "任务不存在。")], ["成功码为 202；deletionState 表示连接回收状态，日志与归档仍按保留期可读。"] ))

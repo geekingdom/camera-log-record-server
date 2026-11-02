@@ -290,6 +290,9 @@ try {
     .getByLabel("新密码", { exact: true })
     .fill("new-password-123");
   await passwordDialog
+    .getByLabel("确认新密码", { exact: true })
+    .fill("new-password-123");
+  await passwordDialog
     .getByRole("button", { name: "保存新密码", exact: true })
     .click();
   await page

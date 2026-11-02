@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from camera_logs.administration.event_actor_filter import actor_or_ip_clause
 from camera_logs.administration.event_queries import event_page, runtime_event_page
 from camera_logs.common.config import Settings
 from pymongo import AsyncMongoClient
@@ -72,6 +73,19 @@ async def main() -> None:
               "主从引导尝试不能按成功事件返回")
         check(success["total"] == 2 and {item["action"] for item in success["items"]} == {
             "slave-ssh-service-ready", "slave-ssh-connected"}, "主从成功筛选混入了尚未确认或失败动作")
+        # 目录解析使用真实 Mongo，验证历史已删除身份及字面子串在聚合分页前生效。
+        await db.users.insert_one({"id": "actor-history", "username": "zhangsan", "displayName": "张三",
+                                   "deletedAt": stamp})
+        for collection in ("audit", "request_events"):
+            await db[collection].insert_one({"id": "actor-filter", "actor": "actor-history",
+                                            "clientIp": "192.0.2.7", "createdAt": stamp})
+            for keyword in ("张三", "ZHANGSAN", "actor-history", "192.0.2.7"):
+                clause = await actor_or_ip_clause(db, keyword)
+                matched = await event_page(db, collection, clause, 1, 1)
+                check(matched["total"] == 1 and matched["items"][0]["id"] == "actor-filter",
+                      f"{collection} 操作者/来源IP筛选未在分页前生效")
+            literal = await event_page(db, collection, await actor_or_ip_clause(db, ".*"), 1, 1)
+            check(literal["total"] == 0, "操作者筛选把字面文本当作正则执行")
         print("事件聚合验证通过：随机数据库已完成派生筛选、分页和优先级检查")
     finally:
         await client.drop_database(database_name)

@@ -76,6 +76,7 @@ export interface CursorEventPage<T> {
 }
 
 export interface QueryFilters {
+  actorOrIp?: string;
   action?: string;
   actor?: string;
   taskId?: string;

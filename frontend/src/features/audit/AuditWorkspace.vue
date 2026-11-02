@@ -26,13 +26,12 @@ const detailOpen = ref(false);
 const dateRange = ref<[Date, Date]>([new Date(Date.now() - 24 * 60 * 60 * 1000), new Date()]);
 const primary = ref("");
 const taskId = ref("");
-const actor = ref("");
+const actorOrIp = ref("");
 const nodeId = ref("");
 const object = ref("");
 const level = ref<EventLevel>();
 const outcome = ref<EventOutcome>();
 const requestId = ref("");
-const clientIp = ref("");
 const route = ref("");
 const status = ref("");
 let generation = 0;
@@ -48,13 +47,13 @@ const filters = computed<QueryFilters>(() => {
     level: level.value, requestId: requestId.value.trim(),
   };
   if (activeTab.value === "audit") return {
-    ...shared, summary: primary.value.trim(), actor: actor.value.trim(), taskId: taskId.value.trim(), outcome: outcome.value,
+    ...shared, summary: primary.value.trim(), actorOrIp: actorOrIp.value.trim(), taskId: taskId.value.trim(), outcome: outcome.value,
   };
   if (activeTab.value === "runtime") return {
     ...shared, summary: primary.value.trim(), object: object.value.trim(), taskId: taskId.value.trim(), nodeId: nodeId.value.trim(), outcome: outcome.value,
   };
   return {
-    ...shared, method: primary.value.trim(), taskId: taskId.value.trim(), route: route.value.trim(), status: status.value.trim(), clientIp: clientIp.value.trim(), outcome: outcome.value,
+    ...shared, method: primary.value.trim(), taskId: taskId.value.trim(), route: route.value.trim(), status: status.value.trim(), actorOrIp: actorOrIp.value.trim(), outcome: outcome.value,
   };
 });
 const appliedFilters = ref<QueryFilters>(filters.value);
@@ -140,13 +139,12 @@ function resetFilters() {
   dateRange.value = [new Date(Date.now() - 24 * 60 * 60 * 1000), new Date()];
   primary.value = "";
   taskId.value = "";
-  actor.value = "";
+  actorOrIp.value = "";
   nodeId.value = "";
   object.value = "";
   level.value = undefined;
   outcome.value = undefined;
   requestId.value = "";
-  clientIp.value = "";
   route.value = "";
   status.value = "";
   applyFilters();
@@ -216,12 +214,11 @@ void load();
           <el-select v-model="level" clearable placeholder="级别" aria-label="按级别筛选"><el-option label="信息" value="INFO" /><el-option label="警告" value="WARNING" /><el-option label="错误" value="ERROR" /></el-select>
           <el-select v-model="outcome" clearable placeholder="结果" aria-label="按结果筛选"><el-option label="成功" value="SUCCEEDED" /><el-option label="失败" value="FAILED" /><el-option label="处理中" value="PENDING" /><el-option label="已取消" value="CANCELLED" /><el-option label="未知" value="UNKNOWN" /></el-select>
           <el-input v-model="requestId" placeholder="请求编号" aria-label="按请求编号筛选" @keyup.enter="applyFilters" />
-          <el-input v-if="activeTab === 'audit'" v-model="actor" placeholder="操作者 ID" aria-label="按操作者 ID 筛选" @keyup.enter="applyFilters" />
+          <el-input v-if="activeTab !== 'runtime'" v-model="actorOrIp" placeholder="显示名称、用户名或来源 IP" aria-label="按操作者或来源IP筛选" @keyup.enter="applyFilters"><template #prepend>操作者/来源IP</template></el-input>
           <el-input v-model="taskId" placeholder="任务 ID" aria-label="按任务 ID 筛选" @keyup.enter="applyFilters" />
           <el-input v-if="activeTab === 'runtime'" v-model="nodeId" placeholder="节点 ID" aria-label="按节点 ID 筛选" @keyup.enter="applyFilters" />
           <el-input v-if="activeTab === 'request'" v-model="route" placeholder="路由" aria-label="按路由筛选" @keyup.enter="applyFilters" />
           <el-input v-if="activeTab === 'request'" v-model="status" placeholder="状态码" aria-label="按状态码筛选" @keyup.enter="applyFilters" />
-          <el-input v-if="activeTab === 'request'" v-model="clientIp" placeholder="来源 IP" aria-label="按来源 IP 筛选" @keyup.enter="applyFilters" />
         </div>
         <div class="filter-actions"><el-button :icon="RotateCcw" @click="resetFilters">重置</el-button><el-button type="primary" :icon="Search" :loading="loading" @click="applyFilters">查询</el-button></div>
       </section>

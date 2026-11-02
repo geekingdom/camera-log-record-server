@@ -19,6 +19,11 @@ from camera_logs.common.security import actor, authorize
 from camera_logs.resources.lifecycle import mark_resource_deletion, reconcile_resource_deletion
 from camera_logs.users.models import PERMISSIONS, Login, PasswordChange, PasswordReset, UserCreate, UserPatch
 from camera_logs.users.passwords import hash_password, password_work, verify_password
+from camera_logs.users.registrations import (
+    claim_username,
+    install_registration_routes,
+    release_username_claim,
+)
 from camera_logs.users.roles import FIXED_SCOPES, authorize_user_target, claim_account_manager
 from camera_logs.users.session_mutations import revoke_session, rotate_session
 from camera_logs.users.sessions import (
@@ -60,6 +65,8 @@ def install_user_routes(app):
 
     def repo():
         return app.state.repo
+
+    install_registration_routes(app)
 
     @app.post("/api/v1/auth/login")
     async def login(body: Login, request: Request, response: Response):
@@ -174,6 +181,7 @@ def install_user_routes(app):
         async def commit(session):
             """账户插入与创建审计使用同一会话，重名错误不会产生成功审计。"""
             await claim_account_manager(repo(), user, session=session)
+            await claim_username(repo(), body.username, doc["id"], "ACCOUNT", session=session)
             await repo().db.users.insert_one(doc, session=session)
             return doc
 
@@ -309,6 +317,7 @@ def install_user_routes(app):
             )
             if changed is None:
                 raise HTTPException(409, "账号版本已变化或已删除")
+            await release_username_claim(repo(), changed["username"], changed["id"], session=session)
             return changed
 
         await audited_mutation(repo(), user["id"], "delete_user", identifier, commit)

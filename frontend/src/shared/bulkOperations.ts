@@ -14,7 +14,7 @@ export interface BulkOperationEntry {
 
 export interface BulkOperationOptions {
   onProgress?: (entries: BulkOperationEntry[]) => void;
-  shouldContinue?: () => boolean;
+  shouldContinue?: (item: BulkOperationItem) => boolean;
 }
 
 function errorMessage(error: unknown) {
@@ -33,7 +33,7 @@ export async function runSequentially(
   const entries: BulkOperationEntry[] = [];
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
-    if (options.shouldContinue && !options.shouldContinue()) {
+    if (options.shouldContinue && !options.shouldContinue(item)) {
       for (const skipped of items.slice(index)) entries.push({ id: skipped.id, name: skipped.name, status: "skipped" });
       options.onProgress?.([...entries]);
       break;

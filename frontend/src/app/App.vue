@@ -71,7 +71,10 @@ const {
   stop: stopSession,
 } = usePlatformSession({
   loadInitial: async (sessionUser) => {
-    taskShowAll.value = sessionUser.isAdmin;
+    // 任务列表与资源列表一致，初始显示当前用户有读取权限的全部对象；
+    // “仅查看自己”才显式收窄为本人创建或被共享资源上的任务。
+    taskShowAll.value = true;
+    taskOnlyMine.value = false;
     taskCreatedBy.value = "";
     await Promise.all([
       hasScope("tasks:read") && loadTasks(),
@@ -119,6 +122,7 @@ const {
   taskStatus,
   taskCreatedBy,
   taskShowAll,
+  taskOnlyMine,
   taskIncludeDeleted,
   taskSortBy,
   taskSortOrder,
@@ -234,9 +238,10 @@ function applyTaskFilters() {
   page.value = 1;
   navigation.requestRefresh();
 }
-function applyTaskOwnershipFilters(filters: { createdBy: string; showAll: boolean; includeDeleted: boolean }) {
+function applyTaskOwnershipFilters(filters: { createdBy: string; showAll: boolean; onlyMine: boolean; includeDeleted: boolean }) {
   taskCreatedBy.value = filters.createdBy;
   taskShowAll.value = filters.showAll;
+  taskOnlyMine.value = filters.onlyMine;
   taskIncludeDeleted.value = filters.includeDeleted;
   page.value = 1;
   navigation.requestRefresh();
@@ -403,6 +408,7 @@ onBeforeUnmount(() => {
                 isAdmin: user?.isAdmin,
                 createdBy: taskCreatedBy,
                 showAll: taskShowAll,
+                onlyMine: taskOnlyMine,
                 includeDeleted: taskIncludeDeleted,
                 selectionKey: taskSelectionKey,
               }"

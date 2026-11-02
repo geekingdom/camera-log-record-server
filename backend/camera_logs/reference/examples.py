@@ -100,6 +100,9 @@ def request_example(schema, schemas):
                                 "batchKiB": 512, "flushIntervalMs": 80, "readMiBPerSecond": 75}}
     if name == "CommonCommandPatch":
         return {"version": 1, "description": "查看网络地址与接口状态", "enabled": True}
+    if name == "RegistrationInput":
+        return {"displayName": "集成账号", "username": "integration-user",
+                "password": "Example-password-123!", "confirmPassword": "Example-password-123!"}
     return schema_example(schema, schemas)
 
 

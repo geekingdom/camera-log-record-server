@@ -78,6 +78,7 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
       const body = await response.json();
       message =
         body.message ??
+        (typeof body.detail === "string" ? body.detail : undefined) ??
         body.detail?.message ??
         body.error?.message ??
         body.error ??
@@ -298,7 +299,7 @@ export const api = {
   tasks: (
     page?: number,
     pageSize?: number,
-    filters?: { search?: string; status?: string; resourceId?: string; createdBy?: string; includeDeleted?: string; sortBy?: string; sortOrder?: "asc" | "desc" },
+    filters?: { search?: string; status?: string; resourceId?: string; createdBy?: string; mine?: "true"; includeDeleted?: string; sortBy?: string; sortOrder?: "asc" | "desc" },
   ) => request<Page<Task>>(`/tasks${query(page, pageSize, filters)}`),
   task: (id: string) => request<Task>(`/tasks/${id}`),
   createTask: (

@@ -70,6 +70,9 @@ _OPERATION_TITLES = {
     ('GET', '/health'): '检查API服务健康状态',
     ('GET', '/metrics'): '读取Prometheus监控指标',
     ('GET', '/api/v1/api-reference'): '获取API接口文档目录',
+    ('POST', '/api/v1/auth/registrations'): '提交注册申请',
+    ('GET', '/api/v1/users/registration-requests'): '分页查询注册申请',
+    ('POST', '/api/v1/users/registration-requests/{identifier}/review'): '批准或拒绝注册申请',
     ('GET', '/api/v1/users'): '查询用户列表',
     ('POST', '/api/v1/users'): '创建用户账号',
     ('PATCH', '/api/v1/users/{identifier}'): '修改用户账号',
@@ -146,11 +149,13 @@ def permission(path, method):
     if path == "/api/v1/dashboard":
         return "tasks:read；logs:read决定日志统计可用性，admin决定节点信息可见性"
     if "/auth/" in path:
-        if path.endswith("/login"):
+        if path.endswith(("/login", "/registrations")):
             return "无需预先认证（仍受平台来源IP策略约束）"
         if path.endswith("/logout"):
             return "无需预先认证；携带登录会话Cookie时撤销该会话"
         return "仅Cookie登录会话"
+    if path.startswith("/api/v1/users/registration-requests"):
+        return "有效管理员或超级管理员；批准只创建普通用户并配置附加权限"
     if path == "/api/v1/users/share-targets":
         return "templates:read、resources:create、resources:write 或 admin（满足任一即可）"
     if path == "/api/v1/users/creators":

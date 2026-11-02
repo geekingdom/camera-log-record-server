@@ -112,6 +112,21 @@ describe("useWorkspaceCollections", () => {
     expect(requests).toEqual([expect.objectContaining({ sortBy: "name", sortOrder: "asc" })]);
   });
 
+  it("任务仅查看自己发送 mine 参数而不伪造创建者条件", async () => {
+    const requests: Array<Record<string, string | undefined>> = [];
+    const subject = useWorkspaceCollections({
+      user: ref({ id: "user-a", isAdmin: false }), sessionGeneration: ref(1), can: () => true,
+      api: { tasks: async (_page, _size, filters) => { requests.push(filters ?? {}); return page([]); },
+        templates: async () => page([]), nodes: async () => page([]) }, onError: () => {},
+    });
+
+    subject.taskOnlyMine.value = true;
+    await subject.loadTasks();
+
+    expect(requests[0]).toMatchObject({ mine: "true" });
+    expect(requests[0]?.createdBy).toBeUndefined();
+  });
+
   it("忽略跨会话的模板迟到响应", async () => {
     const user = ref({ id: "user-a", isAdmin: false });
     const sessionGeneration = ref(1);
