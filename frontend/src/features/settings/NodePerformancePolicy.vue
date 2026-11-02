@@ -54,11 +54,11 @@ function reportedAt(value?: string | null) {
         <el-radio-group :key="policy.mode" :model-value="policy.mode" aria-label="采集性能策略模式" @update:model-value="update({ mode: $event as PerformancePolicy['mode'] })">
           <el-radio-button value="AUTO">自动</el-radio-button><el-radio-button value="MANUAL">手动</el-radio-button>
         </el-radio-group>
-        <p class="node-help">{{ policy.mode === "AUTO" ? "自动模式仅在以下资源预算上限内自行调节。" : "手动模式使用以下明确参数，仍受节点 CPU 与内存硬资源限制。" }}</p>
+        <p class="node-help">{{ policy.mode === "AUTO" ? "自动模式仅在以下资源预算上限内自行调节。" : "手动模式使用以下明确参数；写入并发可设为 1 至 1000，内存安全准入仍会生效。" }}</p>
       </el-form-item>
       <div class="node-performance-grid">
         <el-form-item :label="policy.mode === 'AUTO' ? '缓冲预算上限（MiB）' : '缓冲容量（MiB）'"><el-input-number :model-value="policy.bufferMiB" :min="16" :max="4096" :precision="0" controls-position="right" aria-label="日志缓冲容量" @update:model-value="update({ bufferMiB: Number($event) })" /></el-form-item>
-        <el-form-item :label="policy.mode === 'AUTO' ? '写入并发上限' : '写入并发数'"><el-input-number :model-value="policy.writeConcurrency" :min="1" :max="32" :precision="0" controls-position="right" aria-label="写入并发数" @update:model-value="update({ writeConcurrency: Number($event) })" /></el-form-item>
+        <el-form-item :label="policy.mode === 'AUTO' ? '写入并发上限' : '写入并发数'"><el-input-number :model-value="policy.writeConcurrency" :min="1" :max="1000" :precision="0" controls-position="right" aria-label="写入并发数" @update:model-value="update({ writeConcurrency: Number($event) })" /></el-form-item>
         <el-form-item :label="policy.mode === 'AUTO' ? '批量上限（KiB）' : '批量大小（KiB）'"><el-input-number :model-value="policy.batchKiB" :min="16" :max="1024" :precision="0" controls-position="right" aria-label="写入批量大小" @update:model-value="update({ batchKiB: Number($event) })" /></el-form-item>
         <el-form-item :label="policy.mode === 'AUTO' ? '最长批等待上限（ms）' : '最长批等待（ms）'"><el-input-number :model-value="policy.flushIntervalMs" :min="10" :max="200" :precision="0" controls-position="right" aria-label="最长批等待" @update:model-value="update({ flushIntervalMs: Number($event) })" /></el-form-item>
         <el-form-item :label="policy.mode === 'AUTO' ? '后台逻辑读取预算上限（MiB/s）' : '后台逻辑读取预算（MiB/s）'"><el-input-number :model-value="policy.readMiBPerSecond" :min="1" :max="200" :precision="0" controls-position="right" aria-label="后台逻辑读取预算" @update:model-value="update({ readMiBPerSecond: Number($event) })" /></el-form-item>

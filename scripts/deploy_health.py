@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 
@@ -19,10 +20,13 @@ def _run(command: list[str], deadline: float, *, command_timeout: float = 10) ->
         return subprocess.CompletedProcess(command, 124, "", "command timed out")
 
 
-def _compose(project: str, compose_file: Path, env_file: Path, *args: str) -> list[str]:
+def _compose(project: str, compose_files: Path | Sequence[Path], env_file: Path, *args: str) -> list[str]:
     """构造显式环境文件与稳定项目名下的 Compose 调用，避免工作目录泄漏配置。"""
-    return ["docker", "compose", "--env-file", str(env_file), "--project-name", project,
-            "--file", str(compose_file), *args]
+    files = (compose_files,) if isinstance(compose_files, Path) else tuple(compose_files)
+    command = ["docker", "compose", "--env-file", str(env_file), "--project-name", project]
+    for compose_file in files:
+        command.extend(("--file", str(compose_file)))
+    return [*command, *args]
 
 
 def _environment(service: dict, name: str, default: str) -> str:
@@ -110,7 +114,7 @@ def wait_for_health(project: str, compose_file: Path, env_file: Path, timeout: f
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True)
-    parser.add_argument("--compose-file", type=Path, required=True)
+    parser.add_argument("--compose-file", type=Path, required=True, action="append")
     parser.add_argument("--env-file", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=float(os.environ.get("DEPLOY_HEALTH_TIMEOUT", "180")))
     options = parser.parse_args()

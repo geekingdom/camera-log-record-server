@@ -62,14 +62,24 @@ _archive_jobs: deque[BackgroundJob] = deque()
 _index_jobs: deque[BackgroundJob] = deque()
 
 
+def _install_archive_process(progress, directories: dict[str, Path | None]) -> None:
+    """spawn 子进程先接入进度通道，再安装父 Worker 的目录配置快照。"""
+    from camera_logs.logs.work_directories import install_archive_directories
+
+    install_progress(progress)
+    install_archive_directories(directories)
+
+
 def _pool_for_current_process() -> ProcessPoolExecutor:
     """延迟创建唯一压缩进程，避免归档与索引争抢采集写入线程池。"""
     global _pool, _pool_progress
     if _pool is None:
+        from camera_logs.logs.work_directories import archive_directories_snapshot
+
         context = multiprocessing.get_context("spawn")
         _pool_progress = create_progress(context)
-        _pool = ProcessPoolExecutor(max_workers=1, mp_context=context, initializer=install_progress,
-                                    initargs=(_pool_progress,))
+        _pool = ProcessPoolExecutor(max_workers=1, mp_context=context, initializer=_install_archive_process,
+                                    initargs=(_pool_progress, archive_directories_snapshot()))
     return _pool
 
 
@@ -461,7 +471,10 @@ def publish_hour_archive(segments: Iterable[dict], target: Path, background_rate
             old_metadata = json.load(source)
     old_members = list(old_metadata.get("members") or [])
     old_by_name = {str(member["logName"]): member for member in old_members}
-    fd, name = tempfile.mkstemp(prefix=target.name + ".", suffix=".partial", dir=target.parent)
+    from camera_logs.logs.work_directories import archive_directory, publish_archive_file
+    scratch = archive_directory("archive_scratch_root") or target.parent
+    scratch.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=target.name + ".", suffix=".partial", dir=scratch)
     os.close(fd)
     partial = Path(name)
     try:
@@ -518,7 +531,7 @@ def publish_hour_archive(segments: Iterable[dict], target: Path, background_rate
             raise OSError("小时归档成员缺失")
         with partial.open("rb") as handle:
             os.fsync(handle.fileno())
-        os.replace(partial, target)
+        publish_archive_file(partial, target)
         _write_json_atomic(metadata_path, {"formatVersion": 2, "members": members})
         directory = os.open(target.parent, os.O_RDONLY)
         try:

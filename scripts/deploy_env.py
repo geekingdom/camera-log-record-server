@@ -25,6 +25,9 @@ def create_environment(path: Path, component: str = "all") -> None:
         "SESSION_COOKIE_SECURE": "false",
         "DATABASE_NAME": "camera_logs",
         "LOG_ROOT": "data/logs",
+        # 空值由运行时解释为旧目录布局；Docker 入口不会为这些空项创建额外挂载。
+        "ARCHIVE_SCRATCH_ROOT": "", "ARCHIVE_SPOOL_ROOT": "",
+        "DOWNLOAD_TEMP_ROOT": "", "DOWNLOAD_OUTPUT_ROOT": "",
         "NODE_CAPACITY": "100",
         "CLUSTER_CAPACITY": "500",
         "RETENTION_DAYS": "7",
@@ -66,6 +69,10 @@ def create_environment(path: Path, component: str = "all") -> None:
                       MONGO_REPLICA_KEY=base64.b64encode(secrets.token_bytes(384)).decode())
     comments = {
         "HOST_LOG_ROOT": "可改为宿主机绝对路径：/srv/camera-logs/collector；设备日志在data/，运行日志在service-logs/。",
+        "ARCHIVE_SCRATCH_ROOT": "可选归档partial工作目录；留空沿用归档目标目录。Docker必须是Worker主机绝对路径，可用本地快盘。",
+        "ARCHIVE_SPOOL_ROOT": "可选归档spool目录；留空沿用归档目标目录。spool是恢复数据，必须持久且每个Worker独立。",
+        "DOWNLOAD_TEMP_ROOT": "可选下载/搜索准备临时目录；留空使用LOG_ROOT/exports/.tmp，可用Worker本地快盘。",
+        "DOWNLOAD_OUTPUT_ROOT": "可选下载成品目录；留空使用LOG_ROOT/exports，按下载保留期规划且每个Worker独立。",
         "NFS_ROOT": "设备coredump的NFS总目录，必须是宿主机非根绝对路径；Worker容器以相同路径挂载并创建设备IP子目录。",
         "NFS_SERVER_IP": "设备可达的NFS宿主机IP；留空禁用NFS，不安装服务或修改exports。",
         "API_DATA_ROOT": "可改为宿主机绝对路径：/srv/camera-logs/api；不应与采集节点共用。",

@@ -25,14 +25,14 @@ class PerformancePolicy(BaseModel):
 
     mode: str = Field("AUTO", pattern="^(AUTO|MANUAL)$", description='节点性能策略模式；AUTO 在资源预算上限内自适应，MANUAL 使用明确参数。')
     bufferMiB: Annotated[int, Field(strict=True, ge=16, le=4096)] = Field(default=64, description='节点日志写入缓冲预算，单位MiB，整数16至4096，默认64。')
-    writeConcurrency: Annotated[int, Field(strict=True, ge=1, le=32)] = Field(default=4, description='节点允许并发执行的写入工作数，整数1至32，默认4。')
+    writeConcurrency: Annotated[int, Field(strict=True, ge=1, le=1000)] = Field(default=4, description='节点允许并发执行的写入工作数，整数1至1000，默认4；AUTO 会按节点 CPU 资源预算收紧，MANUAL 保留管理员明确设置。')
     batchKiB: Annotated[int, Field(strict=True, ge=16, le=1024)] = Field(default=256, description='节点单次写入批量预算，单位KiB，整数16至1024，默认256。')
     flushIntervalMs: Annotated[int, Field(strict=True, ge=10, le=200)] = Field(default=100, description='节点写入批次最长等待，单位毫秒，整数10至200，默认100。')
     readMiBPerSecond: Annotated[int, Field(strict=True, ge=1, le=200)] = Field(default=50, description='节点逻辑读取预算，单位MiB/s，整数1至200，默认50；后台归档占80%、索引占20%，搜索与快照使用独立的同值限速器；不是采集输入上限或跨进程全盘总带宽上限。')
 
 
 class PerformanceController:
-    """根据持续压力缓慢下调 AUTO 预算；MANUAL 仅受不可突破的资源安全上限约束。"""
+    """根据持续压力缓慢下调 AUTO 预算；MANUAL 保留显式并发，仍遵守内存准入保护。"""
 
     def __init__(self) -> None:
         self.effective: dict[str, int] | None = None
@@ -152,10 +152,12 @@ class PerformanceController:
 
 
 def _safe_budget(policy: PerformancePolicy, limits: ResourceLimits) -> tuple[dict[str, int], str | None, bool]:
-    """在策略上限内应用 CPU 与可用内存硬边界，绝不把未知资源解释为可无限扩张。"""
+    """AUTO 按 CPU、内存资源收紧预算；MANUAL 保留显式写入并发，未知内存仍拒绝新准入。"""
     budget = policy.model_dump(exclude={"mode"})
-    cpu_cap = max(1, int(limits.effectiveCpu * 2))
-    budget["writeConcurrency"] = min(budget["writeConcurrency"], cpu_cap)
+    if policy.mode == "AUTO":
+        # 自动策略必须随当前节点配额适配，不能因可配置上限扩大而绕过 CPU 安全预算。
+        cpu_cap = max(1, int(limits.effectiveCpu * 2))
+        budget["writeConcurrency"] = min(budget["writeConcurrency"], cpu_cap)
     available = limits.memoryAvailableBytes
     if available <= 0:
         budget["bufferMiB"] = 2

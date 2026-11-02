@@ -41,6 +41,10 @@ sudo journalctl -u camera-logs-api -u camera-logs-worker -f
 | `PYTHON_BIN`、`INSTALL_PACKAGES` | 优先使用的 Python 3.12+ 路径及自动安装开关。`INSTALL_PACKAGES=true` 会安装系统依赖、MongoDB 8 官方源与受管 Python；预装依赖时可设为 `false`。 |
 | `DATA_ROOT` | systemd 工作目录及 Nginx 临时目录根；不要与其它应用、系统根目录或临时目录共用。 |
 | `LOG_ROOT` | worker 的设备日志、小时归档与分卷日志根目录。 |
+| `ARCHIVE_SCRATCH_ROOT` | 可选的归档 `partial` 工作目录；留空时与最终归档目标同目录，最终归档仍保留在 `LOG_ROOT`。适合 Worker 本地快盘。 |
+| `ARCHIVE_SPOOL_ROOT` | 可选的不可变归档待压缩清单目录；留空时与最终归档目标同目录。它是恢复数据，必须持久且每个 Worker 独立。 |
+| `DOWNLOAD_TEMP_ROOT` | 可选下载/搜索准备临时目录；留空时为 `LOG_ROOT/exports/.tmp`，可用 Worker 本地快盘。 |
+| `DOWNLOAD_OUTPUT_ROOT` | 可选下载成品目录；留空时为 `LOG_ROOT/exports`，下载锁仍固定在 `LOG_ROOT/exports/.locks`。 |
 | `API_LOG_ROOT` | API 运行日志及导出临时文件目录，应与 `LOG_ROOT` 分开规划。 |
 | `MONGO_DATA_ROOT` | 原生 MongoDB 数据目录，必须位于可备份的本地磁盘，不能与其它 Mongo 实例共用；默认可作为 `DATA_ROOT` 下的专用子目录。 |
 | `MONGO_BIND_IP`、`MONGO_ADVERTISED_HOST`、`MONGO_PORT` | MongoDB 监听地址、在副本集中公布的 IPv4/DNS 地址和端口。跨机访问时 `MONGO_BIND_IP` 必须保留 `127.0.0.1` 以完成本地初始化，并额外包含内网监听地址；初始副本集公布地址不可直接修改。 |
@@ -56,6 +60,8 @@ sudo journalctl -u camera-logs-api -u camera-logs-worker -f
 | `RETENTION_DAYS` | 默认日志保留天数。已保存的平台保留期设置优先于该环境默认值。 |
 
 `DATA_ROOT`、`LOG_ROOT`、`API_LOG_ROOT` 与 `MONGO_DATA_ROOT` 应明确各自职责；后三者可位于 `DATA_ROOT` 下，但不能被其它服务混用。受管安装重跑时会拒绝这些运行目录发生变化，不自动搬迁历史数据。迁移时先停止相关 systemd 服务，确认采集连接已经关闭，完整复制原目录并验证权限、容量和备份后再按迁移流程建立新的受管安装。不要通过清空目录来解决启动失败，也不要删除真实设备日志。
+
+四个可选工作目录只由本机 Worker 使用，API 不需要同机或访问这些路径，下载数据由 API 通过 Worker 内部 HTTP 获取。它们可以是本机磁盘或该 Worker 已挂载的网络存储，但不能让多个 Worker 共用同一 spool 或下载成品根。原生部署器仅创建并授权配置的目录根，不递归修改已有采集、归档或下载文件；未提供实际挂载信息时应保持空值，而不是套用示例路径。
 
 建议分别备份 `/etc/camera-logs/native.env`、`MONGO_DATA_ROOT`、`DATA_ROOT` 与 `LOG_ROOT`。恢复既有系统时必须恢复相同的 `ENCRYPTION_KEY` 和服务令牌；仅恢复数据库而生成新密钥会使历史设备密码无法解密。
 

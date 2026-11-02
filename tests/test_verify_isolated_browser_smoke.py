@@ -35,3 +35,14 @@ def test_local_mongo_uri_accepts_credentials_and_all_loopback_nodes(uri):
 def test_local_mongo_uri_rejects_srv_remote_mixed_and_invalid_addresses(uri):
     """SRV、远程或混合节点以及无效 URI 都不能用于会创建临时库的验收脚本。"""
     assert not local_mongo_uri(uri)
+
+
+def test_isolated_environment_never_inherits_real_work_directories(tmp_path, monkeypatch):
+    """浏览器验收即使在已配置工作盘的部署机运行，也只能写本轮随机根。"""
+    names = ("ARCHIVE_SCRATCH_ROOT", "ARCHIVE_SPOOL_ROOT", "DOWNLOAD_TEMP_ROOT", "DOWNLOAD_OUTPUT_ROOT")
+    for name in names:
+        monkeypatch.setenv(name, "/production/worker-data")
+    env = _MODULE.environment("random-test-db", "mongodb://127.0.0.1:12345", tmp_path / "logs",
+                              18000, 18001, 18002, tmp_path / "screenshots")
+    assert all(Path(env[name]).parent == tmp_path for name in names)
+    assert len({env[name] for name in names}) == 4

@@ -50,6 +50,27 @@ class Settings(BaseSettings):
     # Docker Worker 读取宿主 CPU、内存和网络统计的只读 proc 根目录；原生部署保持空值。
     host_proc_root: Path | None = None
     log_root: Path = Path("data/logs")
+    # 空值保留历史布局；spool 是持久恢复数据，不能当作普通临时缓存清空。
+    archive_scratch_root: Path | None = None
+    archive_spool_root: Path | None = None
+    download_temp_root: Path | None = None
+    download_output_root: Path | None = None
+
+    @field_validator("archive_scratch_root", "archive_spool_root", "download_temp_root", "download_output_root", mode="before")
+    @classmethod
+    def empty_work_directory(cls, value):
+        """可选目录的空环境文本表示沿用旧路径，避免 Path('') 落到进程当前目录。"""
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @model_validator(mode="after")
+    def validate_download_work_directories(self):
+        """临时和成品作业使用相同ID子目录，根目录重合会让收尾误删成品。"""
+        output = self.download_output_root or self.log_root / "exports"
+        temporary = self.download_temp_root or self.log_root / "exports" / ".tmp"
+        if output.resolve() == temporary.resolve():
+            raise ValueError("下载临时目录与输出目录不能相同")
+        return self
+
     # 海康 SSH coredump 的 NFS 总挂载目录；Worker 部署时应配置为宿主机绝对路径。
     nfs_root: Path = Path("/srv/camera-logs/nfs-coredump")
     # 设备可达的宿主机 IP，不能使用 Docker 服务名或容器内回环地址。

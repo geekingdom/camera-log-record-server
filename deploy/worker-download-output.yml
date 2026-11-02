@@ -1,0 +1,9 @@
+# 仅在 DOWNLOAD_OUTPUT_ROOT 非空时由 deploy.sh 合并；成品保留/清理由应用策略控制。
+services:
+  worker:
+    environment:
+      DOWNLOAD_OUTPUT_ROOT: ${DOWNLOAD_OUTPUT_ROOT:?DOWNLOAD_OUTPUT_ROOT must be set}
+    volumes:
+      - type: bind
+        source: ${DOWNLOAD_OUTPUT_ROOT:?DOWNLOAD_OUTPUT_ROOT must be set}
+        target: ${DOWNLOAD_OUTPUT_ROOT:?DOWNLOAD_OUTPUT_ROOT must be set}

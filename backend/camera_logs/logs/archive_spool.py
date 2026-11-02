@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -39,6 +40,14 @@ def write_json_atomic(path: Path, value: dict[str, Any]) -> None:
 def persist(target: Path, segments: list[dict[str, Any]]) -> Path:
     """为一次封存创建不可变 spool，避免与压缩发布清单竞争同一文件。"""
     path = Path(f"{target}.pending.{uuid.uuid4().hex}.json")
+    from camera_logs.logs.work_directories import archive_directory
+    root = archive_directory("archive_spool_root")
+    if root is not None:
+        # 目标摘要避免不同节点目录中同名小时包发生碰撞；保留后缀供恢复扫描识别。
+        target = target.resolve()
+        segments = [dict(segment, logPath=str(Path(segment["logPath"]).resolve())) for segment in segments]
+        identity = hashlib.sha256(str(target).encode()).hexdigest()[:24]
+        path = root / f"{identity}.tar.gz.pending.{uuid.uuid4().hex}.json"
     write_json_atomic(path, {"formatVersion": 1, "target": str(target), "segments": segments})
     return path
 

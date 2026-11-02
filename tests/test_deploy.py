@@ -267,7 +267,7 @@ def _deployment_copy(tmp_path):
         shutil.copy2(root / name, app / name)
     for name in (
         "configure_nfs_export.py", "deploy_env.py", "deploy_docker.sh", "deploy_health.py",
-        "deploy_cluster.py", "deploy_component.py",
+        "deploy_cluster.py", "deploy_component.py", "deploy_work_directories.py",
     ):
         shutil.copy2(root / "scripts" / name, app / "scripts" / name)
     (app / "deploy" / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
@@ -402,6 +402,49 @@ def test_deploy_bash_rejects_environment_symlink_without_touching_target(tmp_pat
     assert result.returncode != 0
     assert "不能是符号链接" in result.stderr
     assert target.read_text(encoding="utf-8") == "preserve"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("ARCHIVE_SCRATCH_ROOT=relative/work\n", "ARCHIVE_SCRATCH_ROOT"),
+        ("DOWNLOAD_TEMP_ROOT=/mnt/downloads\nDOWNLOAD_OUTPUT_ROOT=/mnt/downloads\n", "不能与"),
+    ],
+)
+def test_deploy_bash_rejects_invalid_worker_work_directories_before_compose(tmp_path, content, expected):
+    """工作目录必须在启动容器前完成解析和互斥校验，不能由 Docker 隐式创建错误路径。"""
+    app = _deployment_copy(tmp_path)
+    environment["create_environment"](app / ".env")
+    path = app / ".env"
+    values = path.read_text(encoding="utf-8")
+    for line in content.splitlines():
+        key = line.partition("=")[0]
+        values = values.replace(key + "=\n", line + "\n")
+    path.write_text(values, encoding="utf-8")
+
+    result = _run_deploy(app, _mock_bin(tmp_path))
+
+    assert result.returncode != 0
+    assert expected in result.stderr
+    assert "--file " not in (app / "docker.log").read_text(encoding="utf-8")
+
+
+def test_deploy_bash_treats_quoted_empty_work_directories_as_legacy_layout(tmp_path):
+    """单引号或双引号空值与未设置等价，不添加 Compose 覆盖文件。"""
+    app = _deployment_copy(tmp_path)
+    environment["create_environment"](app / ".env")
+    path = app / ".env"
+    values = path.read_text(encoding="utf-8")
+    values = values.replace("ARCHIVE_SCRATCH_ROOT=\n", "ARCHIVE_SCRATCH_ROOT=''\n")
+    values = values.replace("ARCHIVE_SPOOL_ROOT=\n", "ARCHIVE_SPOOL_ROOT=\"\"\n")
+    values = values.replace("DOWNLOAD_TEMP_ROOT=\n", "DOWNLOAD_TEMP_ROOT=''\n")
+    path.write_text(values, encoding="utf-8")
+
+    result = _run_deploy(app, _mock_bin(tmp_path))
+
+    assert result.returncode == 0
+    commands = (app / "docker.log").read_text(encoding="utf-8")
+    assert "worker-archive-scratch.yml" not in commands
 
 
 def test_deploy_bash_reports_compose_missing_and_health_failure(tmp_path):

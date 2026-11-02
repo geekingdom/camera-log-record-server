@@ -170,7 +170,9 @@ def prepare_directories(values):
     root = Path(values["INSTALL_ROOT"])
     root.mkdir(parents=True, exist_ok=True)
     root.chmod(0o755)
+    optional_work_roots = ("ARCHIVE_SCRATCH_ROOT", "ARCHIVE_SPOOL_ROOT", "DOWNLOAD_TEMP_ROOT", "DOWNLOAD_OUTPUT_ROOT")
     paths = [root / "etc", *(Path(values[key]) for key in ("DATA_ROOT", "LOG_ROOT", "API_LOG_ROOT", "MONGO_DATA_ROOT", "NFS_ROOT")),
+             *(Path(values[key]) for key in optional_work_roots if values.get(key)),
              Path(values["DATA_ROOT"]) / "nginx"]
     for directory in paths:
         if directory.is_symlink():

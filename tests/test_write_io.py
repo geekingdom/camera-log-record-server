@@ -59,6 +59,32 @@ async def test_dynamic_shrink_waits_for_existing_writes_then_limits_new_submissi
     await write_io.shutdown()
 
 
+async def test_high_manual_budget_reaches_actual_write_executor_beyond_legacy_32_workers():
+    """配置 1000 时专用线程池实际可同时开始超过旧 32 路写入，而非只在心跳中报告较大数字。"""
+    await write_io.shutdown()
+    write_io.configure(1000)
+    started, release = threading.Event(), threading.Event()
+    running = 0
+    lock = threading.Lock()
+
+    def blocked_write():
+        nonlocal running
+        with lock:
+            running += 1
+            if running == 40:
+                started.set()
+        release.wait(3)
+
+    writes = [asyncio.create_task(write_io.write_thread(blocked_write)) for _ in range(40)]
+    try:
+        assert await asyncio.to_thread(started.wait, 1), "实际执行器未能同时启动超过 32 路写入"
+        assert write_io.snapshot()["concurrency"] == 1000
+    finally:
+        release.set()
+    await asyncio.gather(*writes)
+    await write_io.shutdown()
+
+
 def test_gate_can_be_reused_after_a_waiting_event_loop_closes():
     """门控满载等待过后，下一次应用事件循环仍能提交独立写入。"""
     entered, release = threading.Event(), threading.Event()

@@ -1,0 +1,9 @@
+# 仅在 DOWNLOAD_TEMP_ROOT 非空时由 deploy.sh 合并；容器路径保持与宿主机一致。
+services:
+  worker:
+    environment:
+      DOWNLOAD_TEMP_ROOT: ${DOWNLOAD_TEMP_ROOT:?DOWNLOAD_TEMP_ROOT must be set}
+    volumes:
+      - type: bind
+        source: ${DOWNLOAD_TEMP_ROOT:?DOWNLOAD_TEMP_ROOT must be set}
+        target: ${DOWNLOAD_TEMP_ROOT:?DOWNLOAD_TEMP_ROOT must be set}

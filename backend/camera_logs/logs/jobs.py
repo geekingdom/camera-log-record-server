@@ -50,6 +50,7 @@ from camera_logs.logs.search_results import publish_search_results
 from camera_logs.logs.search_stream import StreamSearch, index_entries
 from camera_logs.logs.segment_size import DEFAULT_LOG_SEGMENT_MIB, MIB, configured_log_segment_bytes
 from camera_logs.logs.time_range import TimeRangeScan
+from camera_logs.logs.work_directories import download_roots
 
 OUTPUT_LIMIT = 20_000_000_000
 TEMP_LIMIT = 100_000_000_000
@@ -147,7 +148,7 @@ def _directory_size(path: Path) -> int:
 
 async def _reserve_temp(repo: Any, job_id: str, estimate: int) -> None:
     """在创建作业临时目录前保留节点级空间，避免并发导出同时越过配额。"""
-    temporary_root = _root(repo) / "exports" / ".tmp"
+    _, temporary_root = download_roots(repo.settings)
     async with _temp_reservation_lock:
         existing = await asyncio.to_thread(_directory_size, temporary_root)
         if existing + sum(_temp_reservations.values()) + estimate > TEMP_LIMIT:
@@ -271,8 +272,8 @@ class SearchResultPublisher:
 
 async def _download(repo: Any, job: dict[str, Any]) -> dict[str, Any]:
     """按小时重组用户下载；用户包只包含日志 tar，不包含索引或清单。"""
-    exports = _root(repo) / "exports"
-    scratch = exports / ".tmp" / job["id"]
+    exports, temporary_root = (path.resolve() for path in download_roots(repo.settings))
+    scratch = temporary_root / job["id"]
     output = exports / job["id"]
     sources: list[Source] = []
     missing: list[str] = []
@@ -486,7 +487,7 @@ async def _search(repo: Any, job: dict[str, Any]) -> dict[str, Any]:
     results, truncated, result_text_bytes = [], False, 0
     progress: JobProgress | None = job.get("_progress")
     publisher = SearchResultPublisher(repo, job)
-    scratch, stopped = _root(repo) / "exports" / ".tmp" / job["id"], threading.Event()
+    scratch, stopped = download_roots(repo.settings)[1] / job["id"], threading.Event()
     # 每次只保留一个快照；以实际写入上限预留，不能把正文大小当作含索引压缩包上限。
     await _reserve_temp(repo, job["id"], SEARCH_SNAPSHOT_LIMIT)
     try:
@@ -620,7 +621,7 @@ async def run_job(repo: Any, job: dict[str, Any]) -> dict[str, Any]:
             update["completedAt"] = datetime.now(UTC)
             confirmed = await complete_job(repo, job, update)
             if confirmed["status"] in ("CANCELLED", "EXPIRED"):
-                await job_thread(shutil.rmtree, _root(repo) / "exports" / job["id"], True)
+                await job_thread(shutil.rmtree, download_roots(repo.settings)[0] / job["id"], True)
             return confirmed
         finally:
             job.pop("_progress", None)

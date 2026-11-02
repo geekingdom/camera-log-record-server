@@ -75,7 +75,7 @@ def test_node_performance_policy_is_documented_with_valid_nested_examples(client
     policy = reference["schemas"]["PerformancePolicy"]["properties"]
     assert policy["mode"]["default"] == "AUTO"
     assert policy["bufferMiB"]["minimum"] == 16 and policy["bufferMiB"]["maximum"] == 4096
-    assert policy["writeConcurrency"]["minimum"] == 1 and policy["writeConcurrency"]["maximum"] == 32
+    assert policy["writeConcurrency"]["minimum"] == 1 and policy["writeConcurrency"]["maximum"] == 1000
     operations = {item["id"]: item for item in reference["operations"]}
     assert operations["POST /api/v1/admin/nodes"]["requestExample"]["performance"]["mode"] == "AUTO"
     assert operations["PATCH /api/v1/admin/nodes/{node_id}"]["requestExample"]["performance"]["mode"] == "MANUAL"

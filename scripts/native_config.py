@@ -17,6 +17,8 @@ def defaults():
     return {
         "INSTALL_ROOT": "/opt/camera-logs", "DATA_ROOT": "/var/lib/camera-logs",
         "LOG_ROOT": "/var/lib/camera-logs/collector", "API_LOG_ROOT": "/var/lib/camera-logs/api",
+        # 留空时由 Worker 保持 LOG_ROOT 下的原有布局，避免升级时改变归档或下载位置。
+        "ARCHIVE_SCRATCH_ROOT": "", "ARCHIVE_SPOOL_ROOT": "", "DOWNLOAD_TEMP_ROOT": "", "DOWNLOAD_OUTPUT_ROOT": "",
         "NFS_ROOT": "/srv/camera-logs/nfs-coredump", "NFS_SERVER_IP": "",
         "MONGO_DATA_ROOT": "/var/lib/camera-logs/mongo", "SERVICE_USER": "camera-logs",
         "PYTHON_BIN": "python3.12", "INSTALL_PACKAGES": "true",
@@ -45,6 +47,10 @@ COMMENTS = {
     "INSTALL_ROOT": "可修改：程序、虚拟环境和生成的服务配置目录，必须绝对路径。",
     "DATA_ROOT": "可修改：数据根目录；其它 *_ROOT 独立配置，不随此项自动改变。",
     "LOG_ROOT": "可修改：设备日志、10 MiB 分卷和小时归档保存路径；迁移前先停止节点并搬迁原数据。",
+    "ARCHIVE_SCRATCH_ROOT": "可选：归档 partial 的工作目录；留空沿用归档目标目录。可用本地快盘，最终归档仍在LOG_ROOT。",
+    "ARCHIVE_SPOOL_ROOT": "可选：不可变归档待压缩清单目录；留空沿用归档目标目录。必须是Worker可持久访问的独立目录。",
+    "DOWNLOAD_TEMP_ROOT": "可选：下载和搜索准备临时目录；留空使用LOG_ROOT/exports/.tmp，可用本地快盘。",
+    "DOWNLOAD_OUTPUT_ROOT": "可选：下载成品目录；留空使用LOG_ROOT/exports。下载锁仍固定在LOG_ROOT/exports/.locks。",
     "API_LOG_ROOT": "可修改：API 运行日志及导出临时文件目录，不与采集路径共用。",
     "NFS_ROOT": "设备coredump的NFS总目录；必须是非根绝对路径，Worker会在此创建设备IP子目录。",
     "NFS_SERVER_IP": "设备可达的宿主机NFS地址；留空禁用NFS，不安装服务或修改exports。",
@@ -129,7 +135,10 @@ def validate(values, component):
     for key in required:
         if not values.get(key):
             raise ValueError(f"请填写部署配置 {key}")
+    optional_work_roots = {"ARCHIVE_SCRATCH_ROOT", "ARCHIVE_SPOOL_ROOT", "DOWNLOAD_TEMP_ROOT", "DOWNLOAD_OUTPUT_ROOT"}
     for key, value in values.items():
+        if key in optional_work_roots and not value:
+            continue
         if key.endswith("_ROOT") and (not re.fullmatch(r"/[A-Za-z0-9_./-]+", value) or value == "/" or ".." in Path(value).parts):
             raise ValueError(f"{key} 必须是无空格的非根绝对路径")
         if key.endswith("_PORT") and (not value.isdigit() or not 1 <= int(value) <= 65535):

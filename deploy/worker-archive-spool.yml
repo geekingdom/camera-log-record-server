@@ -1,0 +1,9 @@
+# 仅在 ARCHIVE_SPOOL_ROOT 非空时由 deploy.sh 合并；spool 是可恢复清单，必须持久化。
+services:
+  worker:
+    environment:
+      ARCHIVE_SPOOL_ROOT: ${ARCHIVE_SPOOL_ROOT:?ARCHIVE_SPOOL_ROOT must be set}
+    volumes:
+      - type: bind
+        source: ${ARCHIVE_SPOOL_ROOT:?ARCHIVE_SPOOL_ROOT must be set}
+        target: ${ARCHIVE_SPOOL_ROOT:?ARCHIVE_SPOOL_ROOT must be set}

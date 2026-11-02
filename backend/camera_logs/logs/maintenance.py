@@ -368,7 +368,31 @@ async def _ready_group_matches(repo: Any, path: Path) -> bool:
             and all(record.get("archiveBytes") == archive_bytes for record in records))
 
 
-def _scanned_orphan_archives(root: Path) -> tuple[list[Path], list[Path], list[Path], dict[Path, float]]:
+def _append_external_spools(root: Path | None, spools: list[Path], modified: dict[Path, float]) -> None:
+    """额外扫描持久 spool；旧日志树候选继续保留，升级无需搬动在途清单。"""
+    if root is None:
+        return
+    for path in Path(root).glob("*.tar.gz.pending.*.json"):
+        try:
+            modified[path] = path.stat().st_mtime
+            spools.append(path)
+        except FileNotFoundError:
+            continue
+
+
+def _spool_scan_options(repo: Any) -> dict[str, Any]:
+    """仅在显式配置时扩展扫描参数，保持旧维护调用路径。"""
+    root = getattr(repo.settings, "archive_spool_root", None)
+    options: dict[str, Any] = {"spool_root": Path(root).resolve()} if root else {}
+    excluded = tuple(Path(value).resolve() for name in ("download_temp_root", "download_output_root")
+                     if (value := getattr(repo.settings, name, None)))
+    if excluded:
+        options["excluded_roots"] = excluded
+    return options
+
+
+def _scanned_orphan_archives(root: Path, spool_root: Path | None = None,
+                             excluded_roots: tuple[Path, ...] = ()) -> tuple[list[Path], list[Path], list[Path], dict[Path, float]]:
     """在线程中一次遍历日志树，返回排序后的归档恢复候选及 pending 文件时间。"""
     spools: list[Path] = []
     pending_journals: list[Path] = []
@@ -376,7 +400,8 @@ def _scanned_orphan_archives(root: Path) -> tuple[list[Path], list[Path], list[P
     modified: dict[Path, float] = {}
     for directory, names, files in os.walk(root):
         # 导出目录由下载作业生命周期管理，恢复扫描既不登记也不继续深入其中。
-        names[:] = [name for name in names if name != "exports"]
+        names[:] = [name for name in names if name != "exports"
+                    and (Path(directory) / name).resolve() not in excluded_roots]
         parent = Path(directory)
         for name in files:
             path = parent / name
@@ -396,17 +421,20 @@ def _scanned_orphan_archives(root: Path) -> tuple[list[Path], list[Path], list[P
                     modified[path] = path.stat().st_mtime
                 except FileNotFoundError:
                     continue
-    return sorted(spools), sorted(pending_journals), sorted(archives), modified
+    _append_external_spools(spool_root, spools, modified)
+    return sorted(set(spools)), sorted(pending_journals), sorted(archives), modified
 
 
-def _scanned_pending_archives(root: Path) -> tuple[list[Path], list[Path], dict[Path, float], list[Path]]:
+def _scanned_pending_archives(root: Path, spool_root: Path | None = None,
+                              excluded_roots: tuple[Path, ...] = ()) -> tuple[list[Path], list[Path], dict[Path, float], list[Path]]:
     """仅在线程中枚举可恢复 spool 和旧 pending，不读取 tar、raw 或外部索引。"""
     spools: list[Path] = []
     pending_journals: list[Path] = []
     modified: dict[Path, float] = {}
     receipts: list[Path] = []
     for directory, names, files in os.walk(root):
-        names[:] = [name for name in names if name != "exports"]
+        names[:] = [name for name in names if name != "exports"
+                    and (Path(directory) / name).resolve() not in excluded_roots]
         parent = Path(directory)
         for name in files:
             path = parent / name
@@ -422,7 +450,8 @@ def _scanned_pending_archives(root: Path) -> tuple[list[Path], list[Path], dict[
                 modified[path] = path.stat().st_mtime
             except FileNotFoundError:
                 continue
-    return sorted(spools), sorted(pending_journals), modified, sorted(receipts)
+    _append_external_spools(spool_root, spools, modified)
+    return sorted(set(spools)), sorted(pending_journals), modified, sorted(receipts)
 
 
 def _members_and_archive_bytes(path: Path) -> tuple[list[dict[str, Any]], int]:
@@ -432,7 +461,7 @@ def _members_and_archive_bytes(path: Path) -> tuple[list[dict[str, Any]], int]:
 
 async def pump_pending_archives(repo: Any) -> int:
     """每五秒独立补充持久归档槽位，避免历史 tar 校验或索引回填饿死 spool。"""
-    spools, pending_journals, modified, receipts = await job_thread(_scanned_pending_archives, _root(repo))
+    spools, pending_journals, modified, receipts = await job_thread(_scanned_pending_archives, _root(repo), **_spool_scan_options(repo))
     from camera_logs.node.performance_runtime import archive_spool_snapshot
     pending_targets: dict[Path, float] = {}
     scheduled = 0
@@ -451,6 +480,7 @@ async def pump_pending_archives(repo: Any) -> int:
         try:
             if source in spool_paths:
                 target, _ = await asyncio.to_thread(load_archive_spool, source)
+                _contained(repo, target)
                 record_pending(target, source)
                 scheduled += int(schedule_pending_archive(source, recovery=True) is not None)
             else:
@@ -543,7 +573,7 @@ async def recover_orphan_archives(repo: Any) -> int:
     # 新封存组各有不可变 spool；恢复阶段只放入与实时相同的有界调度器，不能让
     # 节点启动等待积压小时包。发布后的 metadata 仍在后续维护周期回写目录记录。
     spooled_logs: set[Path] = set()
-    spools, pending_journals, archives, pending_modified = await job_thread(_scanned_orphan_archives, root)
+    spools, pending_journals, archives, pending_modified = await job_thread(_scanned_orphan_archives, root, **_spool_scan_options(repo))
     pending_targets: dict[Path, float] = {}
 
     def record_pending(target: Path, source: Path) -> None:
@@ -557,6 +587,7 @@ async def recover_orphan_archives(repo: Any) -> int:
     for spool in spools:
         try:
             target, segments = await asyncio.to_thread(load_archive_spool, spool)
+            _contained(repo, target)
             record_pending(target, spool)
             spooled_logs.update(Path(segment["logPath"]).resolve() for segment in segments
                                 if isinstance(segment.get("logPath"), str))
@@ -772,8 +803,12 @@ async def cleanup_exports(repo: Any) -> int:
     旧作业、缺少归属元数据及未知状态保留，避免误删仍被旧进程写入的路径。
     """
     configured_root = Path(repo.settings.log_root)
-    exports, scratch_root = configured_root / "exports", configured_root / "exports" / ".tmp"
-    if configured_root.is_symlink() or exports.is_symlink() or scratch_root.is_symlink():
+    from camera_logs.logs.work_directories import download_roots
+    exports, scratch_root = download_roots(repo.settings)
+    # 升级后仍回收旧默认布局；旧作业的下载接口也保留相同兼容边界。
+    roots = tuple(dict.fromkeys((exports, scratch_root, configured_root / "exports",
+                                configured_root / "exports" / ".tmp")))
+    if configured_root.is_symlink() or any(root.is_symlink() for root in roots):
         logger.warning("拒绝清理包含软链接的导出根 path=%s", exports)
         return 0
     removed, stamp = 0, now()
@@ -809,13 +844,16 @@ async def cleanup_exports(repo: Any) -> int:
         return removed
     for job in page:
         candidate = {"id": job["id"], **active, "outputCleanupState": {"$in": ["IDLE", None]}}
-        for path in (exports / job["id"], scratch_root / job["id"]):
+        if not job["id"] or Path(job["id"]).name != job["id"]:
+            continue
+        job_paths = tuple(root / job["id"] for root in roots)
+        for path in job_paths:
             if not path.exists():
                 continue
             cleanup_token: str | None = None
             completed = False
             try:
-                expected_parent = scratch_root.resolve() if path.parent == scratch_root else exports.resolve()
+                expected_parent = path.parent.resolve()
                 if path.is_symlink() or not path.is_dir() or path.resolve().parent != expected_parent:
                     continue
                 await repo.db.jobs.update_one(candidate, {"$pull": {"outputReaders": {"expiresAt": {"$lte": stamp}}}})
@@ -841,9 +879,10 @@ async def cleanup_exports(repo: Any) -> int:
                         if closed.matched_count != 1:
                             continue
                     await _remove_export_tree(path)
-                    other = scratch_root / job["id"] if path.parent == exports else exports / job["id"]
-                    if other.exists() and not other.is_symlink() and other.is_dir():
-                        await _remove_export_tree(other)
+                    for other in job_paths:
+                        if (other != path and other.exists() and not other.is_symlink() and other.is_dir()
+                                and other.resolve().parent == other.parent.resolve()):
+                            await _remove_export_tree(other)
                 finally:
                     await lock.close()
                 await repo.db.jobs.update_one(

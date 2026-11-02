@@ -278,7 +278,16 @@ def install_node_routes(app: Any, repo: Any, runtime: Any) -> FileReads:
         job = await repo.db.jobs.find_one({"id": identifier, "status": "SUCCEEDED"})
         if not job or not download_available(job):
             raise HTTPException(404, "导出文件不存在")
-        path = _path(runtime, repo, {"path": job["resultPath"]})
+        from camera_logs.logs.work_directories import download_roots
+        # 下载只允许作业专属输出目录；放开工作目录不能扩大原始日志读取边界。
+        output_root = download_roots(repo.settings)[0].resolve()
+        path = Path(job["resultPath"]).resolve()
+        legacy_root = _root(runtime, repo) / "exports"
+        allowed = (output_root / identifier, legacy_root / identifier)
+        if not any(folder.resolve() in path.parents for folder in allowed):
+            raise HTTPException(403, "导出文件路径非法")
+        if not path.is_file():
+            raise HTTPException(404, "导出文件不存在")
         reader = ExportReader(repo, job)
         try:
             await reader.acquire()

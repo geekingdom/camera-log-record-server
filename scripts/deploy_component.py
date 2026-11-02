@@ -257,9 +257,9 @@ def deploy_worker_with_recovery(prefix, timeout, *, build=True, journal=None):
     return completed
 
 
-def deploy(component, project, compose_file, env_file, timeout, *, build=True):
+def deploy(component, project, compose_files, env_file, timeout, *, build=True):
     """配置错误在启动前退出；只启动选定组件，等待依赖可用且不移除其它组件。"""
-    prefix = _compose(project, compose_file, env_file)
+    prefix = _compose(project, compose_files, env_file)
     result = _run([*prefix, "config", "--format", "json"], time.monotonic() + 30)
     if result.returncode:
         raise ValueError("Compose 配置无效或缺少必填项；请对照 deploy/config 中的中文示例检查")
@@ -278,14 +278,14 @@ def deploy(component, project, compose_file, env_file, timeout, *, build=True):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if component == "database":
-            ready = all(_service_ready(project, compose_file, env_file, f"mongo{n}", True, deadline) for n in (1, 2, 3))
+            ready = all(_service_ready(project, compose_files, env_file, f"mongo{n}", True, deadline) for n in (1, 2, 3))
             jobs = ("key-init", "mongo1-user-init", "mongo2-user-init", "mongo3-user-init", "mongo-init")
             ready = ready and all(completed_successfully(prefix, job, deadline) for job in jobs)
         elif component == "worker":
-            ready = _service_ready(project, compose_file, env_file, "worker", False, deadline) and worker_ready(prefix, deadline)
+            ready = _service_ready(project, compose_files, env_file, "worker", False, deadline) and worker_ready(prefix, deadline)
         else:
             service = "api" if component == "backend" else "frontend"
-            ready = _service_ready(project, compose_file, env_file, service, True, deadline)
+            ready = _service_ready(project, compose_files, env_file, service, True, deadline)
             if component == "frontend" and ready:
                 ready = frontend_backend_ready(config)
         if ready:
@@ -301,7 +301,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--component", choices=("frontend", "backend", "worker", "database"), required=True)
     parser.add_argument("--project", required=True)
-    parser.add_argument("--compose-file", type=Path, required=True)
+    parser.add_argument("--compose-file", type=Path, required=True, action="append")
     parser.add_argument("--env-file", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=float(os.getenv("DEPLOY_HEALTH_TIMEOUT", "240")))
     parser.add_argument("--no-build", action="store_true", help="镜像已由完整部署阶段构建，不重复构建")

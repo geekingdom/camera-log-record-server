@@ -89,10 +89,12 @@ try {
     assert.equal(await dialog.getByRole("radio", { name: "自动", exact: true }).isChecked(), true);
     assert.equal(await dialog.getByRole("spinbutton", { name: "日志缓冲容量", exact: true }).inputValue(), "128");
     assert.equal(await dialog.getByRole("spinbutton", { name: "写入并发数", exact: true }).inputValue(), "6");
-    await dialog.getByRole("spinbutton", { name: "写入并发数", exact: true }).fill("7");
+    await dialog.getByText("手动", { exact: true }).click();
+    await dialog.getByRole("spinbutton", { name: "写入并发数", exact: true }).fill("1000");
     await recommendationRegion.getByRole("button", { name: "刷新节点推荐", exact: true }).click();
     await page.locator('button[aria-label="刷新节点推荐"].is-loading').waitFor({ state: "hidden" });
-    assert.equal(await dialog.getByRole("spinbutton", { name: "写入并发数", exact: true }).inputValue(), "7", "刷新列表不得覆盖已应用后手调的策略草稿");
+    assert.equal(await dialog.getByRole("radio", { name: "手动", exact: true }).isChecked(), true);
+    assert.equal(await dialog.getByRole("spinbutton", { name: "写入并发数", exact: true }).inputValue(), "1000", "刷新列表不得覆盖手动高并发策略草稿");
     await page.screenshot({ path: `output/playwright/node-performance-recommendation-${width}.png`, fullPage: false });
     // 以可见的编辑状态留存桌面和窄屏证据；正文滚动到底部后仍须保留固定操作区。
     await dialog.locator(".el-dialog__body").evaluate(body => { body.scrollTop = body.scrollHeight; });
@@ -106,19 +108,19 @@ try {
     await createConfirmation.getByRole("button", { name: "确认", exact: true }).click();
     await createConfirmation.waitFor({ state: "hidden" });
     await dialog.waitFor({ state: "hidden" });
-    assert.deepEqual(writes.at(-1), { method: "POST", body: { id: recommendedId, url: "http://node.example.test:18081", capacity: 10, accepting: true, inputRateLimitMiB: 50, writeLatencyLimitMs: 200, isGeneralNode: true, resourceNetworks: [], performance: { ...recommendation.policy, writeConcurrency: 7 } } });
+    assert.deepEqual(writes.at(-1), { method: "POST", body: { id: recommendedId, url: "http://node.example.test:18081", capacity: 10, accepting: true, inputRateLimitMiB: 50, writeLatencyLimitMs: 200, isGeneralNode: true, resourceNetworks: [], performance: { ...recommendation.policy, mode: "MANUAL", writeConcurrency: 1000 } } });
 
     await page.getByRole("button", { name: "编辑节点配置", exact: true }).click();
     const editDialog = page.getByRole("dialog", { name: "编辑节点配置", exact: true });
-    assert.equal(await editDialog.getByRole("radio", { name: "自动", exact: true }).isChecked(), true);
+    assert.equal(await editDialog.getByRole("radio", { name: "手动", exact: true }).isChecked(), true);
     assert.equal(await editDialog.getByRole("spinbutton", { name: "日志缓冲容量", exact: true }).inputValue(), "128");
-    assert.equal(await editDialog.getByRole("spinbutton", { name: "写入并发数", exact: true }).inputValue(), "7");
-    await editDialog.getByRole("spinbutton", { name: "写入并发数", exact: true }).fill("8");
+    assert.equal(await editDialog.getByRole("spinbutton", { name: "写入并发数", exact: true }).inputValue(), "1000");
+    await editDialog.getByRole("spinbutton", { name: "写入并发数", exact: true }).fill("999");
     await editDialog.getByRole("button", { name: "保存配置", exact: true }).click();
     const updateConfirmation = page.getByRole("dialog", { name: "确认保存配置", exact: true });
     await updateConfirmation.getByRole("button", { name: "确认", exact: true }).click();
     await updateConfirmation.waitFor({ state: "hidden" });
-    assert.deepEqual(writes.at(-1), { method: "PATCH", body: { version: 1, capacity: 10, accepting: true, inputRateLimitMiB: 50, writeLatencyLimitMs: 200, isGeneralNode: true, resourceNetworks: [], performance: { ...recommendation.policy, writeConcurrency: 8 } } });
+    assert.deepEqual(writes.at(-1), { method: "PATCH", body: { version: 1, capacity: 10, accepting: true, inputRateLimitMiB: 50, writeLatencyLimitMs: 200, isGeneralNode: true, resourceNetworks: [], performance: { ...recommendation.policy, mode: "MANUAL", writeConcurrency: 999 } } });
     await page.screenshot({ path: `output/playwright/node-performance-policy-${width}.png`, fullPage: true });
 
     await page.getByRole("tab", { name: "服务节点", exact: true }).click();

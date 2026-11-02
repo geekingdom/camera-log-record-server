@@ -126,6 +126,30 @@ docker compose --env-file /etc/camera-logs/worker-b.env --project-name camera-lo
 | `NODE_ID` | 独立节点必填 | 同一平台稳定唯一，例如 `collector-01` |
 | `NODE_CAPACITY` | `100` | 节点采集容量默认值；按磁盘与实际压测能力调整 |
 
+### Worker 工作目录
+
+下列四项均是 Worker 专用可选目录。留空或不设置时保持已有目录语义：归档 `partial` 与不可变 spool 都在最终归档目标目录；下载/搜索准备临时文件位于 `LOG_ROOT/exports/.tmp`，下载成品位于 `LOG_ROOT/exports`，下载锁始终保留在 `LOG_ROOT/exports/.locks`。最终小时归档始终写入 `LOG_ROOT`，不会被 `ARCHIVE_SCRATCH_ROOT` 改写。
+
+| 配置项 | 适用数据 | 选择建议 |
+| --- | --- | --- |
+| `ARCHIVE_SCRATCH_ROOT` | 归档压缩 `partial` 工作文件 | 可放 Worker 本地快盘；跨文件系统发布仍执行 copy、fsync、replace。 |
+| `ARCHIVE_SPOOL_ROOT` | 不可变待压缩清单 | 必须是持久、可恢复存储；不要当作可随时清空的临时目录。 |
+| `DOWNLOAD_TEMP_ROOT` | 下载与搜索准备临时文件 | 可放 Worker 本地快盘，需预留峰值临时空间。 |
+| `DOWNLOAD_OUTPUT_ROOT` | 下载成品 | 按下载保留期规划为可读持久存储。 |
+
+这些路径只要求执行该任务的 Worker 进程可访问。API 不必与 Worker 同机，也不挂载这些目录；它经 Worker 内部 HTTP 流式获取下载结果。独立 Worker 可使用本地路径或已经挂载到该 Worker 主机的网络文件系统，但多个 `NODE_ID` 不得共享同一 spool 或下载成品根，避免恢复/清理和写入所有权冲突。
+
+Docker 配置非空路径时必须填写 Worker Docker 主机上的无空格非根绝对路径，部署入口会将宿主机路径映射到容器中的同一路径，仅 Worker 可见。空值不会增加绑定挂载，因而与既有命名卷和 `HOST_LOG_ROOT` 布局兼容。原生 systemd 部署直接使用这些绝对路径。以下仅为按实际磁盘替换的示例，不能据此推断服务器挂载：
+
+```ini
+ARCHIVE_SCRATCH_ROOT=/mnt/fast/camera-logs/archive-scratch
+ARCHIVE_SPOOL_ROOT=/mnt/persistent/camera-logs/archive-spool
+DOWNLOAD_TEMP_ROOT=/mnt/fast/camera-logs/download-temp
+DOWNLOAD_OUTPUT_ROOT=/mnt/persistent/camera-logs/download-output
+```
+
+使用 `deploy/worker-node.yml` 直接调用 Compose 时，需仅为每个非空变量额外叠加对应的 `-f deploy/worker-archive-scratch.yml`、`-f deploy/worker-archive-spool.yml`、`-f deploy/worker-download-temp.yml` 或 `-f deploy/worker-download-output.yml`；推荐使用 `deploy-worker.sh`，它会自动选择。将现有 Worker 的 `HOST_LOG_ROOT` 改为新路径前，必须停止该节点、完成旧 `data/` 和必要工作目录迁移并核对权限；路径示例不证明任何物理磁盘或网络挂载已存在。
+
 容器内统一使用 `/var/lib/camera-logs`：`data/` 保存设备日志、小时归档及作业数据，`service-logs/` 保存服务运行日志。指定宿主机目录后，例如 `HOST_LOG_ROOT=/srv/camera-logs/collector-01`，设备数据位于 `/srv/camera-logs/collector-01/data/`。脚本只为固定目录设置应用 UID/GID `10001:10001`，不会递归改写已有日志。不要将 `/`、其它服务目录或三个数据库成员的共用目录设为数据根。
 
 改变已有节点的存储路径不会自动搬迁历史数据。应先停止对应节点并确认连接关闭，完整迁移原目录，再使用相同节点 ID 和新路径启动；直接指向空目录会使已有日志目录记录无法找到文件。密码、数据库卷、节点日志和 `.env` 应按运维流程备份。

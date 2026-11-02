@@ -153,6 +153,11 @@ def environment(database, mongo_uri, log_root, api_port, node_port, vite_port, s
         "MONGO_URI": mongo_uri,
         "DATABASE_NAME": database,
         "LOG_ROOT": str(log_root),
+        # 四类目录均在本次临时根内且与日志树分离，不能继承真实部署工作目录。
+        "ARCHIVE_SCRATCH_ROOT": str(log_root.parent / "archive-scratch"),
+        "ARCHIVE_SPOOL_ROOT": str(log_root.parent / "archive-spool"),
+        "DOWNLOAD_TEMP_ROOT": str(log_root.parent / "download-temp"),
+        "DOWNLOAD_OUTPUT_ROOT": str(log_root.parent / "download-output"),
         "BOOTSTRAP_TOKEN": secrets.token_urlsafe(32),
         "INTERNAL_TOKEN": secrets.token_urlsafe(32),
         "ENCRYPTION_KEY": Fernet.generate_key().decode(),

@@ -31,6 +31,10 @@ class Worker:
     """单个节点的运行容器；active 与 releases 都以稳定任务 ID 为键。"""
     def __init__(self, repo):
         self.repo = repo
+        # 归档写盘会进入线程和 spawn 子进程，先固定本 Worker 的目录快照，不能让
+        # 后续环境读取覆盖 API/测试注入的 Settings。
+        from camera_logs.logs.work_directories import configure_archive_directories
+        configure_archive_directories(repo.settings)
         self.active = {}
         self.manual_jobs = {}
         self.manual_query_slots = asyncio.Semaphore(8)

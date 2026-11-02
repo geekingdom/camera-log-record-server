@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from functools import partial
 from typing import Any
 
-MAX_WORKERS = 32
+MAX_WORKERS = 1000
 DEFAULT_CONCURRENCY = 4
 _executor: ThreadPoolExecutor | None = None
 _limit = DEFAULT_CONCURRENCY

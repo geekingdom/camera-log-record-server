@@ -130,6 +130,40 @@ chmod 600 "$env_file"
 env_file="$(cd "$(dirname "$env_file")" && pwd)/$(basename "$env_file")"
 export DEPLOY_ENV_FILE="$env_file"
 
+# 空工作目录完全沿用 LOG_ROOT 下的历史布局。填写绝对路径时，仅 Worker 挂载该目录；
+# API 始终通过节点内部 HTTP 获取下载内容，不需要也不应访问 Worker 工作盘。
+compose_files=("$compose_file")
+work_directories=("")
+workdir_overrides=("")
+if [[ "$component" == all || "$component" == worker ]]; then
+  workdir_override_lines="$(python3 "$root/scripts/deploy_work_directories.py" --env-file "$env_file" --deploy-directory "$root/deploy")"
+  work_directory_lines="$(python3 "$root/scripts/deploy_work_directories.py" --env-file "$env_file" --deploy-directory "$root/deploy" --directories)"
+  while IFS= read -r selected_compose_file; do
+    [[ -n "$selected_compose_file" ]] && workdir_overrides+=("$selected_compose_file")
+  done <<< "$workdir_override_lines"
+  while IFS= read -r work_directory; do
+    [[ -n "$work_directory" ]] && work_directories+=("$work_directory")
+  done <<< "$work_directory_lines"
+  for selected_compose_file in "${workdir_overrides[@]}"; do
+    [[ -n "$selected_compose_file" ]] && compose_files+=("$selected_compose_file")
+  done
+fi
+compose_arguments=(docker compose --env-file "$env_file" --project-name "$project")
+for selected_compose_file in "${compose_files[@]}"; do
+  compose_arguments+=(--file "$selected_compose_file")
+done
+component_compose_arguments=()
+for selected_compose_file in "${compose_files[@]}"; do
+  component_compose_arguments+=(--compose-file "$selected_compose_file")
+done
+for work_directory in "${work_directories[@]}"; do
+  if [[ -n "$work_directory" ]]; then
+    # 只建立用户明确配置的目录根并授权服务账号，不递归变更已有日志或下载文件。
+    docker run --rm --volume "$work_directory:/workdir" alpine:3.21 \
+      sh -ec 'mkdir -p /workdir; chown 10001:10001 /workdir; chmod 750 /workdir'
+  fi
+done
+
 # 首次 A/B 用 --multi-host 创建标记；以后按 dotenv 解析值自动预检，拒绝未知模式。
 if [[ ( "$component" == all || "$component" == worker ) ]] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?DEPLOY_TOPOLOGY[[:space:]]*=' "$env_file"; then
   topology="$(python3 "$root/scripts/deploy_cluster.py" topology "$env_file")"
@@ -189,23 +223,23 @@ configure_nfs() {
 if [[ "$component" == all ]]; then
   configure_nfs
   # 先完整构建，再替换旧 Worker；后续 up 使用同一镜像，避免刚完成证明的新 Worker 被二次重启。
-  docker compose --env-file "$env_file" --project-name "$project" --file "$compose_file" build
+  "${compose_arguments[@]}" build
   # 已运行 Worker 必须先由新镜像建立关闭证明，再停止旧容器；首次完整安装没有旧容器，
   # 仍走下方常规 Compose 启动，不能凭“未发现容器”释放历史 BLOCKED 任务。
-  if ! old_worker="$(docker compose --env-file "$env_file" --project-name "$project" --file "$compose_file" ps -q worker)"; then
+  if ! old_worker="$("${compose_arguments[@]}" ps -q worker)"; then
     echo "无法读取现有 Worker 容器，未开始完整部署" >&2
     exit 1
   fi
   journal="$(dirname "$env_file")/.worker-deployment-recovery-${project}.json"
   if [[ -n "$old_worker" || -f "$journal" ]]; then
-    python3 "$root/scripts/deploy_component.py" --component worker --project "$project" --compose-file "$compose_file" --env-file "$env_file" --no-build
+    python3 "$root/scripts/deploy_component.py" --component worker --project "$project" "${component_compose_arguments[@]}" --env-file "$env_file" --no-build
   fi
-  docker compose --env-file "$env_file" --project-name "$project" --file "$compose_file" up --no-build --detach --remove-orphans
-  python3 "$root/scripts/deploy_health.py" --project "$project" --compose-file "$compose_file" --env-file "$env_file"
+  "${compose_arguments[@]}" up --no-build --detach --remove-orphans
+  python3 "$root/scripts/deploy_health.py" --project "$project" "${component_compose_arguments[@]}" --env-file "$env_file"
 else
   # 独立部署不使用 --remove-orphans，避免误删同项目已运行的其它服务。
   if [[ "$component" == worker ]]; then configure_nfs; fi
-  python3 "$root/scripts/deploy_component.py" --component "$component" --project "$project" --compose-file "$compose_file" --env-file "$env_file"
+  python3 "$root/scripts/deploy_component.py" --component "$component" --project "$project" "${component_compose_arguments[@]}" --env-file "$env_file"
 fi
 
 # ES索引独立于采集：配置后派生只读sidecar，失败不撤销已恢复的Worker。

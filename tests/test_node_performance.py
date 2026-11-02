@@ -35,6 +35,9 @@ def test_policy_rejects_unknown_fields_and_enforces_documented_budgets():
         PerformancePolicy(bufferMiB=True)
     with pytest.raises(ValidationError):
         PerformancePolicy(readMiBPerSecond="50")
+    assert PerformancePolicy(writeConcurrency=1000).writeConcurrency == 1000
+    with pytest.raises(ValidationError):
+        PerformancePolicy(writeConcurrency=1001)
 
 
 def test_resource_limits_detects_v2_quota_memory_and_affinity(tmp_path):
@@ -227,10 +230,10 @@ def test_auto_updates_pressure_reason_after_read_budget_reaches_its_minimum():
     assert result["reason"] == "持续CPU压力"
 
 
-def test_manual_never_adapts_but_hard_cpu_and_memory_limits_constrain_it():
-    """手动预算不因遥测自动调节，但 128MiB 可用内存和单核不得允许过大缓冲或并发。"""
+def test_manual_never_adapts_and_preserves_explicit_high_write_concurrency():
+    """手动预算不因遥测自动调节；管理员明确配置的高并发不能被 AUTO 的 CPU 推导上限静默缩小。"""
     controller = PerformanceController()
-    policy = PerformancePolicy(mode="MANUAL", bufferMiB=512, writeConcurrency=32, readMiBPerSecond=200)
+    policy = PerformancePolicy(mode="MANUAL", bufferMiB=512, writeConcurrency=1000, readMiBPerSecond=200)
     first = controller.evaluate(policy, telemetry(cpuPercent=99), {"writeLatencyMs": 500, "limitMs": 200},
                                 limits=limits(cpu=1, available=128 * MIB, limit=256 * MIB), disk_percent=95,
                                 clock=lambda: START)
@@ -240,7 +243,20 @@ def test_manual_never_adapts_but_hard_cpu_and_memory_limits_constrain_it():
     assert first["state"] == later["state"] == "MANUAL"
     assert first["effective"] == later["effective"]
     assert first["effective"]["bufferMiB"] == 32
-    assert first["effective"]["writeConcurrency"] == 2
+    assert first["effective"]["writeConcurrency"] == 1000
+
+
+def test_auto_high_write_concurrency_remains_bounded_by_cpu_budget():
+    """AUTO 可保存 1000 作为上限，但实际值必须继续适配当前节点 CPU 配额。"""
+    result = PerformanceController().evaluate(
+        PerformancePolicy(mode="AUTO", writeConcurrency=1000), telemetry(),
+        {"writeLatencyMs": 1, "limitMs": 200}, limits=limits(cpu=1), disk_percent=20,
+        clock=lambda: START,
+    )
+
+    assert result["state"] == "NORMAL"
+    assert result["baseline"]["writeConcurrency"] == 2
+    assert result["effective"]["writeConcurrency"] == 2
 
 
 def test_cpu_quota_survives_unlimited_memory_and_low_memory_blocks_new_admission(tmp_path):

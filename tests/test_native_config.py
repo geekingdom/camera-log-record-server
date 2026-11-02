@@ -54,3 +54,14 @@ def test_independent_worker_requires_platform_credentials(tmp_path):
     create_config(path, "worker")
     with pytest.raises(ValueError, match="请填写"):
         validate(read_config(path), "worker")
+
+
+def test_empty_native_work_directories_remain_compatible_and_nonempty_paths_are_validated():
+    """新增目录默认空置，避免原生升级时把空文本解释为当前工作目录。"""
+    values = defaults()
+    validate(values, "all")
+    values["DOWNLOAD_OUTPUT_ROOT"] = "/mnt/durable/exports"
+    validate(values, "all")
+    values["DOWNLOAD_OUTPUT_ROOT"] = "relative/exports"
+    with pytest.raises(ValueError, match="DOWNLOAD_OUTPUT_ROOT"):
+        validate(values, "all")

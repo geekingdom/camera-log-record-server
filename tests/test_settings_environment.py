@@ -62,3 +62,9 @@ def test_integer_settings_reject_invalid_values(field, value):
     """环境文本兼容不得把布尔、小数或超范围值静默转为合法配置。"""
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **{field: value})
+
+
+def test_download_temporary_and_output_roots_cannot_overlap(tmp_path):
+    """成功收尾会删除临时作业目录，两种根相同会误删已发布输出。"""
+    with pytest.raises(ValidationError, match="不能相同"):
+        Settings(_env_file=None, download_temp_root=tmp_path, download_output_root=tmp_path)
