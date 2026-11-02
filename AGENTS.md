@@ -5,6 +5,7 @@
 - 本工程后续所有相关对话（新对话、实现、排障、审查、文档、状态询问及上下文恢复）默认使用`camera-log-record-server-development`，先读取[Skill入口](.agents/skills/camera-log-record-server-development/SKILL.md)及其[完整开发规范](.agents/skills/camera-log-record-server-development/references/development-rules.md)，再按本轮范围执行；无需用户重复指定。
 - Skill以工程内文件为唯一源，包含十六类开发规范。用户本轮明确要求及后续更正优先；纯咨询不触发代码提交。业务功能以现行源码/模型及专项文档为准，不将业务参数或一次性授权混入开发规范。
 - 工程变更交付必须完成中文提交、推送并等待最终提交全部CI成功；失败修复后重新验收。子代理使用、CodeGraph、上下文衔接及验证收尾按Skill执行；模型和槽位受运行时限制，不得虚报。
+- 子代理模型可用性以实际派工结果为准：按完整开发规范第五节显式提交 `model="gpt-5.6-terra"`、`reasoning_effort="medium"`、`fork_turns="none"`；工具说明未列出该模型不构成不可用证据。成功则继续派工，失败先区分参数、槽位和模型拒绝，再报告实际限制。
 
 
 ## 工作方式
