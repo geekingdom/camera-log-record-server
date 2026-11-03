@@ -1,12 +1,12 @@
 <script setup lang="ts">
 // 任务编辑器管理版本化配置保存和工作区切换；日志、归档、命令记录保持为独立功能模块。
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { ElMessage, ElMessageBox, type FormInstance } from "element-plus";
 import { api } from "../../shared/api";
 import { revealResourceCredential } from "../resources/resourceCredentialApi";
 import { confirmAction } from "../../shared/confirm";
 import { usePermissions } from "../../shared/permissions";
-import type { Resource, Task, Template } from "../../shared/types";
+import type { Resource, ResourceKind, Task, Template } from "../../shared/types";
 import { normalizeSshTarget, sshTargetOptions } from "./sshTarget";
 import CommandEditor from "../commands/CommandEditor.vue";
 import LiveLogs from "../logs/LiveLogs.vue";
@@ -49,7 +49,8 @@ const autoStart = ref(false),
   savingTemplate = ref(false),
   saving = ref(false),
   loading = ref(false);
-const resources = ref<Resource[]>([]), resourceLoading = ref(false);
+const resources = ref<Resource[]>([]), resourceLoading = ref(false),
+  resourceQuery = ref(""), resourcePage = ref(1), resourceTotal = ref(0);
 const serialServerMode = ref<"custom" | "resource">("custom");
 const templatePageSize = 20;
 const portTouched = ref(false),
@@ -66,6 +67,9 @@ let generation = 0;
 let templateGeneration = 0;
 let resourceGeneration = 0;
 let credentialGeneration = 0;
+let resourceSearchTimer: ReturnType<typeof setTimeout> | undefined;
+let resourceAbort: AbortController | undefined;
+const resourceKind = ref<ResourceKind>();
 const credentialLoading = ref(false);
 const usingSavedResourceCredentials = computed(() => !serial.value && form.value.useResourceCredentials !== false && Boolean(linkedResource.value));
 // 模板选择器独立分页；序号保证抽屉关闭、重开或翻页时旧响应不会覆盖当前页。
@@ -86,26 +90,47 @@ async function loadTemplatePage(page: number) {
     if (current === templateGeneration) templateLoading.value = false;
   }
 }
-async function loadResources() {
+async function loadResources(page = 1, search = resourceQuery.value) {
   if (!permissions.can("tasks:read")) return;
   const current = ++resourceGeneration;
+  resourceAbort?.abort();
+  resourceAbort = new AbortController();
   resourceLoading.value = true;
   try {
-    const items: Resource[] = [];
-    let page = 1;
-    let total = 0;
-    do {
-      const response = await api.resources(page, 100);
-      items.push(...response.items); total = response.total; page += 1;
-      if (!response.items.length) break;
-    } while (items.length < total && current === resourceGeneration);
-    if (current === resourceGeneration && open.value) resources.value = items;
+    const response = await api.resources(page, 20, { search: search || undefined, kind: resourceKind.value }, resourceAbort.signal);
+    if (current !== resourceGeneration || !open.value) return;
+    // 搜索翻页时仍保留两个已选资源，确保不会因它们不在当前结果页而失去合法选项。
+    const selected = resources.value.filter(item => [form.value.resourceId, form.value.serialServerResourceId].includes(item.id));
+    resources.value = [...selected, ...response.items.filter(item => !selected.some(saved => saved.id === item.id))];
+    resourcePage.value = response.page;
+    resourceTotal.value = response.total;
   } catch (error) {
-    if (current === resourceGeneration && open.value) ElMessage.error(error instanceof Error ? error.message : "读取设备资源失败");
+    if (current === resourceGeneration && open.value && !(error instanceof DOMException && error.name === "AbortError"))
+      ElMessage.error(error instanceof Error ? error.message : "读取设备资源失败");
   } finally {
     if (current === resourceGeneration) resourceLoading.value = false;
   }
 }
+function queueResourceSearch(search: string) {
+  ++resourceGeneration;
+  resourceAbort?.abort();
+  resourceQuery.value = search.trim();
+  if (resourceSearchTimer) clearTimeout(resourceSearchTimer);
+  resourceSearchTimer = setTimeout(() => { void loadResources(1); }, 250);
+}
+// 各选择器在服务端限定类型后分页，避免当前页被前端过滤成空白。
+function openResourceSearch(visible: boolean, kind?: ResourceKind) {
+  if (!visible) return;
+  resourceKind.value = kind;
+  resourceQuery.value = "";
+  if (resourceSearchTimer) clearTimeout(resourceSearchTimer);
+  void loadResources(1, "");
+}
+onBeforeUnmount(() => {
+  ++resourceGeneration;
+  resourceAbort?.abort();
+  if (resourceSearchTimer) clearTimeout(resourceSearchTimer);
+});
 async function applyResourceCredential(resource: Resource | undefined) {
   const current = ++credentialGeneration;
   if (!open.value || props.task || !resource || resource.kind !== "HIKVISION_NETWORK" || serial.value) return;
@@ -172,6 +197,8 @@ watch(
       templateLoading.value = false;
       savingTemplate.value = false;
       ++resourceGeneration;
+      resourceAbort?.abort();
+      if (resourceSearchTimer) clearTimeout(resourceSearchTimer);
       resourceLoading.value = false;
       credentialLoading.value = false;
       return;
@@ -180,6 +207,9 @@ watch(
     loading.value = true;
     saving.value = false;
     resources.value = props.initialResource ? [props.initialResource] : [];
+    resourceQuery.value = "";
+    resourcePage.value = 1;
+    resourceTotal.value = 0;
     workspace.value = props.initialWorkspace ?? "config";
     clearPassword.value = false;
     templateId.value = "";
@@ -187,7 +217,8 @@ watch(
     templatePage.value = 1;
     templateTotal.value = 0;
     void loadTemplatePage(1);
-    void loadResources();
+    resourceKind.value = task?.protocol === "TELNET_SERIAL" || props.initialResource?.kind === "SERIAL_SERVER" ? undefined : "HIKVISION_NETWORK";
+    void loadResources(1, "");
     autoStart.value = false;
     serialServerMode.value = task?.serialServerResourceId ? "resource" : "custom";
     portTouched.value = Boolean(task);
@@ -203,6 +234,11 @@ watch(
       loaded.sshTarget = normalizeSshTarget(loaded.protocol, loaded.sshTarget);
       form.value = structuredClone(loaded);
       original.value = structuredClone(loaded);
+      // 已关联资源可能不在首屏或搜索结果中；按标识回填，不把整目录下载到浏览器。
+      const selectedIds = [...new Set([loaded.resourceId, loaded.serialServerResourceId].filter((id): id is string => Boolean(id)))];
+      const selected = await Promise.all(selectedIds.map(id => resources.value.find(item => item.id === id) ?? api.resource(id)));
+      if (current !== generation || !open.value) return;
+      resources.value = [...selected, ...resources.value.filter(item => !selectedIds.includes(item.id))];
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : "读取任务失败");
     } finally {
@@ -400,16 +436,18 @@ async function save() {
                 </el-select>
               </el-form-item>
               <el-form-item v-if="!serial" label="设备资源" prop="resourceId">
-                <el-select v-model="form.resourceId" :loading="resourceLoading" :disabled="Boolean(props.task?.resourceId)" placeholder="选择已认证的海康设备">
+                <el-select v-model="form.resourceId" filterable remote :remote-method="queueResourceSearch" @visible-change="(visible: boolean) => openResourceSearch(visible, 'HIKVISION_NETWORK')" :loading="resourceLoading" :disabled="Boolean(props.task?.resourceId)" placeholder="输入资源名称或 IP 搜索">
                   <el-option v-for="item in resources.filter(resource => resource.kind === 'HIKVISION_NETWORK')" :key="item.id" :label="`${item.name} · ${item.ip}`" :value="item.id" />
+                  <template #footer><el-pagination v-if="resourceTotal > 20" v-model:current-page="resourcePage" :disabled="resourceLoading" :page-size="20" :total="resourceTotal" layout="prev, pager, next" small @current-change="(page: number) => loadResources(page)" /></template>
                 </el-select>
                 <small v-if="props.task?.resourceId" class="inline-option">已关联任务不能转移资源</small>
                 <small v-else-if="networkResourceUnavailable" class="inline-option">当前认证未成功，只能创建 Telnet 串口任务</small>
               </el-form-item>
               <template v-else-if="serial">
                 <el-form-item label="关联设备资源" prop="resourceId">
-                  <el-select v-model="form.resourceId" :loading="resourceLoading" :disabled="Boolean(props.task?.resourceId)" placeholder="选择海康网络设备">
+                  <el-select v-model="form.resourceId" filterable remote :remote-method="queueResourceSearch" @visible-change="(visible: boolean) => openResourceSearch(visible)" :loading="resourceLoading" :disabled="Boolean(props.task?.resourceId)" placeholder="输入资源名称或 IP 搜索">
                     <el-option v-for="item in resources" :key="item.id" :label="`${item.name} · ${item.ip}`" :value="item.id" />
+                    <template #footer><el-pagination v-if="resourceTotal > 20" v-model:current-page="resourcePage" :disabled="resourceLoading" :page-size="20" :total="resourceTotal" layout="prev, pager, next" small @current-change="(page: number) => loadResources(page)" /></template>
                   </el-select>
                 </el-form-item>
                 <el-form-item v-if="!serialServerOwnedTask" label="串口服务器来源">
@@ -418,8 +456,9 @@ async function save() {
                   </el-radio-group>
                 </el-form-item>
                 <el-form-item v-if="!serialServerOwnedTask && serialServerMode === 'resource'" label="串口服务器资源" prop="serialServerResourceId">
-                  <el-select v-model="form.serialServerResourceId" :loading="resourceLoading" placeholder="选择串口服务器">
+                  <el-select v-model="form.serialServerResourceId" filterable remote :remote-method="queueResourceSearch" @visible-change="(visible: boolean) => openResourceSearch(visible, 'SERIAL_SERVER')" :loading="resourceLoading" placeholder="输入资源名称或 IP 搜索">
                     <el-option v-for="item in resources.filter(resource => resource.kind === 'SERIAL_SERVER')" :key="item.id" :label="`${item.name} · ${item.ip}`" :value="item.id" />
+                    <template #footer><el-pagination v-if="resourceTotal > 20" v-model:current-page="resourcePage" :disabled="resourceLoading" :page-size="20" :total="resourceTotal" layout="prev, pager, next" small @current-change="(page: number) => loadResources(page)" /></template>
                   </el-select>
                 </el-form-item>
               </template>
@@ -439,6 +478,7 @@ async function save() {
               <el-form-item label="用户名" prop="username"
                 ><el-input v-model="form.username" autocomplete="off" @input="form.useResourceCredentials = false"
               /></el-form-item>
+              <el-form-item label="备注" class="task-remark"><el-input v-model="form.description" type="textarea" :rows="2" maxlength="2000" show-word-limit /></el-form-item>
               <el-form-item
                 :label="props.task ? '密码（留空保持原值）' : '密码'"
                 prop="password"
@@ -523,3 +563,7 @@ async function save() {
     >
   </el-drawer>
 </template>
+
+<style scoped>
+.task-remark { grid-column: 1 / -1; }
+</style>

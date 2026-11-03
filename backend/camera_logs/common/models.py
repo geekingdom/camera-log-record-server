@@ -189,7 +189,7 @@ class TaskPatch(Model):
     """按乐观锁版本局部更新采集任务；未提供的字段保持原值。"""
     version: int = Field(ge=1, description='当前配置版本号，用于乐观锁并发修改校验。')
     name: str | None = Field(default=None, description='资源、任务、模板、节点或服务账号的用户可识别名称。')
-    description: str | None = Field(default=None, description='资源、任务、命令模板或常用命令的补充业务说明。')
+    description: str | None = Field(default=None, max_length=2000, description='任务的管理备注；不参与采集连接、命令配置或调度，编辑不会重启采集。')
     protocol: Literal["SSH", "TELNET_DEVICE", "TELNET_SERIAL"] | None = Field(default=None, description='采集协议：SSH 通过安全Shell连接，TELNET_DEVICE 登录网络设备，TELNET_SERIAL 读取串口服务器；串口任务不支持暂停。')
     sshTarget: Literal["HOST", "SLAVE_1", "SLAVE_2", "SLAVE_3"] | None = Field(default=None, description='SSH 日志采集目标：HOST 为默认主机；SLAVE_1、SLAVE_2、SLAVE_3 分别为指定从机。从机独立确认协议模式和目标身份；运行期间每60秒复用采集连接执行ifconfig，身份不匹配或无法确认时关闭连接并重新切换；不消耗用户定时命令预算。仅 SSH 可选择从机。')
     ip: str | None = Field(default=None, description='设备资源、串口服务器或采集连接目标的 IPv4/IPv6 地址。')

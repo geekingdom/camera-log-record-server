@@ -74,6 +74,7 @@ try {
   for (const width of [1440, 390, 320]) {
     const commandRequestStart = commandRequests.length;
     let taskReads = 0;
+    let liveSocket;
     let showDebugError = false;
     const context = await browser.newContext({ viewport: { width, height: 900 } });
     await context.addInitScript(currentToken => {
@@ -105,6 +106,7 @@ try {
       throw new Error(`未模拟的请求：${request.method()} ${path}`);
     });
     await context.routeWebSocket("**/api/v1/tasks/*/logs", socket => {
+      liveSocket = socket;
       socket.onMessage(() => socket.send(JSON.stringify({ type: "data", data: Buffer.from(text).toString("base64"), fileId: "terminal-file", sessionId: "terminal-session", offset: 0, cursor: "terminal-cursor" })));
     });
     const page = await context.newPage();
@@ -149,6 +151,21 @@ try {
     assert.ok(after >= before, "下一个匹配必须定位虚拟行");
     await page.getByRole("button", { name: "上一个匹配", exact: true }).click();
     assert.ok(await terminal.locator(".log-search-active").count() >= 1, "活动匹配必须有独立高亮");
+
+    // 非空查询固定当前显示快照；持续输入不得重新触发全缓存搜索，关闭后可看到新正文。
+    await find.fill("post-search-arrival");
+    await page.getByText("0/0", { exact: true }).waitFor();
+    const appended = "INFO post-search-arrival\n";
+    liveSocket.send(JSON.stringify({ type: "data", data: Buffer.from(appended).toString("base64"),
+      fileId: "terminal-file", sessionId: "terminal-session", offset: Buffer.byteLength(text), cursor: "terminal-next" }));
+    await page.waitForTimeout(350);
+    assert.equal(await page.getByText("0/0", { exact: true }).count(), 1, "搜索快照不能被新帧重扫");
+    await page.getByRole("button", { name: "关闭查找", exact: true }).click();
+    await page.waitForTimeout(150);
+    await terminal.evaluate(element => { element.scrollTop = element.scrollHeight; element.dispatchEvent(new Event("scroll")); });
+    await terminal.locator(".log-line").filter({ hasText: "post-search-arrival" }).waitFor();
+    await page.getByRole("button", { name: "查找日志", exact: true }).click();
+    await page.getByRole("textbox", { name: "查找日志", exact: true }).fill("target-match");
 
     const command = page.getByRole("textbox", { name: "输入手工命令", exact: true });
     const imeEvents = [];

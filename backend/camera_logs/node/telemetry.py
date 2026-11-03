@@ -1,5 +1,6 @@
 """线程安全采样节点资源；内部回环和容器桥接流量不计入节点网络吞吐。"""
 import os
+import shutil
 import threading
 import time
 from datetime import UTC, datetime
@@ -20,8 +21,9 @@ def _internal_interface(name):
 class TelemetrySampler:
     """保存前一时刻 CPU 时间和网络计数，首样本及计数回退均保持未知。"""
 
-    def __init__(self, host_proc_root: Path | None = None):
+    def __init__(self, host_proc_root: Path | None = None, storage_paths: dict[str, Path] | None = None):
         self.host_proc_root, self.previous = host_proc_root, None
+        self.storage_paths = storage_paths or {}
 
     def sample(self):
         """读取单次一致快照，并公布实际参与网络累计的网卡与统计口径。"""
@@ -77,7 +79,36 @@ class TelemetrySampler:
             "networkInterfaces": sorted(counters),
             "networkAccounting": NETWORK_ACCOUNTING,
             "networkSampleSeconds": network_sample_seconds,
+            "storage": self._storage(),
         }
+
+    def _storage(self):
+        """按实际文件系统去重采样配置目录，慢挂载只在遥测线程中读取。
+
+        同一设备号的目录合并为一个挂载点，roles 仍完整保留，避免把同一磁盘的
+        多个工作目录错误相加。采样失败仅标记该挂载点未知，由准入层保守处理。
+        """
+        points = {}
+        for role, configured in self.storage_paths.items():
+            path = Path(configured)
+            try:
+                # 新配置的外置工作目录可以尚未由任何任务创建；在遥测线程中先建立
+                # 根目录，再读实际文件系统，不能把合法空目录永久误判为 UNKNOWN。
+                path.mkdir(parents=True, exist_ok=True)
+                resolved = path.resolve()
+                device = resolved.stat().st_dev
+                usage = shutil.disk_usage(resolved)
+            except OSError as error:
+                key = f"unknown:{role}"
+                points[key] = {"roles": [role], "path": str(path), "status": "UNKNOWN",
+                               "error": type(error).__name__}
+                continue
+            point = points.setdefault(device, {"filesystemId": str(device), "roles": [], "path": str(resolved), "status": "OK",
+                                               "totalBytes": usage.total, "usedBytes": usage.used,
+                                               "freeBytes": usage.free,
+                                               "percent": usage.used / usage.total * 100 if usage.total else None})
+            point["roles"].append(role)
+        return list(points.values())
 
     @staticmethod
     def _cpu_total(cpu):

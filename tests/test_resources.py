@@ -621,18 +621,23 @@ def test_network_resource_patch_reauthenticates_and_allows_identity_change(resou
         return {"model": "DS-2CD", "subSerialNumber": "SN1", "softwareVersion": "V5.8"}
 
     monkeypatch.setattr("camera_logs.resources.api.authenticate_network_resource", verified)
-    body = {"name": "原名称", "kind": "HIKVISION_NETWORK", "ip": "192.0.2.30", "username": "admin", "password": "old"}
+    body = {"name": "原名称", "description": "机柜 A", "kind": "HIKVISION_NETWORK", "ip": "192.0.2.30", "username": "admin", "password": "old"}
     created = resource_client.post("/api/v1/resources", headers={"Idempotency-Key": "patch-create"}, json=body).json()
     patched_body = body | {"name": "新名称", "password": ""}
 
     patched = resource_client.patch(f"/api/v1/resources/{created['id']}", json=patched_body | {"version": 1})
     assert patched.status_code == 200, patched.text
     assert patched.json()["name"] == "新名称"
+    assert patched.json()["description"] == "机柜 A"
     assert patched.json()["version"] == 2
     assert patched.json()["softwareVersion"] == "V5.8"
     assert calls[-1]["password"] == "old"
+    omitted_description = {key: value for key, value in patched_body.items() if key != "description"}
+    preserved = resource_client.patch(f"/api/v1/resources/{created['id']}", json=omitted_description | {"version": 2})
+    assert preserved.status_code == 200, preserved.text
+    assert preserved.json()["description"] == "机柜 A"
     assert resource_client.patch(f"/api/v1/resources/{created['id']}", json=patched_body | {"version": 1}).status_code == 409
-    assert resource_client.patch(f"/api/v1/resources/{created['id']}", json=patched_body | {"version": 2, "ip": "192.0.2.31"}).status_code == 422
+    assert resource_client.patch(f"/api/v1/resources/{created['id']}", json=patched_body | {"version": 3, "ip": "192.0.2.31"}).status_code == 422
 
 
 def test_resource_task_summary_distinguishes_collecting_from_unsettled_tasks(resource_client):
@@ -853,3 +858,45 @@ def test_done_resource_reconciles_legacy_visible_task_and_paused_run():
     assert task["status"] == "STOPPED"
     assert task["resourceDeleted"] is True
     assert lock_count == 0
+
+
+def test_resource_list_batches_embedded_task_reads_per_page(resource_client, monkeypatch):
+    """资源列表的内嵌任务按分页资源批量读取，保留每资源 ID 排序和上限。"""
+    repo = resource_client.app.state.repo
+    resource_client.portal.call(repo.db.resources.insert_many, [
+        {"id": "batch-a", "name": "批量 A", "kind": "SERIAL_SERVER", "ip": "192.0.2.171"},
+        {"id": "batch-b", "name": "批量 B", "kind": "SERIAL_SERVER", "ip": "192.0.2.172"},
+    ])
+    resource_client.portal.call(repo.db.tasks.insert_many, [
+        {"id": "b-task", "resourceId": "batch-a", "deletedAt": None},
+        {"id": "a-task", "resourceId": "batch-a", "deletedAt": None},
+        {"id": "c-task", "resourceId": "batch-b", "deletedAt": None},
+    ])
+    collection_type = type(repo.db.tasks)
+    original_find = collection_type.find
+    original_aggregate = collection_type.aggregate
+    reads = {"find": 0, "taskAggregate": 0, "resourceAggregate": 0}
+
+    def count_task_reads(self, *args, **kwargs):
+        if self.name == "tasks":
+            reads["find"] += 1
+        return original_find(self, *args, **kwargs)
+
+    def count_task_aggregates(self, *args, **kwargs):
+        if self.name == "tasks":
+            reads["taskAggregate"] += 1
+        if self.name == "resources":
+            reads["resourceAggregate"] += 1
+        return original_aggregate(self, *args, **kwargs)
+
+    monkeypatch.setattr(collection_type, "find", count_task_reads)
+    monkeypatch.setattr(collection_type, "aggregate", count_task_aggregates)
+    response = resource_client.get("/api/v1/resources?pageSize=2&taskLimit=1")
+
+    assert response.status_code == 200, response.text
+    values = {item["id"]: item for item in response.json()["items"]}
+    # MongoMock lookup 兼容由 conftest 改写；仍是一条资源聚合，不产生逐资源读取。
+    assert reads == {"find": 0, "taskAggregate": 1, "resourceAggregate": 1}
+    assert values["batch-a"]["tasks"] == [{"id": "a-task", "resourceId": "batch-a"}]
+    assert values["batch-a"]["tasksTruncated"] is True
+    assert values["batch-b"]["tasks"] == [{"id": "c-task", "resourceId": "batch-b"}]

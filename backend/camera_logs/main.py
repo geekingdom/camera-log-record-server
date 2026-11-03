@@ -52,11 +52,12 @@ def create_app(settings=None, db=None):
                 if settings.start_background:
                     from camera_logs.common.record_maintenance import record_maintenance_loop
                     from camera_logs.logs.job_lease import recovery_loop
+                    from camera_logs.node.history import history_loop
                     from camera_logs.resources.health import health_loop
                     from camera_logs.tasks.scheduler import scheduler_loop
                     background = [asyncio.create_task(scheduler_loop(repo)), asyncio.create_task(health_loop(repo)),
                                   asyncio.create_task(recovery_loop(repo)), asyncio.create_task(record_maintenance_loop(repo)),
-                                  asyncio.create_task(service_log_retention_loop(repo))]
+                                  asyncio.create_task(service_log_retention_loop(repo)), asyncio.create_task(history_loop(repo))]
                 try:
                     yield
                 finally:
@@ -151,6 +152,8 @@ def create_app(settings=None, db=None):
     install_common_command_routes(app, repo)
     from camera_logs.commands.api import install_command_routes
     install_command_routes(app, repo, listing)
+    from camera_logs.node.history_api import install_node_history_routes
+    install_node_history_routes(app)
 
     from camera_logs.logs.api import install_log_routes
     install_log_routes(app)

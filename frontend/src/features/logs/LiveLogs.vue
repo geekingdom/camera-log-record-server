@@ -12,12 +12,11 @@ import {
   type LiveLogFrame,
   type LiveLogRange,
 } from "../../shared/composables/liveLogBuffer";
-import { stripTerminalControls } from "../../shared/terminalDisplay";
 import { websocketUrl } from "../../shared/websocketUrl";
 import LiveLogRanges from "./LiveLogRanges.vue";
 import LogFindBar from "./LogFindBar.vue";
 import LogText from "./LogText.vue";
-import { findTextMatches } from "./logText";
+import { LiveLogSearch, type LiveLogSearchMatch } from "./liveLogSearch";
 import { appendCommandHistory, commandSuggestionItems, readCommandHistory, writeCommandHistory } from "./liveCommandHistory";
 import { shouldReconnectLiveSocket } from "./liveSocketClose";
 
@@ -94,6 +93,10 @@ const follow = ref(true);
 const findOpen = ref(false);
 const findQuery = ref("");
 const activeMatchIndex = ref(0);
+const search = new LiveLogSearch();
+const matches = ref<LiveLogSearchMatch[]>([]);
+let searchTimer: number | undefined;
+const SEARCH_LINES_PER_SLICE = 250;
 const fontSize = ref(12);
 const consoleRef = ref<HTMLElement>();
 const rowHeight = 24;
@@ -110,17 +113,11 @@ const last = computed(() =>
 );
 // buffer 保留原始行与 offset；只为当前虚拟视口生成去终端控制码的显示文本。
 const visible = computed(() => lines.value.slice(first.value, last.value));
-const matches = computed(() => {
-  const result: Array<{ line: number; start: number }> = [];
-  for (let line = 0; line < lines.value.length && result.length < 1000; line += 1) {
-    for (const match of findTextMatches(stripTerminalControls(lines.value[line]), findQuery.value)) {
-      result.push({ line, start: match.start });
-      if (result.length >= 1000) break;
-    }
-  }
-  return result;
+const matchesTruncated = computed(() => {
+  // search 本身不是响应式对象；依赖命中数组才能让 1000 上限提示随分片扫描立即更新。
+  void matches.value.length;
+  return search.truncated;
 });
-const matchesTruncated = computed(() => matches.value.length >= 1000);
 const activeMatch = computed(() => matches.value[activeMatchIndex.value]);
 const commandCandidates = computed(() => commandSuggestionItems(commandHistory.value, command.value, commonCommands.value));
 const topSpacer = computed(() => ({
@@ -202,8 +199,8 @@ function scheduleSync() {
     // 范围列表独立于暂停视图刷新；读取窗口自行冻结选中的范围终点。
     missingRanges.value = buffer.missingRanges.map(range => ({ ...range }));
     droppedRangeCount.value = buffer.droppedRangeCount;
-    // 查找时冻结显示快照，接收器和 buffer 仍继续写入，防止定位被新日志挤走。
-    if (pausedView.value || Boolean(findQuery.value && matches.value.length)) {
+    // 查找时冻结显示快照，接收器和 buffer 仍继续写入，防止无命中时每 100ms 热重扫。
+    if (pausedView.value || Boolean(findQuery.value)) {
       if (!forceViewRefresh) return;
     }
     forceViewRefresh = false;
@@ -213,6 +210,21 @@ function scheduleSync() {
     if (follow.value && !pausedView.value)
       consoleRef.value?.scrollTo({ top: consoleRef.value.scrollHeight });
   }, 100);
+}
+function scanSearchSlice() {
+  searchTimer = undefined;
+  if (!findQuery.value) return;
+  const pending = search.scan(SEARCH_LINES_PER_SLICE);
+  matches.value = search.matches.slice();
+  if (activeMatchIndex.value >= matches.value.length) activeMatchIndex.value = 0;
+  if (pending) searchTimer = window.setTimeout(scanSearchSlice, 0);
+}
+function beginSearch() {
+  window.clearTimeout(searchTimer);
+  if (!findQuery.value) { matches.value = []; return; }
+  lines.value = buffer.lines;
+  search.begin(lines.value, findQuery.value);
+  scanSearchSlice();
 }
 function close() {
   generation += 1;
@@ -379,12 +391,11 @@ watch(() => [props.userId, props.taskId], () => {
   commandHistoryIndex.value = -1;
   commandHistory.value = readCommandHistory(props.userId, props.taskId);
 }, { immediate: true });
-watch(matches, value => { if (activeMatchIndex.value >= value.length) activeMatchIndex.value = 0; });
 watch(findQuery, async () => {
   activeMatchIndex.value = 0;
+  beginSearch();
   await nextTick();
-  if (findQuery.value) locate(0);
-  else scheduleSync();
+  if (findQuery.value) locate(0); else scheduleSync();
 });
 // 日志窗高度随抽屉/工作台变化，虚拟列表按实际高度计算，避免放大后底部空白。
 const resize = new ResizeObserver(entries => {
@@ -394,7 +405,7 @@ watch(consoleRef, (current, previous) => {
   if (previous) resize.unobserve(previous);
   if (current) resize.observe(current);
 });
-onBeforeUnmount(() => { debugNotice?.close(); stateGeneration++; commandGeneration++; commonCommandsGeneration++; displaySettingsGeneration++; clearTimeout(stateTimer); clearTimeout(displaySettingsTimer); resize.disconnect(); close(); });
+onBeforeUnmount(() => { debugNotice?.close(); stateGeneration++; commandGeneration++; commonCommandsGeneration++; displaySettingsGeneration++; clearTimeout(stateTimer); clearTimeout(displaySettingsTimer); clearTimeout(searchTimer); resize.disconnect(); close(); });
 </script>
 <template>
   <section class="form-section runtime runtime-terminal">

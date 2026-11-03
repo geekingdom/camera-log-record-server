@@ -14,6 +14,7 @@ class ResourceInput(Model):
 
 
     name: str | None = Field(default=None, max_length=128, description="可省略；空白时保存为规范 IP")
+    description: str | None = Field(default=None, max_length=2000, description='设备资源的管理备注；省略或 null 表示未填写，不参与设备认证、采集连接或任务调度。')
     kind: Literal["HIKVISION_NETWORK", "SERIAL_SERVER"] = Field(description='设备类型：HIKVISION_NETWORK 为海康网络设备，SERIAL_SERVER 为串口服务器。')
     ip: str = Field(description='设备资源、串口服务器或采集连接目标的 IPv4/IPv6 地址。')
     username: str = Field(default="", max_length=256, description='登录设备或平台账户使用的用户名。')
@@ -75,6 +76,7 @@ class ResourcePatch(Model):
 
     version: int = Field(ge=1, description='当前配置版本号，用于乐观锁并发修改校验。')
     name: str = Field(min_length=1, max_length=128, description='资源、任务、模板、节点或服务账号的用户可识别名称。')
+    description: str | None = Field(default=None, max_length=2000, description='设备资源的管理备注；省略或 null 表示未填写，不参与设备认证、采集连接或任务调度。')
     kind: Literal["HIKVISION_NETWORK", "SERIAL_SERVER"] = Field(description='设备类型：HIKVISION_NETWORK 为海康网络设备，SERIAL_SERVER 为串口服务器。')
     ip: str = Field(description='设备资源、串口服务器或采集连接目标的 IPv4/IPv6 地址。')
     username: str = Field(default="", max_length=256, description='登录设备或平台账户使用的用户名。')

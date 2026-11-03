@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -15,6 +16,26 @@ from mongomock_motor import AsyncMongoMockClient
 pytestmark = pytest.mark.usefixtures("known_node_resources")
 
 
+def storage_sample(*, log: float = 50, archive: float | None = None, download: float | None = None):
+    """模拟遥测线程已完成的实际文件系统快照，不回退到旧 Worker 同步磁盘调用。"""
+    points = [{"filesystemId": "log", "roles": ["log"], "status": "OK", "percent": log,
+               "totalBytes": 100, "usedBytes": log, "freeBytes": 100 - log}]
+    archive_percent, download_percent = archive if archive is not None else 50, download if download is not None else 50
+    points.append({"filesystemId": "archive", "roles": ["archiveScratch", "archiveSpool"], "status": "OK", "percent": archive_percent,
+                   "totalBytes": 100, "usedBytes": archive_percent, "freeBytes": 100 - archive_percent})
+    points.append({"filesystemId": "download", "roles": ["downloadTemp", "downloadOutput"], "status": "OK", "percent": download_percent,
+                   "totalBytes": 100, "usedBytes": download_percent, "freeBytes": 100 - download_percent})
+    return {"sampledAt": datetime.now(UTC), "scope": "HOST", "status": "OK", "cpuPercent": 10,
+            "memoryPercent": 10, "resourceLimits": {"effectiveCpu": 2, "memoryLimitBytes": 1_000_000_000,
+                                                        "memoryAvailableBytes": 900_000_000, "source": "TEST"}, "storage": points}
+
+
+def freeze_telemetry(worker):
+    """本组测试只校验 Worker 消费已完成快照，不另启真实采样线程覆盖注入值。"""
+    worker.telemetry.start_if_idle = lambda: None
+    worker.telemetry.sample_started = time.monotonic()
+
+
 @pytest.mark.parametrize("percent", [90, 95, 100])
 async def test_pending_task_waits_for_disk_recovery_before_connecting(tmp_path, percent):
     repo = Repository(AsyncMongoMockClient().db, Settings(
@@ -23,17 +44,19 @@ async def test_pending_task_waits_for_disk_recovery_before_connecting(tmp_path, 
     await repo.db.tasks.insert_one({"id": "pending", "runId": "run", "nodeId": repo.settings.node_id,
                                     "status": "PENDING", "desiredState": "RUNNING"})
     worker = Worker(repo)
+    freeze_telemetry(worker)
+    worker.telemetry.value = storage_sample(log=percent)
     worker.last_maintenance = time.monotonic()
-    with patch("camera_logs.node.worker.shutil.disk_usage", return_value=SimpleNamespace(
-            used=percent, total=100, free=100-percent)), patch("camera_logs.node.worker.SessionRuntime") as factory:
+    with patch("camera_logs.node.worker.SessionRuntime") as factory:
         await worker.tick()
         factory.assert_not_called()
         assert not worker.active
         task = await repo.get("tasks", "pending")
         assert task["status"] == "PENDING" and task["runId"] == "run"
         assert not (await repo.db.nodes.find_one({}))["accepting"]
-    with patch("camera_logs.node.worker.shutil.disk_usage", return_value=SimpleNamespace(
-            used=89, total=100, free=11)), patch("camera_logs.node.worker.SessionRuntime") as factory:
+    worker.telemetry.value = storage_sample(log=89)
+    worker.performance_controller = type("FreshController", (), {"evaluate": lambda *_args, **_kwargs: {"effective": {"bufferMiB": 10, "writeConcurrency": 1, "batchKiB": 1, "flushIntervalMs": 1, "readMiBPerSecond": 1}, "state": "NORMAL", "admissionBlocked": False}})()
+    with patch("camera_logs.node.worker.SessionRuntime") as factory:
         await worker.tick()
         factory.assert_called_once()
         assert "pending" in worker.active
@@ -44,11 +67,11 @@ async def test_disk_alerts_record_transitions_without_repeating_each_tick(tmp_pa
         encryption_key=Fernet.generate_key().decode(), log_root=tmp_path))
     await repo.initialize()
     worker = Worker(repo)
+    freeze_telemetry(worker)
     worker.last_maintenance = time.monotonic()
     for percent in [79, 80, 81, 90, 91, 95, 96, 79]:
-        with patch("camera_logs.node.worker.shutil.disk_usage", return_value=SimpleNamespace(
-                used=percent, total=100, free=100-percent)):
-            await worker.tick()
+        worker.telemetry.value = storage_sample(log=percent)
+        await worker.tick()
     events = [event async for event in repo.db.events.find({"type": "DISK_PRESSURE_CHANGED"})]
     assert [event["level"] for event in events] == ["WARNING", "NO_ADMISSION", "CRITICAL", "NORMAL"]
 
@@ -66,9 +89,10 @@ async def test_waiting_task_can_stop_without_opening_a_connection(tmp_path, rest
         await repo.db.operations.insert_one({"id": identifier, "taskId": "pending",
                                              "desiredState": desired, "status": "PENDING"})
     worker = Worker(repo)
+    freeze_telemetry(worker)
+    worker.telemetry.value = storage_sample(log=95)
     worker.last_maintenance = time.monotonic()
-    with patch("camera_logs.node.worker.shutil.disk_usage", return_value=SimpleNamespace(
-            used=95, total=100, free=5)), patch("camera_logs.node.worker.SessionRuntime") as factory:
+    with patch("camera_logs.node.worker.SessionRuntime") as factory:
         await worker.tick()
         factory.assert_not_called()
     task = await repo.get("tasks", "pending")
@@ -93,12 +117,12 @@ async def test_existing_collection_only_stops_at_critical_disk_pressure(tmp_path
                               background=asyncio.get_running_loop().create_future(),
                               background_failure=lambda: None, stop=AsyncMock())
     worker = Worker(repo)
+    freeze_telemetry(worker)
+    worker.telemetry.value = storage_sample(log=percent)
     worker.active[task["id"]] = runtime
     worker.last_maintenance = time.monotonic()
-    with patch("camera_logs.node.worker.shutil.disk_usage", return_value=SimpleNamespace(
-            used=percent, total=100, free=100-percent)):
-        await worker.tick()
-        await asyncio.gather(*worker.releases.values())
+    await worker.tick()
+    await asyncio.gather(*worker.releases.values())
     assert runtime.stop.await_count == int(stopped)
     result = await repo.get("tasks", "active")
     if stopped:
@@ -106,6 +130,32 @@ async def test_existing_collection_only_stops_at_critical_disk_pressure(tmp_path
         assert "磁盘" in result["error"]
     else:
         assert result["status"] == "COLLECTING" and task["id"] in worker.active
+
+
+@pytest.mark.parametrize("role", ["archive", "download"])
+async def test_external_storage_pressure_does_not_stop_existing_collection(tmp_path, role):
+    """外置归档/下载盘满不能复用正文盘的保护性断开语义。"""
+    repo = Repository(AsyncMongoMockClient().db, Settings(
+        encryption_key=Fernet.generate_key().decode(), log_root=tmp_path))
+    await repo.initialize()
+    task = {"id": "active", "runId": "run", "nodeId": repo.settings.node_id,
+            "status": "COLLECTING", "desiredState": "RUNNING"}
+    await repo.db.tasks.insert_one(task)
+    runtime = SimpleNamespace(task=task, input_bytes=0, stopping=False, error=None,
+                              background=asyncio.get_running_loop().create_future(),
+                              background_failure=lambda: None, stop=AsyncMock())
+    worker = Worker(repo)
+    freeze_telemetry(worker)
+    worker.active[task["id"]] = runtime
+    worker.last_maintenance = time.monotonic()
+    worker.telemetry.value = storage_sample(log=50, archive=96 if role == "archive" else None,
+                                            download=96 if role == "download" else None)
+    await worker.tick()
+    heartbeat = await repo.get("nodes", repo.settings.node_id)
+    assert runtime.stop.await_count == 0
+    assert (heartbeat["storageAdmission"]["collectingBlocked"] if role == "archive"
+            else heartbeat["storageAdmission"]["downloadBlocked"])
+    assert heartbeat["accepting"] is (role == "download")
 
 
 async def test_slow_write_blocks_new_connection_without_stopping_existing_collection(tmp_path):
@@ -131,11 +181,11 @@ async def test_slow_write_blocks_new_connection_without_stopping_existing_collec
         stop=AsyncMock(),
     )
     worker = Worker(repo)
+    freeze_telemetry(worker)
+    worker.telemetry.value = storage_sample()
     worker.active[active_task["id"]] = runtime
     worker.last_maintenance = time.monotonic()
-    disk = SimpleNamespace(used=50, total=100, free=50)
-    with patch("camera_logs.node.worker.shutil.disk_usage", return_value=disk), \
-            patch("camera_logs.node.worker.SessionRuntime") as factory:
+    with patch("camera_logs.node.worker.SessionRuntime") as factory:
         await worker.tick()
         factory.assert_not_called()
         heartbeat = await repo.get("nodes", repo.settings.node_id)
@@ -231,15 +281,15 @@ async def test_write_pressure_events_only_record_threshold_crossings(tmp_path):
     )
     await repo.db.tasks.insert_one(task)
     worker = Worker(repo)
+    freeze_telemetry(worker)
+    worker.telemetry.value = storage_sample()
     worker.active[task["id"]] = runtime
     worker.last_maintenance = time.monotonic()
-    disk = SimpleNamespace(used=50, total=100, free=50)
-    with patch("camera_logs.node.worker.shutil.disk_usage", return_value=disk):
-        await worker.tick()
-        await worker.tick()
-        metrics["p99Ms"] = 200.0
-        await worker.tick()
-        await worker.tick()
+    await worker.tick()
+    await worker.tick()
+    metrics["p99Ms"] = 200.0
+    await worker.tick()
+    await worker.tick()
     events = [event async for event in repo.db.events.find({"type": "WRITE_PRESSURE_CHANGED"})]
     assert [event["level"] for event in events] == ["NO_ADMISSION", "NORMAL"]
     assert [event["previousLevel"] for event in events] == ["NORMAL", "NO_ADMISSION"]
@@ -258,10 +308,11 @@ async def test_input_rate_limit_blocks_new_runtime_but_keeps_existing(tmp_path):
     runtime = SimpleNamespace(task=active, input_bytes=0, stopping=False, error=None,
         background=asyncio.get_running_loop().create_future(), background_failure=lambda: None, stop=AsyncMock())
     worker = Worker(repo)
+    freeze_telemetry(worker)
+    worker.telemetry.value = storage_sample()
     worker.active["active"] = runtime
     worker.last_maintenance = time.monotonic()
-    with patch("camera_logs.node.worker.shutil.disk_usage", return_value=SimpleNamespace(used=1, total=100, free=99)), \
-         patch.object(worker.input_rate, "sample", side_effect=[1024 * 1024, 0]), \
+    with patch.object(worker.input_rate, "sample", side_effect=[1024 * 1024, 0]), \
          patch("camera_logs.node.worker.SessionRuntime") as factory:
         await worker.tick()
         factory.assert_not_called()
@@ -271,3 +322,46 @@ async def test_input_rate_limit_blocks_new_runtime_but_keeps_existing(tmp_path):
         factory.assert_called_once()
         assert (await repo.get("nodes", repo.settings.node_id))["accepting"]
         runtime.stop.assert_not_awaited()
+
+
+async def test_unknown_or_stale_storage_blocks_new_collection_and_download_but_not_active_runtime(tmp_path):
+    """首轮、超时或过期采样只能保守关闭新准入，不能据此断开既有接收器。"""
+    repo = Repository(AsyncMongoMockClient().db, Settings(
+        encryption_key=Fernet.generate_key().decode(), log_root=tmp_path))
+    await repo.initialize()
+    active_task = {"id": "active", "runId": "active-run", "nodeId": repo.settings.node_id,
+                   "status": "COLLECTING", "desiredState": "RUNNING"}
+    pending_task = {"id": "pending", "runId": "pending-run", "nodeId": repo.settings.node_id,
+                    "status": "PENDING", "desiredState": "RUNNING"}
+    await repo.db.tasks.insert_many([active_task, pending_task])
+    runtime = SimpleNamespace(task=active_task, input_bytes=0, stopping=False, error=None,
+                              background=asyncio.get_running_loop().create_future(),
+                              background_failure=lambda: None, stop=AsyncMock())
+    worker = Worker(repo)
+    freeze_telemetry(worker)
+    worker.telemetry.value.pop("storage", None)  # 明确注入首轮尚无存储样本。
+    worker.active[active_task["id"]] = runtime
+    worker.last_maintenance = time.monotonic()
+
+    with patch("camera_logs.node.worker.SessionRuntime") as factory:
+        await worker.tick()
+        heartbeat = await repo.get("nodes", repo.settings.node_id)
+        factory.assert_not_called()
+        runtime.stop.assert_not_awaited()
+        assert heartbeat["storageAdmission"] == {"collectingBlocked": True, "downloadBlocked": True}
+        assert heartbeat["accepting"] is False
+
+        worker.telemetry.value = storage_sample()
+        worker.telemetry.sample_started -= 16
+        await worker.tick()
+        heartbeat = await repo.get("nodes", repo.settings.node_id)
+        factory.assert_not_called()
+        runtime.stop.assert_not_awaited()
+        assert heartbeat["storageAdmission"] == {"collectingBlocked": True, "downloadBlocked": True}
+
+        worker.telemetry.value = storage_sample()
+        worker.telemetry.sample_started = time.monotonic()
+        await worker.tick()
+        factory.assert_called_once()
+        assert heartbeat["accepting"] is False
+        assert (await repo.get("nodes", repo.settings.node_id))["accepting"] is True

@@ -49,6 +49,7 @@ from camera_logs.common.api_contracts.response_schema import (
 )
 from camera_logs.common.api_contracts.response_tasks import COMMAND_HISTORY, COMMON, TASK, TEMPLATE
 from camera_logs.common.log_frames import DataFrame, GapFrame, StatusFrame
+from camera_logs.node.history_api import NodeHistoryResponse
 from camera_logs.resource_metrics.models import ResourceMetricDates
 
 ERROR = error_schema()
@@ -169,6 +170,7 @@ def _mapping() -> dict[str, dict[str, Any]]:
     add("GET", ("/api/v1/tasks/{task_id}/search-index-status",), json(INDEX_STATUS, NOT_FOUND))
     add("GET", ("/api/v1/dashboard",), json(DASHBOARD, AUTH, ["无 logs:read 时日志统计字段为 null；非管理员时 nodes 字段为 null。"] ))
     add("GET", ("/api/v1/nodes",), json(page(NODE)))
+    add("GET", ("/api/v1/nodes/{node_id}/history",), json(NodeHistoryResponse.model_json_schema(), NOT_FOUND))
     add("GET", ("/api/v1/admin/nodes",), json(obj("节点配置与发现列表。", {"items": array("已登记或发现的节点配置。", NODE_CONFIG)}, ("items",)))); add("POST", ("/api/v1/admin/nodes",), json(NODE_CONFIG, MUTATE)); add("PATCH", ("/api/v1/admin/nodes/{node_id}",), json(NODE_CONFIG, MUTATE + [(404, "节点不存在。")]))
     add("DELETE", ("/api/v1/admin/nodes/{node_id}",), empty(MUTATE + [(404, "节点不存在。")]))
     add("POST", ("/api/v1/nodes/{node_id}/confirm-isolation",), json(obj("隔离确认。", {"nodeId": field("string", "节点标识。"), "status": field("string", "固定为 ISOLATED。")}, ("nodeId", "status")), MUTATE))

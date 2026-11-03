@@ -5,7 +5,7 @@
 """
 import asyncio
 import logging
-import shutil
+import shutil  # noqa: F401 - 保留既有测试替身和第三方运维探针的稳定导入路径。
 import time
 import uuid
 from datetime import timedelta
@@ -62,7 +62,18 @@ class Worker:
         self.coredump_scan_task = None
         self.last_coredump_scan = 0.0
         self.instance_id = uuid.uuid4().hex
+        # 保持 TelemetryRuntime 的单参构造兼容测试注入与外部扩展，再附加目录快照。
         self.telemetry = TelemetryRuntime(repo.settings.host_proc_root)
+        root = getattr(repo.settings, "log_root", None)
+        if root is not None:
+            from camera_logs.logs.work_directories import download_roots
+            scratch = getattr(repo.settings, "archive_scratch_root", None) or root
+            spool = getattr(repo.settings, "archive_spool_root", None) or root
+            output, temporary = download_roots(repo.settings)
+            self.telemetry.sampler.storage_paths = {
+                "log": root, "archiveScratch": scratch, "archiveSpool": spool,
+                "downloadTemp": temporary, "downloadOutput": output,
+            }
 
     def discard_closed(self, runtime):
         """仅移除已关闭的同一对象，等待期间安装的后继实例不得被旧回调移除。"""
@@ -399,8 +410,30 @@ class Worker:
             self.last_coredump_scan = time.monotonic()
             self.coredump_scan_task = asyncio.create_task(self.coredump_scanner.scan_once())
             self.coredump_scan_task.add_done_callback(lambda future: future.exception() if not future.cancelled() else None)
-        disk = shutil.disk_usage(root)
-        disk_percent = disk.used / disk.total * 100
+        # 不在监督循环直接 statvfs 外置/NFS 目录；遥测线程完成有界采样后才读取结果。
+        storage = (self.telemetry.value.get("storage") or [])
+        required_storage_roles = {"log", "archiveScratch", "archiveSpool", "downloadTemp", "downloadOutput"}
+        reported_storage_roles = {role for point in storage for role in point.get("roles", ())}
+        storage_fresh = self.telemetry.age_seconds() is not None and self.telemetry.age_seconds() <= 15
+        storage_complete = storage_fresh and required_storage_roles <= reported_storage_roles
+        collecting_storage = [point for point in storage if set(point.get("roles", ())) & {"log", "archiveScratch", "archiveSpool"}]
+        log_storage = [point for point in storage if "log" in point.get("roles", ())]
+        download_storage = [point for point in storage if set(point.get("roles", ())) & {"downloadTemp", "downloadOutput"}]
+        disk_percent = max((float(point.get("percent", 100)) for point in collecting_storage
+                            if point.get("status") == "OK" and point.get("percent") is not None), default=0.0)
+        disk_free = min((int(point.get("freeBytes", 0)) for point in collecting_storage
+                         if point.get("status") == "OK"), default=0)
+        collecting_disk_blocked = not storage_complete or not all(point.get("status") == "OK" for point in collecting_storage) or disk_percent >= 90
+        # 既有正文日志盘达到 95% 的保护语义保持不变；新外置归档盘压力不得借此
+        # 断开采集连接，防止破坏接收顺序和可恢复归档链路。
+        log_disk_critical = any(point.get("status") == "OK" and float(point.get("percent", 0)) >= 95
+                                for point in log_storage)
+        download_disk_blocked = (
+            not storage_complete
+            or not all(point.get("status") == "OK" for point in download_storage)
+            or max((float(point.get("percent", 100)) for point in download_storage
+                    if point.get("status") == "OK" and point.get("percent") is not None), default=0) >= 90
+        )
         await self.report_disk_pressure(disk_percent)
         # 管理员登记的节点容量是运行时权威配置；环境变量只为首次未登记节点
         # 提供兜底值。不能用较小的环境默认值静默截断已保存的后台配置。
@@ -419,7 +452,7 @@ class Worker:
             self.repo.settings.node_id, write_latency, self._write_latency_limit, write_diagnostic, admission,
         )
         accepting = (
-            disk_percent < 90
+            not collecting_disk_blocked
             and config.get("accepting", True)
             and not config.get("deletedAt")
             and not reported.get("deletedAt")
@@ -440,7 +473,9 @@ class Worker:
             "inputRateLimitMiB": input_rate_limit(config),
             "writeLatencyLimitMs": write_latency_limit(config),
             "writeAdmission": admission,
-            "diskPercent": disk_percent, "diskFreeBytes": disk.free, "inputBytesPerSecond": rate,
+            "diskPercent": disk_percent, "diskFreeBytes": disk_free, "storage": storage,
+            "storageAdmission": {"collectingBlocked": collecting_disk_blocked, "downloadBlocked": download_disk_blocked},
+            "inputBytesPerSecond": rate,
             **write_latency,
             "configurationMismatch": mismatch,
             "configuredUrl": config.get("url"), "telemetry": self.telemetry.value,
@@ -523,9 +558,9 @@ class Worker:
             if runtime is None and task["desiredState"] == "STOPPED" and task["status"] == "PENDING":
                 await self.stop_pending(task)
                 continue
-            if runtime and (task["desiredState"] == "STOPPED" or disk_percent >= 95 or runtime.background.done()):
-                if disk_percent >= 95:
-                    runtime.error = "磁盘空间不足，已停止采集"
+            if runtime and (task["desiredState"] == "STOPPED" or log_disk_critical or runtime.background.done()):
+                if log_disk_critical:
+                    runtime.error = "日志正文磁盘空间不足，已停止采集"
                 self.releases[task["id"]] = asyncio.create_task(self.finish_runtime(runtime, "release"))
                 continue
             elif runtime is None and task["status"] == "PENDING" and task["desiredState"] == "RUNNING":
@@ -557,7 +592,9 @@ class Worker:
                 self.track_background(asyncio.create_task(run_export(self.repo, export)), "coredump 导出")
         if time.monotonic() - self.last_maintenance >= 60:
             self.start_maintenance()
-        if time.monotonic() - self.last_archive_pump >= 5:
+        # 归档盘压力只暂停新的后台归档准入；已经交给压缩器的不可变 spool 不强行取消，
+        # 以保留既有发布和恢复语义。
+        if not collecting_disk_blocked and time.monotonic() - self.last_archive_pump >= 5:
             self.start_archive_pump()
 
     def start_maintenance(self):

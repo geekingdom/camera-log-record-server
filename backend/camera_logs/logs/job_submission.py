@@ -130,6 +130,11 @@ async def submit_job(repo, actor, key, body, kind):
     if previous is not None:
         return previous
     task = await repo.get("tasks", body.taskId)
+    if kind == "DOWNLOAD":
+        target = await repo.db.nodes.find_one({"id": task.get("nodeId")}, {"storageAdmission": 1}) if task.get("nodeId") else None
+        if (target or {}).get("storageAdmission", {}).get("downloadBlocked"):
+            # 下载盘压力不能借用节点采集 accepting；只拒绝此时新建的下载作业。
+            raise HTTPException(503, "节点下载存储空间不足，暂不能创建新下载")
     identifier, timestamp = new_id(), now()
     query, bounds = _file_query(body, kind, timestamp)
     execution_expires = timestamp + timedelta(hours=24)
@@ -140,6 +145,11 @@ async def submit_job(repo, actor, key, body, kind):
             return previous
         files = ordered_files([public_log_file(file) async for file in repo.db.files.find(query, session=session)])
         _validate_files(files, body, kind)
+        if kind == "DOWNLOAD":
+            target_node = task.get("nodeId") or files[0].get("nodeId")
+            target = await repo.db.nodes.find_one({"id": target_node}, {"storageAdmission": 1}, session=session)
+            if (target or {}).get("storageAdmission", {}).get("downloadBlocked"):
+                raise HTTPException(503, "节点下载存储空间不足，暂不能创建新下载")
         for file in files:
             if file["status"] not in ("OPEN", "READY"):
                 continue

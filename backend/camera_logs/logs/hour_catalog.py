@@ -1,5 +1,7 @@
 """按逻辑小时汇总片段，区分已校验归档与源端日志完整性。"""
 
+import inspect
+
 from camera_logs.logs.order import ordered_files
 from camera_logs.logs.public import public_log_file
 
@@ -29,3 +31,31 @@ def summarize_hours(files):
             "VERIFIED" if all(f.get("sha256") for f in fragments) else "UNVERIFIED"
         )
     return sorted(groups.values(), key=lambda entry: entry["hour"], reverse=True)
+
+
+async def page_hours(collection, query, *, page: int, page_size: int):
+    """由 Mongo 按小时分组、排序和分页，仅将当前页片段交给公开汇总逻辑。
+
+    同一小时的分卷必须完整返回以维持目录的状态、归档去重和顺序合同；但不能
+    因此把所有小时的目录记录拉回应用进程。先只聚合小时键与总数，再按当前页小时键读取实体，避免 Mongo 的全目录
+    $push 内存和单个 facet 文档 16MiB 上限。后续读取沿用目录实时变化语义。
+    """
+    offset = (page - 1) * page_size
+    pipeline = [
+        {"$match": query},
+        {"$group": {"_id": "$hour"}},
+        {"$sort": {"_id": -1}},
+        {"$facet": {
+            "items": [{"$skip": offset}, {"$limit": page_size}],
+            "total": [{"$count": "value"}],
+        }},
+    ]
+    cursor = collection.aggregate(pipeline)
+    if inspect.isawaitable(cursor):
+        cursor = await cursor
+    result = [item async for item in cursor]
+    page_data = result[0] if result else {"items": [], "total": []}
+    hours = [entry["_id"] for entry in page_data["items"]]
+    files = [file async for file in collection.find({"$and": [query, {"hour": {"$in": hours}}]})] if hours else []
+    total = page_data["total"][0]["value"] if page_data["total"] else 0
+    return summarize_hours(files), total

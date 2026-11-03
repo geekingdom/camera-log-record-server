@@ -11,6 +11,7 @@ import type {
   InitialCommand,
   LogHour,
   Node,
+  NodeHistoryResponse,
   Page,
   Resource,
   ResourceAuthentication,
@@ -270,6 +271,7 @@ export const api = {
     name: string;
     kind: ResourceKind;
     ip: string;
+    description?: string | null;
     username?: string;
     password?: string;
     authType?: ResourceAuthType;
@@ -286,6 +288,7 @@ export const api = {
     name: string;
     kind: "HIKVISION_NETWORK";
     ip: string;
+    description?: string | null;
     username: string;
     password: string;
     authType: ResourceAuthType;
@@ -373,6 +376,8 @@ export const api = {
     }),
   nodes: (page?: number, pageSize?: number) =>
     request<Page<Node>>(`/nodes${query(page, pageSize)}`),
+  nodeHistory: (id: string, days = 7, signal?: AbortSignal) =>
+    request<NodeHistoryResponse>(`/nodes/${encodeURIComponent(id)}/history?days=${days}&intervalMinutes=5`, { signal }),
   download: (taskId: string, hourIds: string[], allowPartial: boolean) =>
     request<{ id: string }>("/downloads", {
       method: "POST",

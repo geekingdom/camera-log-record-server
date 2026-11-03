@@ -26,7 +26,7 @@ from camera_logs.common.security import actor, authenticate, authorize
 from camera_logs.common.websocket_logging import bind_websocket_actor
 from camera_logs.logs.download_availability import download_available
 from camera_logs.logs.gap_catalog import catalog_cursor_page, catalog_gap_fragments
-from camera_logs.logs.hour_catalog import summarize_hours
+from camera_logs.logs.hour_catalog import page_hours
 from camera_logs.logs.job_submission import cancel_job, submit_job
 from camera_logs.logs.live_subscription import await_live_operation, watch_disconnect
 from camera_logs.logs.public import public_job
@@ -131,8 +131,8 @@ def install_log_routes(app):
             start = datetime.combine(date, datetime.min.time(), ZoneInfo("Asia/Shanghai"))
             # hour 是历史 UTC 文本键，查询不能受展示时区或 now() 返回时区影响。
             query["hour"] = {"$gte": utc_iso(start), "$lt": utc_iso(start + timedelta(days=1))}
-        values = summarize_hours([file async for file in repo().db.files.find(query)])
-        return {"items": values[(page-1)*pageSize:page*pageSize], "total": len(values), "page": page, "pageSize": pageSize}
+        values, total = await page_hours(repo().db.files, query, page=page, page_size=pageSize)
+        return {"items": values, "total": total, "page": page, "pageSize": pageSize}
 
     @app.get("/api/v1/tasks/{task_id}/log-days")
     async def days(task_id: Annotated[str, ApiPath(description='路径中指定要查询可用日志日期的日志采集任务标识。')], user: User,

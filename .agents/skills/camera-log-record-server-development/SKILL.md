@@ -18,8 +18,8 @@ description: Use when any conversation concerns CameraLogRecordServer or geeking
 ## 实现与协作
 
 - 修改前在工程根执行`codegraph sync .`，对涉及的关键代码符号执行`codegraph impact <符号>`，再用源码/测试核实。纯文档变更无可分析符号时记录不适用，不能虚构impact结果；工具不可用时说明替代检查。
-- 独立多步骤工程任务使用并行subagent，派工明确范围、产物和验收，避免重叠修改。每个subagent指定`model=gpt-5.6-terra`、`reasoning_effort=medium`；按实际运行时额度派工和复用，不写死槽位数。
-- 按[完整规范第五节](references/development-rules.md#五subagent-使用与主代理职责)实际派工验证模型：显式提交 `model="gpt-5.6-terra"`、`reasoning_effort="medium"`、`fork_turns="none"`，在消息中提供本轮必要上下文。工具说明的模型列表未列出指定名称，不足以判断不可用；成功后直接继续独立任务，不要求子代理通过自述证明后端型号。失败先核对参数和槽位，仅实际模型拒绝才报告模型限制；不擅自替换、不虚构派工，主代理继续可独立完成的工作。
+- 独立多步骤工程任务使用并行subagent，派工明确范围、产物和验收，避免重叠修改。新的独立子任务优先创建新子代理，使用 `fork_turns="none"`，只传该任务必要上下文；实际槽位不足时允许复用空闲或已完成代理，无需等待。同一子任务的补测、审查反馈和修复继续原代理。复用承接新任务时重述目标、责任边界、必要合同和验收要求，并以当前源码重新核实，不能沿用无关历史结论。每个subagent指定`model=gpt-5.6-terra`、`reasoning_effort=medium`，不写死槽位数。
+- 按[完整规范第五节](references/development-rules.md#五subagent-使用与主代理职责)实际派工验证模型：显式提交 `model="gpt-5.6-terra"`、`reasoning_effort="medium"`、`fork_turns="none"`，在消息中提供本轮必要上下文。工具说明的模型列表未列出指定名称，不足以判断不可用；成功后继续该次分配任务，不要求子代理通过自述证明后端型号。失败先核对参数和槽位，仅实际模型拒绝才报告模型限制；不擅自替换、不虚构派工，主代理继续可独立完成的工作。
 - 主代理负责设计、协调、审核、集成、状态和最终交付；子代理遵守相关规范，默认只交付分配范围的产物/证据，不自行提交、推送或修改总表，除非主代理明确委派。
 - 复用工程已有虚拟环境与依赖；先定位解释器和工具，不能将PATH缺失当作依赖未安装。
 - 保持Python/FastAPI、Vue3/TypeScript、MongoDB及既有模块边界；中文模块/关键逻辑说明；单文件建议≤500行。不得靠压缩代码规避模块化。

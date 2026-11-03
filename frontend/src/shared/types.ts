@@ -10,6 +10,8 @@ export interface ResourceAuthentication {
 export interface Resource extends ResourceAuthentication {
   id: string;
   name: string;
+  /** 管理备注；只用于识别资源，不参与认证、连接或调度。 */
+  description?: string | null;
   kind: ResourceKind;
   ip: string;
   username?: string;
@@ -189,7 +191,8 @@ export interface Task {
   updatedAt?: string;
   createdAt?: string;
   version?: number;
-  description?: string;
+  /** 管理备注；编辑该字段不会重启采集。 */
+  description?: string | null;
   sourceTemplateId?: string | null;
   sourceTemplateVersion?: number | null;
   resourceId: string;
@@ -236,6 +239,8 @@ export interface Node {
   configurationMismatch?: boolean;
   diskPercent?: number;
   diskFreeBytes?: number;
+  storage?: NodeStoragePoint[];
+  storageAdmission?: { collectingBlocked: boolean; downloadBlocked: boolean };
   inputBytesPerSecond?: number;
   writeLatencyLimitMs?: number;
   writeLatencyMs?: number;
@@ -249,6 +254,13 @@ export interface Node {
   telemetry?: NodeTelemetry;
   health?: NodeHealth;
 }
+export interface NodeStoragePoint { roles: string[]; path?: string; filesystemId?: string | null; status: "OK" | "UNKNOWN" | string; totalBytes?: number | null; usedBytes?: number | null; freeBytes?: number | null; percent?: number | null; error?: string | null; }
+export interface NodeHistoryPoint {
+  bucket: string; online: boolean | null; health: string | null; accepting: boolean | null;
+  activeTasks: number | null; capacity: number | null; writeLatencyMs: number | null;
+  cpuPercent: number | null; memoryPercent: number | null; diskPercent: number | null; storage: NodeStoragePoint[];
+}
+export interface NodeHistoryResponse { nodeId: string; start: string; end: string; intervalMinutes: number; points: NodeHistoryPoint[]; }
 /** 写入准入区分节点整体背压与少数慢会话；延迟值始终是最慢会话的实际值。 */
 export interface WriteAdmission {
   blocked: boolean;

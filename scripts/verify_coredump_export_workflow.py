@@ -79,8 +79,9 @@ async def verify() -> None:
                 assert sorted(archive.read(name) for name in members) == sorted(payloads.values())
 
             cancelled = await insert_job(repo, uuid4().hex, files)
+            await repo.db.coredump_exports.update_one({"id": cancelled["id"]}, {"$set": {"executionState": "WRITING"}})
             await _reserve(repo, cancelled)
-            await repo.db.coredump_exports.update_one({"id": cancelled["id"]}, {"$set": {"status": "CANCELLED"}})
+            await repo.db.coredump_exports.update_one({"id": cancelled["id"]}, {"$set": {"status": "CANCELLED", "executionState": "FINISHED"}})
             assert (await run_export(repo, cancelled))["status"] == "CANCELLED"
             claim = await repo.db.coredump_export_reservation_claims.find_one({"id": cancelled["id"]})
             assert claim["state"] == "RELEASED"

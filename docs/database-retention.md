@@ -240,3 +240,35 @@ python scripts/backfill_runtime_event_time.py --apply
 `registration_requests` 每次公开注册申请新增一条小型身份与审批状态记录，不保存明文密码；`passwordHash` 仅在 `PENDING` 期间用于批准时创建账户，批准或拒绝在同一事务清除。请求量按公开入口流量线性增长，每来源IP每五分钟最多10次提交尝试；当前没有自动删除审批历史，以保留管理员安全审计关联；容量与保留期调整前必须先确认是否仍需支持拒绝原因、申请人争议和用户名重申追溯，不能对状态字段直接加 TTL。默认管理员列表以 `status,createdAt,id` 倒序分页，全部状态列表以 `createdAt,id` 倒序分页，对应索引 `registration_requests_status_created`、`registration_requests_created`；用户名和显示名称的子串检索不能由普通 B-tree 消除扫描，接口限制 pageSize 至 100。
 
 `username_claims` 每个新建未软删账户或待审批申请至多一条，用 `_id=username` 唯一键在申请、批准、管理员创建和软删释放之间建立事务围栏，防止跨集合写偏差。它不是历史表，无 TTL：账户软删除或申请拒绝才删除本对象 claim；批准将 claim 原子转移至新账户。已批准申请由 `registration_requests_active_username` 部分唯一索引及事务内查询继续阻止公开重申，账号软删除后仍允许管理员直接同名重建。`registration_limits` 是来源地址哈希的五分钟限流桶，只含次数和 `expiresAt`，TTL 十分钟自动删除，不存用户名、密码或请求正文。`scripts/verify_registration_transactions.py` 必须用真实副本集随机库验证八路同名 claim 仅一方提交、异常事务回滚不残留 claim、默认待审批列表 Explain 命中 `registration_requests_status_created`；脚本 finally 删除随机库，不触及业务库。
+
+## 节点运行历史与容量声明清理（2026-11-03）
+
+`node_runtime_history` 由 API 独立后台循环按分钟采样已登记节点，唯一键为
+`nodeId,bucket`，多 API 实例对同一分钟幂等更新。每节点每天最多 1440 条，七天约
+10080 条；100 节点约 100.8 万条。`expiresAt` 七天 TTL 仅影响运维图表，不是任务、
+会话、写入或恢复的事实来源；Mongo TTL 异步清理，查询仍明确限定最近七天。
+保存容量、状态、CPU/内存/磁盘和写入延迟，不保存设备日志、密码或绝对工作目录。
+离线样本保留离线状态，动态测量缺失保持 null；平台停止采样的间隔不能补造为零。
+查询使用 `node_runtime_history_node_bucket_unique` 的节点及时间范围，默认五分钟
+聚合，七天最多 2016 点，状态使用桶内最后样本，数值使用可用样本均值。
+
+`coredump_snapshot_claims` 和 `coredump_export_reservation_claims` 不设置 TTL。
+RELEASED 声明在释放至少一天后进入有界维护候选，每节点每轮最多 100 条；一天只是
+回收宽限，不是允许忽略恢复引用或迟到请求的依据。维护先 CAS 领取五分钟 PRUNING
+租约，再在事务中重新检查声明所有权、目录/作业引用及容量账本；有引用则延后一小时
+复核，中断的租约到期后必须重新检查。快照的当前 FREEZING/token/version 和导出的
+当前 RUNNING/WRITING/实例状态必须在 reserve 事务内写入围栏，旧状态不可重建已删声明。
+WRITING 即使执行租约过期也不能视为物理关闭证明；仍有引用的异常记录保守保留。
+清理不改设备正文，不删除仍被引用的容量证据，不在释放路径重复扣费。
+
+两个声明集合分别保留 `nodeId,state,cleanupEligibleAt,id`、
+`nodeId,state,cleanupLeaseUntil,id`、`nodeId,state,releasedAt,id` 三个候选索引，分别覆盖
+新释放记录、维护租约接管和历史缺失 cleanupEligibleAt 的兼容查询。专项脚本
+`scripts/verify_coredump_transactions.py` 使用随机真实 Mongo 库验证并发清理、重放拒绝、
+释放幂等及 Explain；2000 条 RESERVED 背景下两条候选仅扫描两键、两文档。
+
+小时目录的精确 total 仍需要 Mongo 扫描匹配片段并聚合小时键，但只将当前页小时键及
+该页片段传到 API；不在全历史 `$group` 中累积片段正文。专项
+`scripts/verify_log_hours_paging.py` 在 20000 小时、60000 条片段上验证：100 小时页面
+实体查询只扫描和返回 300 条，小时键统计扫描 60000 条。此结果为本机短时合成验证，
+不代表公司磁盘或 NFS 的生产延迟。

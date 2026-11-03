@@ -114,9 +114,19 @@ async def _reserve(repo: Any, token: str, file_id: str, size: int, version: int 
     node_id, stamp, quota = repo.settings.node_id, now(), int(repo.settings.coredump_snapshot_quota_bytes)
 
     async def commit(session):
+        # token 只由当前 FREEZING catalog 版本授权。清理删除 RELEASED claim 后，
+        # 迟到事务重试不能在已回到 RECEIVING 的目录项上重新占用容量。
+        bound = await repo.db.coredump_files.update_one(
+            {"id": file_id, "nodeId": node_id, "status": "FREEZING", "freezeToken": token,
+             "version": version}, {"$set": {"updatedAt": now()}}, session=session,
+        )
+        if bound.matched_count != 1:
+            raise RuntimeError("coredump 快照声明已失去当前冻结围栏")
         existing = await repo.db.coredump_snapshot_claims.find_one({"id": token}, session=session)
         if existing and existing.get("state") in {"RESERVED", "PUBLISHED"}:
             return True
+        if existing:
+            raise RuntimeError("coredump 快照容量声明不可用")
         await repo.db.coredump_snapshot_reservations.update_one(
             {"id": node_id},
             {"$setOnInsert": {"used": 0, "activeTokens": [], "updatedAt": stamp}},
@@ -174,7 +184,7 @@ async def _release(repo: Any, token: str) -> None:
             {"id": token, "nodeId": node_id}, session=session
         )
         size = int(claim.get("bytes", 0)) if claim else 0
-        if size <= 0 or claim.get("state") == "RELEASED":
+        if size <= 0 or claim.get("state") in {"RELEASED", "PRUNING"}:
             return True
         released = await repo.db.coredump_snapshot_reservations.update_one(
             {"id": node_id, "activeTokens": token, "used": {"$gte": size}},
@@ -183,8 +193,12 @@ async def _release(repo: Any, token: str) -> None:
         )
         if not released.modified_count:
             return False
+        from camera_logs.coredumps.claim_retention import cleanup_eligible_at
+
+        released_at = now()
         await repo.db.coredump_snapshot_claims.update_one(
-            {"id": token}, {"$set": {"state": "RELEASED", "releasedAt": now()}}, session=session
+            {"id": token}, {"$set": {"state": "RELEASED", "releasedAt": released_at,
+                                         "cleanupEligibleAt": cleanup_eligible_at(released_at)}}, session=session
         )
         return True
 
@@ -193,7 +207,7 @@ async def _release(repo: Any, token: str) -> None:
     except Exception:
         claim = await repo.db.coredump_snapshot_claims.find_one({"id": token, "nodeId": node_id}) or {}
         aggregate = await repo.db.coredump_snapshot_reservations.find_one({"id": node_id}) or {}
-        confirmed = claim.get("state") == "RELEASED" and token not in aggregate.get("activeTokens", [])
+        confirmed = claim.get("state") in {"RELEASED", "PRUNING"} and token not in aggregate.get("activeTokens", [])
         if not confirmed:
             raise
     if not confirmed:
@@ -429,9 +443,12 @@ async def reconcile_snapshots(repo: Any, *, timestamp: datetime | None = None) -
         claim = await repo.db.coredump_snapshot_claims.find_one({"id": token, "state": "PUBLISHED"})
         if claim and claim.get("expiresAt") and _expired(claim["expiresAt"], stamp):
             await release_snapshot(repo, document)
+    from camera_logs.coredumps.claim_retention import cleanup_released_snapshot_claims
     from camera_logs.coredumps.snapshot_lifecycle import reconcile_snapshots as reconcile_lifecycle
     from camera_logs.coredumps.snapshot_orphans import reconcile_orphans
-    return recovered + await reconcile_lifecycle(repo, timestamp=stamp) + await reconcile_orphans(repo, timestamp=stamp)
+    return (recovered + await reconcile_lifecycle(repo, timestamp=stamp)
+            + await reconcile_orphans(repo, timestamp=stamp)
+            + await cleanup_released_snapshot_claims(repo, timestamp=stamp))
 
 
 async def release_snapshot(repo: Any, document: dict[str, Any]) -> bool:

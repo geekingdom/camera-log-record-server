@@ -1,0 +1,83 @@
+"""以专属 Mongo 随机库验证节点历史索引、幂等采样、桶内末状态和 Explain。"""
+
+import argparse
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import httpx
+from camera_logs.common.config import Settings
+from camera_logs.common.database import Repository
+from camera_logs.main import create_app
+from camera_logs.node.history import aggregate_pipeline, sample_once
+from cryptography.fernet import Fernet
+from pymongo import AsyncMongoClient
+
+
+async def verify(uri: str) -> None:
+    """只创建随机库并在 finally 删除，绝不接触 URI 中已有数据库。"""
+    database_name = f"codex_node_history_{uuid4().hex}"
+    client = AsyncMongoClient(uri, tz_aware=True, serverSelectionTimeoutMS=3000)
+    try:
+        settings = Settings(_env_file=None, encryption_key=Fernet.generate_key().decode(), bootstrap_token="verify-node-history", start_background=False,
+                            mongo_uri=uri, database_name=database_name)
+        repo = Repository(client[database_name], settings)
+        await repo.initialize()
+        indexes = await repo.db.node_runtime_history.index_information()
+        assert {"node_runtime_history_node_bucket_unique", "node_runtime_history_expires_ttl"} <= set(indexes)
+        stamp = datetime.now(UTC).replace(second=0, microsecond=0)
+        await repo.db.nodes.insert_one({"id": "node", "heartbeat": stamp, "accepting": True, "capacity": 10,
+                                        "activeTasks": 1, "writeLatencyMs": 10, "diskPercent": 10,
+                                        "telemetry": {"cpuPercent": 10, "memoryPercent": 20}})
+        await sample_once(repo); await sample_once(repo)
+        assert await repo.db.node_runtime_history.count_documents({"nodeId": "node"}) == 1
+        await repo.db.node_runtime_history.delete_many({"nodeId": "node"})
+        base = stamp.replace(minute=stamp.minute // 5 * 5) - timedelta(minutes=5)
+        common = {"nodeId": "node", "capacity": 10, "storage": [], "expiresAt": stamp + timedelta(days=7)}
+        await repo.db.node_runtime_history.insert_many([
+            common | {"bucket": base + timedelta(minutes=1), "online": True, "health": "HEALTHY", "accepting": True,
+                      "activeTasks": 1, "writeLatencyMs": 1, "cpuPercent": 1, "memoryPercent": 1, "diskPercent": 1},
+            common | {"bucket": base + timedelta(minutes=4), "online": False, "health": "OFFLINE", "accepting": False,
+                      "activeTasks": None, "writeLatencyMs": None, "cpuPercent": None, "memoryPercent": None, "diskPercent": None},
+        ])
+        cursor = await repo.db.node_runtime_history.aggregate(aggregate_pipeline("node", base, base + timedelta(minutes=5), 5))
+        points = [item async for item in cursor]
+        assert len(points) == 1 and points[0]["health"] == "OFFLINE" and points[0]["writeLatencyMs"] == 1
+        explain = await repo.db.command("explain", {"aggregate": "node_runtime_history", "pipeline": aggregate_pipeline("node", stamp - timedelta(days=1), stamp + timedelta(minutes=1), 5), "cursor": {}})
+        assert "node_runtime_history_node_bucket_unique" in str(explain)
+        # 正式 HTTP 路由必须使用生产 PyMongo Async，不能用 Motor 掩盖 await 约定差异。
+        app = create_app(settings, repo.db)
+        async with (app.router.lifespan_context(app),
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://history.test",
+                                      headers={"Authorization": "Bearer verify-node-history"}) as http):
+            response = await http.get("/api/v1/nodes/node/history")
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["points"][0]["health"] == "OFFLINE", body
+            assert all(body[key].endswith("+08:00") for key in ("start", "end")), body
+            assert body["points"][0]["bucket"].endswith("+08:00"), body
+            await repo.db.node_runtime_history.delete_many({"nodeId": "node"})
+            # 覆盖七天窗口跨两个不完整桶的边界，响应仍不得超过2016点。
+            await repo.db.node_runtime_history.insert_many([
+                common | {"bucket": stamp - timedelta(minutes=index), "online": True,
+                          "health": "UNKNOWN", "accepting": False, "activeTasks": 0,
+                          "writeLatencyMs": None, "cpuPercent": None, "memoryPercent": None, "diskPercent": None}
+                for index in range(10080)
+            ])
+            response = await http.get("/api/v1/nodes/node/history", params={"days": 7, "intervalMinutes": 1})
+            assert response.status_code == 200, response.text
+            assert len(response.json()["points"]) <= 2016
+            assert (await http.get("/api/v1/nodes/node/history", params={"days": 8})).status_code == 422
+            print(json.dumps({"passed": True, "productionAsyncDriver": True,
+                              "httpResponseValidated": True, "sevenDayPoints": len(response.json()["points"]),
+                              "timezone": "Asia/Shanghai", "historyIndex": "node_runtime_history_node_bucket_unique"}))
+    finally:
+        await client.drop_database(database_name)
+        await client.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="节点历史专属 Mongo 验证")
+    parser.add_argument("--uri", required=True, help="仅用于随机测试库的 Mongo URI")
+    asyncio.run(verify(parser.parse_args().uri))

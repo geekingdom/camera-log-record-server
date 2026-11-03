@@ -1,5 +1,6 @@
 """调度器批量选点的查询复杂度和容量归属回归测试。"""
 
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -302,3 +303,59 @@ async def test_schedule_once_failed_claim_does_not_consume_capacity_budget(tmp_p
     assert first["nodeId"] is None
     assert second["nodeId"] == "node-0"
     assert await repo.db.tasks.count_documents({"nodeId": "node-0"}) == 1
+
+
+async def test_schedule_once_rotates_past_unschedulable_first_batch(tmp_path, monkeypatch):
+    """首批持续无候选时，下一轮仍须稳定推进到后续可领取任务。"""
+    from camera_logs.tasks import scheduler
+
+    repo = await _repository(tmp_path)
+    await _insert_nodes(repo, 1)
+    await repo.db.tasks.insert_many([
+        {"id": f"blocked-{index:03d}", "ip": "127.0.0.1", "port": 30000 + index,
+         "nodeId": None, "status": "PENDING", "desiredState": "RUNNING"}
+        for index in range(500)
+    ] + [{"id": "ready-after-batch", "ip": "127.0.0.1", "port": 31000,
+            "nodeId": None, "status": "PENDING", "desiredState": "RUNNING"}])
+
+    original_rank = scheduler.rank_nodes
+
+    def rank_only_final_task(nodes, occupancy, task):
+        return [] if task["id"].startswith("blocked-") else original_rank(nodes, occupancy, task)
+
+    monkeypatch.setattr(scheduler, "rank_nodes", rank_only_final_task)
+    await schedule_once(repo)
+    await schedule_once(repo)
+
+    assert (await repo.get("tasks", "ready-after-batch"))["nodeId"] == "node-0"
+
+
+async def test_cancelled_scan_keeps_progress_for_next_scheduler_cycle(tmp_path, monkeypatch):
+    """周期超时或取消发生在首批中途时，已扫描项不能让后续任务再次饥饿。"""
+    from camera_logs.tasks import scheduler
+
+    repo = await _repository(tmp_path)
+    await _insert_nodes(repo, 1)
+    await repo.db.tasks.insert_many([
+        {"id": f"cancel-blocked-{index:03d}", "ip": "127.0.0.1", "port": 32000 + index,
+         "nodeId": None, "status": "PENDING", "desiredState": "RUNNING"}
+        for index in range(500)
+    ] + [{"id": "cancel-ready", "ip": "127.0.0.1", "port": 33000,
+            "nodeId": None, "status": "PENDING", "desiredState": "RUNNING"}])
+    calls, original_rank = 0, scheduler.rank_nodes
+
+    def cancel_mid_scan(nodes, occupancy, task):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise asyncio.CancelledError
+        return [] if task["id"].startswith("cancel-blocked-") else original_rank(nodes, occupancy, task)
+
+    monkeypatch.setattr(scheduler, "rank_nodes", cancel_mid_scan)
+    with pytest.raises(asyncio.CancelledError):
+        await schedule_once(repo)
+    monkeypatch.setattr(scheduler, "rank_nodes", lambda nodes, occupancy, task:
+                        [] if task["id"].startswith("cancel-blocked-") else original_rank(nodes, occupancy, task))
+    await schedule_once(repo)
+
+    assert (await repo.get("tasks", "cancel-ready"))["nodeId"] == "node-0"

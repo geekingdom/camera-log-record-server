@@ -149,6 +149,13 @@ def _directory_size(path: Path) -> int:
 async def _reserve_temp(repo: Any, job_id: str, estimate: int) -> None:
     """在创建作业临时目录前保留节点级空间，避免并发导出同时越过配额。"""
     _, temporary_root = download_roots(repo.settings)
+    # 纯文件辅助与旧测试不持有数据库；正式 Worker Repo 才有实时下载盘准入快照。
+    database = getattr(repo, "db", None)
+    node = (await database.nodes.find_one({"id": repo.settings.node_id}, {"storageAdmission": 1})) if database is not None else {}
+    node = node or {}
+    if (node.get("storageAdmission") or {}).get("downloadBlocked"):
+        # 下载盘满只拒绝新的下载；绝不能通过节点总 accepting 干扰已有采集连接。
+        raise ValueError("node download storage admission is blocked")
     async with _temp_reservation_lock:
         existing = await asyncio.to_thread(_directory_size, temporary_root)
         if existing + sum(_temp_reservations.values()) + estimate > TEMP_LIMIT:

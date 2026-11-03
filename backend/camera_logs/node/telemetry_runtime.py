@@ -18,8 +18,8 @@ UNKNOWN_TELEMETRY = {"sampledAt": None, "scope": "UNKNOWN", "status": "UNKNOWN"}
 class TelemetryRuntime:
     """维护单节点遥测线程，采样失败只能降低节点准入，不得中断心跳。"""
 
-    def __init__(self, host_proc_root: Path | None) -> None:
-        self.sampler = TelemetrySampler(host_proc_root)
+    def __init__(self, host_proc_root: Path | None, storage_paths: dict[str, Path] | None = None) -> None:
+        self.sampler = TelemetrySampler(host_proc_root, storage_paths)
         self.task: asyncio.Task[None] | None = None
         self.work: asyncio.Task[dict[str, Any]] | None = None
         self.value: dict[str, Any] = dict(UNKNOWN_TELEMETRY)

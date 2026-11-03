@@ -1,0 +1,104 @@
+<script setup lang="ts">
+// 节点趋势只绘制平台真实历史桶；缺口通过 null 断线，不把缺数据解释为离线或零负载。
+import { nextTick, onBeforeUnmount, ref, watch } from "vue";
+import * as echarts from "echarts/core";
+import { LineChart } from "echarts/charts";
+import { GridComponent, LegendComponent, TooltipComponent } from "echarts/components";
+import { CanvasRenderer } from "echarts/renderers";
+import { api } from "../../shared/api";
+import type { Node, NodeHistoryResponse } from "../../shared/types";
+
+echarts.use([LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer]);
+const open = defineModel<boolean>({ required: true });
+const props = defineProps<{ node?: Node }>();
+const chartElement = ref<HTMLElement>();
+const loading = ref(false);
+const error = ref("");
+const history = ref<NodeHistoryResponse>();
+const metricGroup = ref("capacity");
+let chart: echarts.ECharts | undefined;
+let observer: ResizeObserver | undefined;
+let controller: AbortController | undefined;
+let generation = 0;
+
+function time(value: string) { return new Date(value).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }); }
+function pointsWithGaps(value: (point: NonNullable<typeof history.value>["points"][number]) => number | null) {
+  const points = history.value?.points ?? []; const interval = (history.value?.intervalMinutes ?? 5) * 60_000;
+  const result: Array<[number, number | null]> = [];
+  for (const point of points) {
+    const at = new Date(point.bucket).getTime();
+    const previous = result.at(-1)?.[0];
+    if (previous !== undefined && at - previous > interval * 1.5) result.push([previous + interval, null]);
+    result.push([at, value(point)]);
+  }
+  return result;
+}
+function storageRole(role: string) { return (point: NonNullable<typeof history.value>["points"][number]) => point.storage.find(item => item.roles.includes(role))?.percent ?? null; }
+function healthState(point: NonNullable<typeof history.value>["points"][number]) { return ({ OFFLINE: 0, UNKNOWN: 1, CRITICAL: 2, WARNING: 3, HEALTHY: 4 }[point.health ?? ""] ?? null); }
+function render() {
+  if (!chartElement.value || !history.value) return;
+  chart ??= echarts.init(chartElement.value);
+  const numeric = (key: "activeTasks" | "capacity" | "writeLatencyMs" | "cpuPercent" | "memoryPercent" | "diskPercent", name: string, axis: number, step?: "end") => ({
+    name, type: "line", yAxisIndex: axis, showSymbol: true, symbolSize: 4, connectNulls: false,
+    step, data: pointsWithGaps(point => point[key] ?? null),
+  });
+  const disk = (role: string, name: string) => ({ name, type: "line", yAxisIndex: 0, showSymbol: true, symbolSize: 4, connectNulls: false, data: pointsWithGaps(storageRole(role)) });
+  const states = ["离线", "未知", "严重", "警告", "健康"];
+  const groups = {
+    capacity: { axis: { name: "任务数", min: 0, minInterval: 1 }, series: [numeric("activeTasks", "运行任务", 0), numeric("capacity", "任务容量", 0, "end")] },
+    resources: { axis: { name: "使用率 %", min: 0, max: 100 }, series: [numeric("cpuPercent", "CPU %", 0), numeric("memoryPercent", "内存 %", 0),
+      disk("log", "日志盘 %"), disk("archiveScratch", "归档暂存盘 %"), disk("archiveSpool", "归档清单盘 %"), disk("downloadTemp", "下载临时盘 %"), disk("downloadOutput", "下载输出盘 %")] },
+    latency: { axis: { name: "延迟 ms", min: 0 }, series: [numeric("writeLatencyMs", "写入延迟", 0)] },
+    status: { axis: { name: "状态", min: 0, max: 4, interval: 1, axisLabel: { formatter: (value: number) => states[value] ?? "" } }, series: [
+      { name: "健康状态", type: "line", step: "end", showSymbol: true, symbolSize: 4, connectNulls: false, data: pointsWithGaps(healthState) },
+      { name: "在线", type: "line", step: "end", showSymbol: true, symbolSize: 4, connectNulls: false, data: pointsWithGaps(point => point.online == null ? null : point.online ? 1 : 0) },
+      { name: "新任务准入", type: "line", step: "end", showSymbol: true, symbolSize: 4, connectNulls: false, data: pointsWithGaps(point => point.accepting == null ? null : point.accepting ? 1 : 0) }],
+    },
+  };
+  const selected = groups[metricGroup.value as keyof typeof groups];
+  chart.setOption({ animation: false, grid: { left: 48, right: 18, top: 68, bottom: 48 }, legend: { type: "scroll", top: 4 },
+    tooltip: { trigger: "axis", valueFormatter: (value: string | number) => value == null ? "缺失" : String(value) },
+    xAxis: { type: "time", axisLabel: { hideOverlap: true, formatter: (value: number) => new Date(value).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }) } },
+    yAxis: { type: "value", ...selected.axis }, series: selected.series,
+  }, true);
+  observer ??= new ResizeObserver(() => chart?.resize());
+  observer.observe(chartElement.value);
+}
+async function load() {
+  const node = props.node;
+  if (!open.value || !node) return;
+  const current = ++generation;
+  controller?.abort(); controller = new AbortController(); loading.value = true; error.value = "";
+  // 切换节点或重开销毁式弹窗时不能短暂复用上一节点的图线。
+  history.value = undefined;
+  try {
+    const result = await api.nodeHistory(node.id, 7, controller.signal);
+    if (current !== generation || !open.value) return;
+    history.value = result; await nextTick(); render();
+  } catch (reason) {
+    if (current === generation && (reason as Error).name !== "AbortError") error.value = (reason as Error).message || "加载节点历史失败";
+  } finally { if (current === generation) loading.value = false; }
+}
+watch(metricGroup, () => { if (open.value) render(); });
+function dispose() { observer?.disconnect(); observer = undefined; chart?.dispose(); chart = undefined; }
+watch(() => [open.value, props.node?.id], () => { if (open.value) void load(); else { generation += 1; controller?.abort(); dispose(); } }, { immediate: true });
+onBeforeUnmount(() => { generation += 1; controller?.abort(); dispose(); });
+</script>
+
+<template>
+  <el-dialog v-model="open" :title="`${node?.name || node?.id || '节点'} 近 7 天运维趋势`" width="min(1040px, calc(100vw - 24px))" destroy-on-close>
+    <p class="history-note">{{ history ? `${time(history.start)} 至 ${time(history.end)}，${history.intervalMinutes} 分钟聚合；空缺表示未采到可信历史，不代表离线或零值。` : '正在读取平台历史快照。' }}</p>
+    <el-radio-group v-model="metricGroup" class="history-groups" aria-label="趋势指标分组">
+      <el-radio-button value="capacity">任务容量</el-radio-button><el-radio-button value="status">在线与健康</el-radio-button>
+      <el-radio-button value="resources">CPU / 内存 / 磁盘</el-radio-button><el-radio-button value="latency">写入延迟</el-radio-button>
+    </el-radio-group>
+    <p v-if="metricGroup === 'status'" class="history-note">健康等级：0 离线、1 未知、2 严重、3 警告、4 健康；在线和新任务准入：1 是、0 否。</p>
+    <el-alert v-if="error" type="error" :closable="false" :title="error" />
+    <div v-loading="loading" class="history-chart"><el-empty v-if="history && !history.points.length && !loading" description="所选近七天没有可信节点历史" /><div v-else-if="history && !error" ref="chartElement" class="history-chart-canvas" role="img" :aria-label="`节点趋势图：${metricGroup}`" /></div>
+  </el-dialog>
+</template>
+
+<style scoped>
+.history-groups { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 12px; }
+.history-note { margin: 0 0 12px; color: #66787b; font-size: 12px; line-height: 1.55; }.history-chart { min-height: 330px; }.history-chart-canvas { width: 100%; height: 390px; } @media (max-width: 700px) { .history-chart { min-height: 250px; }.history-chart-canvas { height: 280px; } }
+</style>

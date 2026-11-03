@@ -90,7 +90,7 @@ def _resource_document(repo, identifier: str, item: ResourceInput, metadata: dic
     """把已认证输入转为待提交资源；凭据仅在事务内写入加密字段。"""
     timestamp = now()
     return {
-        "id": identifier, "name": item.name, "kind": item.kind, "ip": item.ip, "version": 1,
+        "id": identifier, "name": item.name, "description": item.description, "kind": item.kind, "ip": item.ip, "version": 1,
         "createdAt": timestamp, "updatedAt": timestamp, "createdBy": actor_id, "createdByName": actor_name,
         "sharedUserIds": list(dict.fromkeys(item.sharedUserIds)),
         "enableCoredumpMonitor": item.enableCoredumpMonitor,

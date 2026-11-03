@@ -19,6 +19,8 @@ def known_node_resources(monkeypatch):
         self.value = {"sampledAt": now(), "cpuPercent": 10, "memoryPercent": 20,
                       "resourceLimits": {"effectiveCpu": 4, "memoryLimitBytes": 1024**3,
                                          "memoryAvailableBytes": 512 * 1024**2, "source": "TEST"}}
+        self.value["storage"] = [{"filesystemId": "known-test", "roles": ["log", "archiveScratch", "archiveSpool", "downloadTemp", "downloadOutput"],
+                                  "status": "OK", "percent": 50, "freeBytes": 50, "totalBytes": 100, "usedBytes": 50}]
         self.sample_started = time.monotonic()
 
     monkeypatch.setattr(TelemetryRuntime, "__init__", initialize)
@@ -43,6 +45,28 @@ def mock_audited_mutation_transaction(monkeypatch):
         return await original(repo, callback)
 
     monkeypatch.setattr(audited_mutations, "mutation_transaction", run_callback)
+
+
+@pytest.fixture(autouse=True)
+def mock_resource_summary_lookup(monkeypatch):
+    """仅兼容 MongoMock 缺失的资源摘要 lookup；真实有界/索引结论由真实 Mongo 脚本证明。"""
+    collection_type = type(AsyncMongoMockClient().db.resources)
+    original = collection_type.aggregate
+
+    def aggregate(self, pipeline, **kwargs):
+        adapted = []
+        for stage in pipeline:
+            lookup = stage.get("$lookup", {})
+            if (lookup.get("from") == "tasks" and lookup.get("as") in {"_resourceTasks", "_serialTasks"}
+                    and lookup.get("let") == {"resourceId": "$id"}):
+                foreign = lookup["pipeline"][0]["$match"]["$expr"]["$eq"][0][1:]
+                adapted.append({"$lookup": {"from": "tasks", "localField": "id",
+                                            "foreignField": foreign, "as": lookup["as"]}})
+            else:
+                adapted.append(stage)
+        return original(self, adapted, **kwargs)
+
+    monkeypatch.setattr(collection_type, "aggregate", aggregate)
 
 
 @pytest.fixture

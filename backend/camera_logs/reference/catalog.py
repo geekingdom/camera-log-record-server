@@ -95,6 +95,7 @@ _OPERATION_TITLES = {
     ('POST', '/api/v1/tasks/{task_id}/commands'): '向采集会话发送手动命令',
     ('GET', '/api/v1/commands/{identifier}'): '查询手动命令执行状态',
     ('GET', '/api/v1/nodes'): '查询可见采集节点列表',
+    ('GET', '/api/v1/nodes/{node_id}/history'): '查询节点近七天运维趋势',
     ('GET', '/api/v1/service-tokens'): '查询服务账号令牌列表',
     ('DELETE', '/api/v1/service-tokens/{identifier}'): '撤销服务账号令牌',
     ('GET', '/api/v1/log-files/{identifier}'): '查询日志分卷元数据与归档状态',

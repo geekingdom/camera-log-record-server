@@ -391,3 +391,16 @@ def test_initialization_failure_without_sender_does_not_wait_for_output_close(tm
             await asyncio.wait_for(collector.start(), .2)
 
     asyncio.run(scenario())
+
+
+def test_full_cooldown_table_keeps_current_unexpired_key(monkeypatch):
+    """容量淘汰只能发生在确认当前 key 不处于冷却后，避免提前重复恢复。"""
+    from camera_logs.collection import output_recovery
+
+    monkeypatch.setattr(output_recovery.time, "monotonic", lambda: 100.0)
+    output_recovery._cooldowns.clear()
+    output_recovery._cooldowns["current"] = 120.0
+    output_recovery._cooldowns.update({f"later-{index}": 200.0 + index for index in range(1023)})
+
+    assert output_recovery._claim_recovery("current") is False
+    assert output_recovery._cooldowns["current"] == 120.0

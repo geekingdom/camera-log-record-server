@@ -35,6 +35,7 @@ import {
 import { archiveDiagnostics } from "./nodeArchiveDiagnostics";
 import { writeIoDiagnostics } from "./nodeWriteIoDiagnostics";
 import { nodePerformanceDisplay, performanceBudgetDelta } from "./nodePerformanceState";
+import NodeHistoryDialog from "./NodeHistoryDialog.vue";
 
 const props = defineProps<{ items: Node[]; loading: boolean }>();
 const now = ref(Date.now());
@@ -42,6 +43,9 @@ let clock: ReturnType<typeof setInterval> | undefined;
 onMounted(() => { clock = setInterval(() => { now.value = Date.now(); }, 1000); });
 onUnmounted(() => clearInterval(clock));
 const orderedNodes = computed(() => [...props.items].sort((a, b) => a.id.localeCompare(b.id)));
+const historyNode = ref<Node>();
+const historyOpen = ref(false);
+function openHistory(node: Node) { historyNode.value = node; historyOpen.value = true; }
 
 function networkDetails(node: Node, direction: "upload" | "download") {
   const sample = currentTelemetry(node, now.value);
@@ -102,6 +106,11 @@ function sampledAt(node: Node) {
   return value ? new Date(value).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "暂无采样";
 }
 function diskText(node: Node) { return metricText(node.diskPercent); }
+function storageText(node: Node) {
+  const storage = node.storage;
+  if (!storage?.length) return "未上报独立目录磁盘";
+  return storage.map(point => `${point.roles.join("/")}：${point.status === "OK" && point.percent != null ? `${point.percent.toFixed(1)}%` : "采样未知"}`).join("；");
+}
 function gaugeTone(value: number | undefined | null, warning: number, critical: number) {
   if (value == null) return undefined;
   if (value >= critical) return "exception";
@@ -182,6 +191,7 @@ function actualWriteStatus(node: Node) { return writeIoDiagnostics(node.performa
           <div class="node-state-tags"><el-tag class="node-state-pill" :type="nodeOnline(node, now) ? 'success' : 'danger'" effect="plain"><CheckCircle2 v-if="nodeOnline(node, now)" :size="14" /><WifiOff v-else :size="14" />{{ onlineLabel(node) }}</el-tag><el-tag v-if="currentHealth(node)" class="node-state-pill" :type="healthTone(node)" effect="plain"><HeartPulse :size="14" />{{ healthLabel(node) }}</el-tag></div>
         </header>
         <p class="node-address">{{ address(node) }}</p>
+        <div class="node-actions"><el-button size="small" @click="openHistory(node)">查看详细状态</el-button></div>
 
         <div class="node-facts">
           <div><span>任务容量</span><strong>{{ node.activeTasks ?? "暂无数据" }}<template v-if="node.capacity !== undefined"> / {{ node.capacity }}</template></strong></div>
@@ -209,6 +219,7 @@ function actualWriteStatus(node: Node) { return writeIoDiagnostics(node.performa
           <div class="node-gauge"><div class="gauge-label"><span><MemoryStick :size="15" />内存</span><strong>{{ memoryText(node) }}</strong></div><el-progress :percentage="metricValue(currentTelemetry(node, now)?.memoryPercent)" :status="gaugeTone(currentTelemetry(node, now)?.memoryPercent, 85, 95)" :show-text="false" :stroke-width="8" /></div>
           <div class="node-gauge"><div class="gauge-label"><span><HardDrive :size="15" />磁盘</span><strong>{{ diskText(node) }}</strong></div><el-progress :percentage="metricValue(node.diskPercent)" :status="gaugeTone(node.diskPercent, 80, 90)" :show-text="false" :stroke-width="8" /></div>
         </div>
+        <p class="node-storage"><HardDrive :size="14" />{{ storageText(node) }}<template v-if="node.storageAdmission">；采集归档{{ node.storageAdmission.collectingBlocked ? "暂停新任务" : "可准入" }}，下载{{ node.storageAdmission.downloadBlocked ? "暂停新下载" : "可创建" }}</template></p>
 
         <div class="node-footer">
           <el-tooltip :content="networkDetails(node, 'upload')"><div class="node-rate" tabindex="0"><ArrowUp :size="15" /><span>上行</span><strong>{{ formatNetworkRate(currentTelemetry(node, now)?.networkUploadBytesPerSecond) }}</strong></div></el-tooltip>
@@ -220,6 +231,7 @@ function actualWriteStatus(node: Node) { return writeIoDiagnostics(node.performa
         <div v-else-if="!currentTelemetry(node, now)" class="node-no-data">尚无新鲜遥测数据，未显示健康结论。</div>
       </article>
     </div>
+    <NodeHistoryDialog v-model="historyOpen" :node="historyNode" />
   </section>
 </template>
 
@@ -247,6 +259,7 @@ function actualWriteStatus(node: Node) { return writeIoDiagnostics(node.performa
 .node-state-tags :deep(.node-state-pill) { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 4px 8px; border-width: 1px; font-size: 12px; font-weight: 600; line-height: 16px; }
 .node-state-tags :deep(.el-tag__content) { display: inline-flex; align-items: center; gap: 4px; }
 .node-address { overflow-wrap: anywhere; color: #65757a; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.node-actions { display: flex; justify-content: flex-end; margin-top: -8px; }.node-actions :deep(.el-button) { color: #176f67; border-color: #a8d4cf; }
 .node-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid #edf1f0; border-bottom: 1px solid #edf1f0; }
 .node-facts > div { display: grid; gap: 6px; min-width: 0; padding: 12px 10px 12px 0; }
 .node-facts > div + div { padding-left: 10px; border-left: 1px solid #edf1f0; }
@@ -259,6 +272,7 @@ function actualWriteStatus(node: Node) { return writeIoDiagnostics(node.performa
 .gauge-label { display: flex; justify-content: space-between; gap: 8px; color: #748488; font-size: 11px; }.gauge-label span { display: flex; align-items: center; gap: 5px; }.gauge-label strong { color: #354649; font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
 .node-gauges.unavailable .node-gauge:not(:last-child) :deep(.el-progress-bar__outer) { background: #edf1f1; }.node-gauges.unavailable .node-gauge:not(:last-child) :deep(.el-progress-bar__inner) { background: #c6d0d0; }
 .node-footer { flex-wrap: wrap; gap: 8px 18px; color: #78878a; font-size: 11px; }.node-rate { gap: 5px; }.node-rate:first-child svg { color: #168267; }.node-rate:nth-child(2) svg { color: #28779b; }.node-rate:nth-child(3) svg { color: #8f6a23; }.node-rate strong { color: #3c4d50; font-variant-numeric: tabular-nums; }.node-sample { margin-left: auto; gap: 5px; color: #94a1a4; }
+.node-storage { display: flex; align-items: flex-start; gap: 6px; margin: -5px 0 0; color: #66797c; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .node-reasons, .node-no-data { display: flex; align-items: flex-start; gap: 6px; padding: 9px 10px; color: #99511f; background: #fff5e9; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }.node-no-data { color: #78878a; background: #f5f8f8; }
 @media (max-width: 1024px) { .node-card-list { grid-template-columns: 1fr; } }
 @media (max-width: 700px) { .node-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }.node-summary-item:nth-child(2) { border-right: 0; }.node-summary-item:nth-child(n + 3) { border-top: 1px solid #e7eeec; }.node-summary-item { padding: 15px; }.node-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }.node-facts > div:nth-child(3) { border-left: 0; border-top: 1px solid #edf1f0; }.node-facts > div:nth-child(4) { border-top: 1px solid #edf1f0; }.node-gauges { grid-template-columns: 1fr; gap: 10px; }.node-sample { width: 100%; margin-left: 0; } }

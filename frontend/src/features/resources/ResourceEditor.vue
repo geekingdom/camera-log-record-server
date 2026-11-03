@@ -17,7 +17,7 @@ const permissions = usePermissions();
 const canSave = computed(() => props.resource
   ? Boolean(props.canEdit) && (permissions.can("resources:write") || props.permissionsExpired)
   : permissions.can("resources:create"));
-const blank = () => ({ name: "", kind: "HIKVISION_NETWORK" as ResourceKind, ip: "", username: "", password: "", authType: "DIGEST" as ResourceAuthType, enableCoredumpMonitor: false, enableResourceMonitor: false, sharedUserIds: [] as string[] });
+const blank = () => ({ name: "", description: "", kind: "HIKVISION_NETWORK" as ResourceKind, ip: "", username: "", password: "", authType: "DIGEST" as ResourceAuthType, enableCoredumpMonitor: false, enableResourceMonitor: false, sharedUserIds: [] as string[] });
 const form = ref(blank());
 const authenticated = ref<ResourceAuthentication>();
 const authenticating = ref(false);
@@ -82,7 +82,7 @@ watch(() => [open.value, props.resource] as const, async ([visible, resource]) =
     try {
       const loaded = await api.resource(resource.id);
       if (current !== formGeneration || !open.value) return;
-      form.value = { name: loaded.name, kind: loaded.kind, ip: loaded.ip,
+      form.value = { name: loaded.name, description: loaded.description ?? "", kind: loaded.kind, ip: loaded.ip,
         username: loaded.username ?? "", password: "", authType: loaded.authType ?? "DIGEST",
         enableCoredumpMonitor: loaded.enableCoredumpMonitor ?? false,
         enableResourceMonitor: loaded.enableResourceMonitor ?? false,
@@ -129,7 +129,7 @@ async function save() {
   saving.value = true;
   try {
     const payload = isNetwork.value ? { ...form.value, name: form.value.name.trim() || form.value.ip } : {
-      name: form.value.name.trim() || form.value.ip, kind: form.value.kind, ip: form.value.ip, sharedUserIds: form.value.sharedUserIds,
+      name: form.value.name.trim() || form.value.ip, description: form.value.description || null, kind: form.value.kind, ip: form.value.ip, sharedUserIds: form.value.sharedUserIds,
     };
     if (props.resource) {
       const resourceId = props.resource.id;
@@ -158,6 +158,7 @@ async function save() {
           <el-form-item label="资源名称" prop="name"><el-input v-model="form.name" maxlength="128" :placeholder="props.resource ? '' : '留空时使用 IP 地址'" /></el-form-item>
           <el-form-item label="资源类型"><el-select v-model="form.kind" :disabled="Boolean(props.resource)"><el-option label="海康网络设备" value="HIKVISION_NETWORK" /><el-option label="串口服务器" value="SERIAL_SERVER" /></el-select></el-form-item>
           <el-form-item label="IP 地址" prop="ip"><el-input v-model="form.ip" :disabled="Boolean(props.resource)" /></el-form-item>
+          <el-form-item label="备注" style="grid-column: 1 / -1"><el-input v-model="form.description" type="textarea" :rows="2" maxlength="2000" show-word-limit /></el-form-item>
         </div>
       </section>
       <section v-if="isNetwork" class="form-section resource-editor-section">

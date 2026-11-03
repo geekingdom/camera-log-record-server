@@ -250,6 +250,12 @@ def response_example(path, method, status):
         return {"retentionDays": 7, "clusterCapacity": 500, "liveLogBufferMiB": 10, "logSegmentMiB": 10, "recordRetention": {"auditDays": 90, "eventDays": 90, "runDays": 90},
                 "version": 1, "updatedAt": STAMP}
     if "/nodes" in path:
+        if path.endswith("/history"):
+            return {"nodeId": "collector-01", "start": STAMP, "end": STAMP, "intervalMinutes": 5,
+                    "points": [{"bucket": STAMP, "online": True, "health": "HEALTHY", "accepting": True,
+                                "activeTasks": 1, "capacity": 100, "writeLatencyMs": 12.5, "cpuPercent": 31.2,
+                                "memoryPercent": 48.6, "diskPercent": 40.1,
+                                "storage": [{"filesystemId": "1", "roles": ["log", "archiveScratch"], "status": "OK", "percent": 40.1}]}]}
         if path.endswith("/confirm-isolation"):
             return {"nodeId": "collector-01", "status": "ISOLATED"}
         return {"items": [NODE]} if method == "GET" else NODE

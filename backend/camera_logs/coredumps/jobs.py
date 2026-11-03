@@ -76,6 +76,14 @@ async def _reserve(repo: Any, job: dict[str, Any]) -> int:
             if existing.get("nodeId") != node_id or existing.get("state") != "RESERVED":
                 raise RuntimeError("coredump 导出容量声明不可用")
             return int(existing["bytes"])
+        # 更新持久化作业形成写冲突围栏；只读检查在快照隔离下不能阻止并发终态。
+        # 所有调用都必须有当前 RUNNING/WRITING 作业，不能借缺失实例字段绕过重放检查。
+        bound = await repo.db.coredump_exports.update_one(
+            {"id": job["id"], "status": "RUNNING", "workerInstanceId": job.get("workerInstanceId"),
+             "executionState": "WRITING"}, {"$set": {"updatedAt": now()}}, session=session,
+        )
+        if bound.matched_count != 1:
+            raise RuntimeError("coredump 导出声明已失去当前写入围栏")
         await collection.update_one({"id": node_id}, {"$setOnInsert": {"used": 0, "updatedAt": now()}}, upsert=True, session=session)
         changed = await collection.update_one({"id": node_id, "used": {"$lte": int(repo.settings.coredump_export_quota_bytes) - amount}},
                                               {"$inc": {"used": amount}, "$set": {"updatedAt": now()}}, session=session)
@@ -102,7 +110,14 @@ async def _release(repo: Any, job_id: str) -> None:
         claim = await claims.find_one({"id": job_id, "state": "RESERVED"}, session=session)
         if not claim:
             return False
-        changed = await claims.update_one({"id": job_id, "state": "RESERVED"}, {"$set": {"state": "RELEASED", "releasedAt": now()}}, session=session)
+        from camera_logs.coredumps.claim_retention import cleanup_eligible_at
+
+        released_at = now()
+        changed = await claims.update_one(
+            {"id": job_id, "state": "RESERVED"},
+            {"$set": {"state": "RELEASED", "releasedAt": released_at,
+                      "cleanupEligibleAt": cleanup_eligible_at(released_at)}}, session=session,
+        )
         if changed.matched_count != 1:
             return False
         result = await totals.update_one({"id": claim["nodeId"], "used": {"$gte": int(claim["bytes"])}},
@@ -152,9 +167,8 @@ async def cleanup_expired_exports(repo: Any) -> int:
             continue
         document = await repo.db.coredump_exports.find_one({"id": identifier})
         expires = document.get("expiresAt") if document else None
-        execution_until = document.get("executionLeaseUntil") if document else None
-        writing = bool(document and document.get("executionState") == "WRITING" and execution_until and
-                       (execution_until.replace(tzinfo=UTC) if execution_until.tzinfo is None else execution_until.astimezone(UTC)) > datetime.now(UTC))
+        # 心跳租约超时不是物理关闭证明；只有 _finish_execution 写入 FINISHED 后才可清理。
+        writing = bool(document and document.get("executionState") == "WRITING")
         active = writing or bool(document and document.get("status") in {"QUEUED", "RUNNING"}) or bool(document and document.get("status") == "SUCCEEDED" and expires and
                       (expires.replace(tzinfo=UTC) if expires.tzinfo is None else expires.astimezone(UTC)) > datetime.now(UTC))
         if not active:
@@ -163,7 +177,9 @@ async def cleanup_expired_exports(repo: Any) -> int:
             await job_thread(_remove_directory, root / identifier)
             await _release(repo, identifier)
             removed += 1
-    return removed
+    from camera_logs.coredumps.claim_retention import cleanup_released_export_claims
+
+    return removed + await cleanup_released_export_claims(repo)
 
 
 def _remove_directory(path: Path) -> None:

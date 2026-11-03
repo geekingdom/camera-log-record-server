@@ -1,5 +1,6 @@
 """提供设备资源的认证预览、保存和受限读取接口。"""
 
+import inspect
 import re
 from datetime import UTC, timedelta
 from typing import Annotated
@@ -86,6 +87,53 @@ async def _resource_view(repo, document, user: dict | None = None, task_limit: i
     item["tasksTruncated"] = item["taskCount"] > len(item["tasks"])
     item["tasksUrl"] = f"/api/v1/tasks?resourceId={item['id']}"
     return item
+
+
+async def _resource_list_views(repo, documents, task_limit: int):
+    """为已分页资源一次读取关联任务，保留每资源排序和数量上限而不产生 N+1 查询。"""
+    identifiers = [document["id"] for document in documents]
+    task_fields = ("id", "name", "protocol", "ip", "port", "status", "desiredState",
+                   "resourceId", "serialServerResourceId", "createdBy", "createdByName")
+    tasks = {identifier: [] for identifier in identifiers}
+    if identifiers:
+        # 一次聚合处理分页资源的两类关联。按任务 ID 去重后再分组切片，双绑定
+        # 同一资源不会重复，且数据库不会向 API 传输超过每资源上限的任务正文。
+        task_projection = {key: 1 for key in task_fields}
+        lookup_pipeline = lambda foreign_field: [
+            {"$match": {"$expr": {"$eq": [f"${foreign_field}", "$$resourceId"]}, "deletedAt": None}},
+            {"$project": task_projection}, {"$sort": {"id": 1}}, {"$limit": task_limit},
+        ]
+        # 每个 lookup 在任务集合内完成过滤、投影、排序和截断，避免单个资源把
+        # 海量任务正文推入聚合文档。双路径最多合并 2*taskLimit 条，再按 ID 去重。
+        pipeline = [
+            {"$match": {"id": {"$in": identifiers}}},
+            {"$lookup": {"from": "tasks", "let": {"resourceId": "$id"},
+                         "pipeline": lookup_pipeline("resourceId"), "as": "_resourceTasks"}},
+            {"$lookup": {"from": "tasks", "let": {"resourceId": "$id"},
+                         "pipeline": lookup_pipeline("serialServerResourceId"), "as": "_serialTasks"}},
+            {"$project": {"id": 1, "_tasks": {"$concatArrays": ["$_resourceTasks", "$_serialTasks"]}}},
+            {"$unwind": "$_tasks"},
+            {"$match": {"_tasks.deletedAt": None}},
+            {"$sort": {"_tasks.id": 1}},
+            {"$group": {"_id": {"resource": "$id", "task": "$_tasks.id"}, "task": {"$first": "$_tasks"}}},
+            {"$sort": {"_id.task": 1}},
+            {"$group": {"_id": "$_id.resource", "tasks": {"$push": "$task"}}},
+            {"$project": {"tasks": {"$slice": ["$tasks", task_limit]}}},
+        ]
+        cursor = repo().db.resources.aggregate(pipeline)
+        if inspect.isawaitable(cursor):
+            cursor = await cursor
+        async for group in cursor:
+            tasks[group["_id"]] = [{key: task[key] for key in task_fields if key in task} for task in group["tasks"]]
+    items = []
+    for document in documents:
+        item = _resource_public(document)
+        item.setdefault("sharedUserIds", [])
+        item["tasks"] = tasks[item["id"]]
+        item["tasksTruncated"] = item["taskCount"] > len(item["tasks"])
+        item["tasksUrl"] = f"/api/v1/tasks?resourceId={item['id']}"
+        items.append(item)
+    return items
 
 
 async def _verified_metadata(body: ResourceInput) -> dict[str, str]:
@@ -183,8 +231,7 @@ def install_resource_routes(app, repo, listing):
             present = await coredump_presence_by_resource_ids(repo().db, [item["id"] for item in result["items"]])
             for item in result["items"]:
                 item["hasCoredumps"] = item["id"] in present
-        result["items"] = [await _resource_view(repo, item, user, taskLimit, item["hasCoredumps"], True)
-                           for item in result["items"]]
+        result["items"] = await _resource_list_views(repo, result["items"], taskLimit)
         return result
 
     @app.get("/api/v1/resources/{identifier}")
@@ -308,7 +355,7 @@ def install_resource_routes(app, repo, listing):
             if await repo().db.resources.find_one({"ip": body.ip, "deletedAt": None}):
                 raise HTTPException(409, "该网络地址已存在设备资源，请使用已有资源")
             metadata = await _verified_metadata(body)
-            document = {"id": identifier, "name": body.name, "kind": body.kind, "ip": body.ip,
+            document = {"id": identifier, "name": body.name, "description": body.description, "kind": body.kind, "ip": body.ip,
                         "version": 1, "createdAt": now(), "updatedAt": now(),
                         "sharedUserIds": list(dict.fromkeys(body.sharedUserIds)),
                         "createdBy": user["id"], "createdByName": user.get("displayName") or user.get("username") or user["id"],
@@ -361,7 +408,7 @@ def install_resource_routes(app, repo, listing):
             if old["kind"] == "SERIAL_SERVER":
                 return {}
             body = ResourceInput(
-                name=old["name"], kind=old["kind"], ip=old["ip"], username=old["username"],
+                name=old["name"], description=old.get("description"), kind=old["kind"], ip=old["ip"], username=old["username"],
                 password=repo().decrypt(old.get("passwordEncrypted", "")), authType=old["authType"],
                 enableCoredumpMonitor=old.get("enableCoredumpMonitor", False),
                 enableResourceMonitor=old.get("enableResourceMonitor", False),
@@ -415,7 +462,8 @@ def install_resource_routes(app, repo, listing):
             raise HTTPException(422, "资源 IP 和类型不可编辑；请新建资源")
         password = body.password or repo().decrypt(old.get("passwordEncrypted", ""))
         try:
-            checked = ResourceInput(name=body.name, kind=body.kind, ip=body.ip, username=body.username,
+            description = body.description if "description" in body.model_fields_set else old.get("description")
+            checked = ResourceInput(name=body.name, description=description, kind=body.kind, ip=body.ip, username=body.username,
                                     password=password, authType=body.authType,
                                     enableCoredumpMonitor=body.enableCoredumpMonitor,
                                     enableResourceMonitor=body.enableResourceMonitor)
@@ -428,7 +476,7 @@ def install_resource_routes(app, repo, listing):
             await record_authentication(repo(), old, source="EDIT", result=result, before=old, after=old,
                                         message=result)
             raise
-        update = {"name": checked.name, "updatedAt": now(),
+        update = {"name": checked.name, "description": checked.description, "updatedAt": now(),
                   "enableCoredumpMonitor": checked.enableCoredumpMonitor,
                   "enableResourceMonitor": checked.enableResourceMonitor}
         if body.sharedUserIds is not None:

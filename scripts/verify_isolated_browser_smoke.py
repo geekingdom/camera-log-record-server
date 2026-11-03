@@ -176,7 +176,7 @@ def environment(database, mongo_uri, log_root, api_port, node_port, vite_port, s
     }
 
 
-async def main():
+async def main(browser_script="browser_smoke.mjs"):
     """执行隔离的真实 Worker、WebSocket、小时下载和浏览器 UI 验收。"""
     configured = Settings()
     if not local_mongo_uri(configured.mongo_uri):
@@ -228,19 +228,29 @@ async def main():
             browser_log = (temporary_path / "browser.log").open("w")
             process_logs.append(("browser", browser_log))
             browser = await asyncio.create_subprocess_exec(
-                "node", "scripts/browser_smoke.mjs", cwd=ROOT, env=env,
+                "node", f"scripts/{browser_script}", cwd=ROOT, env=env,
                 stdout=browser_log, stderr=browser_log,
             )
             processes.append(browser)
             async with asyncio.timeout(240):
                 if await browser.wait() != 0:
-                    raise RuntimeError("隔离 browser_smoke.mjs 失败")
+                    raise RuntimeError(f"隔离 {browser_script} 失败")
             expected = ("live-desktop.png", "archives-mobile.png", "logs-workspace-desktop.png", "archives-workspace-mobile.png")
+            if browser_script == "browser_editor_resource_search.mjs":
+                expected = tuple(f"editor-resource-search-{width}.png" for width in (1440, 390, 320))
             screenshots = [temporary_path / "screenshots" / name for name in expected]
             if any(not path.is_file() or path.stat().st_size == 0 for path in screenshots):
                 raise RuntimeError("隔离浏览器验收截图不完整")
+            import shutil
+            evidence_root = ROOT / "output" / "playwright" / "isolated"
+            evidence_root.mkdir(parents=True, exist_ok=True)
+            for screenshot in screenshots:
+                shutil.copy2(screenshot, evidence_root / screenshot.name)
             print(json.dumps({"passed": True, "isolatedDatabase": database, "realWorker": True,
-                              "realWebSocket": True, "browserHourDownload": True, "screenshots": list(expected)}, ensure_ascii=False))
+                              "browserScript": browser_script,
+                              "realWebSocket": browser_script == "browser_smoke.mjs",
+                              "browserHourDownload": browser_script == "browser_smoke.mjs",
+                              "screenshots": list(expected)}, ensure_ascii=False))
             failed = False
         finally:
             for process in reversed(processes):
@@ -264,4 +274,7 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--browser-script", choices=("browser_smoke.mjs", "browser_editor_resource_search.mjs"), default="browser_smoke.mjs")
+    asyncio.run(main(parser.parse_args().browser_script))

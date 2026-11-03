@@ -178,6 +178,7 @@ async def test_export_reservation_is_idempotent_and_releases_once(tmp_path):
     repo = await repository(tmp_path, quota=1024)
     repo.settings.coredump_export_quota_bytes = 100_000
     job = {"id": "export", "estimatedBytes": 10, "sources": [{}, {}]}
+    await repo.db.coredump_exports.insert_one(job | {"status": "RUNNING", "executionState": "WRITING"})
     first = await _reserve(repo, job)
     assert await _reserve(repo, job) == first
     total = await repo.db.coredump_export_reservations.find_one({"id": "node-a"})
@@ -198,7 +199,9 @@ async def test_expired_export_cleanup_keeps_running_output_and_releases_missing_
     assert running.exists()
     expired = root / "expired"; expired.mkdir()
     scratch = root / ".tmp" / "expired"; scratch.mkdir(parents=True)
+    await repo.db.coredump_exports.insert_one({"id": "expired", "status": "RUNNING", "executionState": "WRITING"})
     await _reserve(repo, {"id": "expired", "estimatedBytes": 1, "sources": []})
+    await repo.db.coredump_exports.delete_one({"id": "expired"})
     assert await cleanup_expired_exports(repo) == 1
     claim = await repo.db.coredump_export_reservation_claims.find_one({"id": "expired"})
     assert claim["state"] == "RELEASED"

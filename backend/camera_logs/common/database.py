@@ -154,6 +154,21 @@ class Repository:
         await self.db.coredump_snapshot_reservations.create_index("id", unique=True)
         await self.db.coredump_snapshot_claims.create_index("id", unique=True)
         await self.db.coredump_snapshot_claims.create_index([("nodeId", 1), ("state", 1), ("expiresAt", 1)])
+        # 清理仅面向已释放且无恢复引用的声明，保留期和租约分别有查询索引，不使用终态TTL。
+        for collection in (self.db.coredump_snapshot_claims, self.db.coredump_export_reservation_claims):
+            for field, suffix in (("cleanupEligibleAt", "eligible"), ("cleanupLeaseUntil", "lease"),
+                                  ("releasedAt", "legacy_release")):
+                await collection.create_index(
+                    [("nodeId", 1), ("state", 1), (field, 1), ("id", 1)],
+                    name=f"claim_cleanup_{suffix}",
+                )
+        # 每节点每分钟一条运维快照，唯一桶让多API采样幂等；7天到期不涉及日志/恢复引用。
+        await self.db.node_runtime_history.create_index(
+            [("nodeId", 1), ("bucket", 1)], unique=True, name="node_runtime_history_node_bucket_unique",
+        )
+        await self.db.node_runtime_history.create_index(
+            "expiresAt", expireAfterSeconds=0, name="node_runtime_history_expires_ttl",
+        )
         await self.db.coredump_export_reservations.create_index("id", unique=True)
         await self.db.coredump_exports.create_index("expiresAt", expireAfterSeconds=0)
         await self.db.tasks.create_index([("desiredState", 1), ("nodeId", 1)])

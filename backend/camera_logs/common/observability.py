@@ -10,6 +10,7 @@ import logging.handlers
 import queue
 import re
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -37,6 +38,9 @@ MAX_EXCEPTION_TEXT_BYTES = 32 * 1024
 MAX_EXCEPTION_FRAGMENT_BYTES = 4096
 DEFAULT_SERVICE_LOG_RETENTION_DAYS = 7
 MAX_SERVICE_LOG_RETENTION_DAYS = 3650
+LOG_QUEUE_CAPACITY = 4096
+LOG_QUEUE_CRITICAL_RESERVE = 1024
+LOG_LISTENER_STOP_SECONDS = 2
 LOG_TIMEZONE = ZoneInfo("Asia/Shanghai")
 _SECRET_KEYS = {
     "password", "token", "authorization", "passwordencrypted", "currentpassword", "newpassword",
@@ -167,11 +171,137 @@ class JsonLineFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
 
 
+class BoundedLogQueue:
+    """生产路径只做短锁内存入队；为关键证据预留槽位，超过总上界时按计数聚合。"""
+
+    def __init__(self, capacity: int = LOG_QUEUE_CAPACITY, critical_reserve: int = LOG_QUEUE_CRITICAL_RESERVE):
+        self.capacity = capacity
+        self.ordinary_limit = capacity - critical_reserve
+        self._items: deque[logging.LogRecord | object] = deque()
+        self._condition = threading.Condition()
+        self._critical_count = 0
+        self._closed = False
+        self._dropped_ordinary = 0
+        self._dropped_critical = 0
+        self._evicted_ordinary = 0
+
+    def offer(self, record: logging.LogRecord, *, critical: bool) -> bool:
+        """永不等待 sink 或 I/O；关键记录可挤出普通记录，但关键保留槽耗尽后同样有界丢弃。"""
+        with self._condition:
+            if self._closed:
+                if critical:
+                    self._dropped_critical += 1
+                else:
+                    self._dropped_ordinary += 1
+                return False
+            if critical:
+                if self._critical_count >= self.capacity:
+                    self._dropped_critical += 1
+                    return False
+                if len(self._items) >= self.capacity:
+                    for index, current in enumerate(self._items):
+                        if not getattr(current, "_log_queue_critical", False):
+                            del self._items[index]
+                            self._evicted_ordinary += 1
+                            break
+                    else:
+                        self._dropped_critical += 1
+                        return False
+                record._log_queue_critical = True
+                self._critical_count += 1
+            elif len(self._items) >= self.ordinary_limit:
+                self._dropped_ordinary += 1
+                return False
+            record._log_queue_enqueued_at = time.monotonic()
+            self._items.append(record)
+            self._condition.notify()
+            return True
+
+    def get(self, block: bool = True, timeout: float | None = None):
+        with self._condition:
+            if not block and not self._items:
+                raise queue.Empty
+            if not self._condition.wait_for(lambda: bool(self._items), timeout):
+                raise queue.Empty
+            item = self._items.popleft()
+            if getattr(item, "_log_queue_critical", False):
+                self._critical_count -= 1
+            return item
+
+    def put_nowait(self, item: object) -> None:
+        """独立一个控制槽放置退出哨兵，不为退出静默挤掉已接受的关键记录。"""
+        with self._condition:
+            if self._closed:
+                return
+            self._closed = True
+            self._items.append(item)
+            self._condition.notify()
+
+    def pressure(self) -> dict[str, int | float] | None:
+        """由监听线程读取并清零聚合计数，输出恢复后的可审计诊断。"""
+        with self._condition:
+            if not (self._dropped_ordinary or self._dropped_critical or self._evicted_ordinary):
+                return None
+            oldest = next((item for item in self._items if hasattr(item, "_log_queue_enqueued_at")), None)
+            age = max(0.0, time.monotonic() - getattr(oldest, "_log_queue_enqueued_at", time.monotonic()))
+            result = {"queued": len(self._items), "oldestAgeMs": round(age * 1000, 3),
+                      "droppedOrdinary": self._dropped_ordinary, "droppedCritical": self._dropped_critical,
+                      "evictedOrdinary": self._evicted_ordinary}
+            self._dropped_ordinary = self._dropped_critical = self._evicted_ordinary = 0
+            return result
+
+
 class ExceptionPreservingQueueHandler(logging.handlers.QueueHandler):
-    """保留队列入队前的异常追踪，供后台监听器完整格式化。"""
+    """生产线程仅把脱敏前记录放入有界内存队列，绝不等待慢 sink 或后备磁盘。"""
+
+    def __init__(self, log_queue: BoundedLogQueue):
+        super().__init__(log_queue)
 
     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
         return copy(record)
+
+    @staticmethod
+    def _critical(record: logging.LogRecord) -> bool:
+        """异常、失败状态和操作审计在饱和时优先于普通成功噪声。"""
+        context = getattr(record, "context", None)
+        status = context.get("status") if isinstance(context, Mapping) else None
+        return bool(record.exc_info) or record.levelno >= logging.ERROR or (isinstance(status, int) and status >= 400)
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        self.queue.offer(record, critical=self._critical(record))
+
+
+class ResilientQueueListener(logging.handlers.QueueListener):
+    """输出处理器故障只产生安全诊断，不让监听线程退出并拖垮后续排空。"""
+
+    def handle(self, record: logging.LogRecord) -> None:
+        for handler in self.handlers:
+            if record.levelno < handler.level:
+                continue
+            try:
+                handler.handle(record)
+            except Exception as error:  # noqa: BLE001 - 日志输出失败必须隔离。
+                sys.stderr.write(f"ERROR 服务日志输出失败 handler={type(handler).__name__} errorType={type(error).__name__}\n")
+        pressure = self.queue.pressure()
+        if pressure is not None:
+            diagnostic = logging.LogRecord("camera_logs.observability", logging.WARNING, __file__, 0,
+                                           "日志队列积压已聚合", (), None)
+            diagnostic.context = pressure
+            for handler in self.handlers:
+                try:
+                    handler.handle(diagnostic)
+                except Exception as error:  # noqa: BLE001
+                    sys.stderr.write(f"ERROR 日志积压诊断输出失败 errorType={type(error).__name__}\n")
+
+    def stop(self, timeout: float = LOG_LISTENER_STOP_SECONDS) -> None:
+        """有限等待监听线程；记录超时状态，关闭方也不能写入可能阻塞的 stderr。"""
+        if self._thread is None:
+            return
+        self.enqueue_sentinel()
+        self._thread.join(timeout)
+        self.shutdown_timed_out = self._thread.is_alive()
+        if not self.shutdown_timed_out:
+            self._thread = None
 
 
 def _validated_service_log_retention_days(value: object) -> int:
@@ -371,7 +501,8 @@ def setup_logging(log_dir: Path, *, retention_days: int = DEFAULT_SERVICE_LOG_RE
     )
     file_handler.setFormatter(formatter)
     _SERVICE_LOG_HANDLERS.add(file_handler)
-    log_queue: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
+    # 上界是记录数而非字节数；单条异常格式化同样有 32 KiB 限制，因此退出时内存可估算。
+    log_queue = BoundedLogQueue()
     queue_handler = ExceptionPreservingQueueHandler(log_queue)
     root = logging.getLogger()
     root.setLevel(logging.INFO)
@@ -381,7 +512,7 @@ def setup_logging(log_dir: Path, *, retention_days: int = DEFAULT_SERVICE_LOG_RE
         logging.getLogger(dependency_logger).setLevel(logging.WARNING)
     root.handlers.clear()
     root.addHandler(queue_handler)
-    listener = logging.handlers.QueueListener(log_queue, stdout_handler, file_handler, respect_handler_level=True)
+    listener = ResilientQueueListener(log_queue, stdout_handler, file_handler, respect_handler_level=True)
     listener.start()
     return listener
 

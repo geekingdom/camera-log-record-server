@@ -37,6 +37,7 @@ async def test_concurrent_export_claims_never_exceed_node_quota(tmp_path):
     repo = await repository(tmp_path, 70_000)
     jobs = [{"id": "first", "estimatedBytes": 1, "sources": []},
             {"id": "second", "estimatedBytes": 1, "sources": []}]
+    await repo.db.coredump_exports.insert_many([job | {"status": "RUNNING", "executionState": "WRITING"} for job in jobs])
     outcomes = await asyncio.gather(*(_reserve(repo, job) for job in jobs), return_exceptions=True)
     assert sum(isinstance(item, int) for item in outcomes) == 1
     total = await repo.db.coredump_export_reservations.find_one({"id": "node-a"})
@@ -54,6 +55,7 @@ async def test_claim_rejects_amount_larger_than_quota(tmp_path):
 async def test_release_claim_is_exactly_once(tmp_path):
     """重复释放同一 TTL 遗留 claim 不会重复扣减节点总用量。"""
     repo = await repository(tmp_path, 100_000)
+    await repo.db.coredump_exports.insert_one({"id": "export", "status": "RUNNING", "executionState": "WRITING"})
     await _reserve(repo, {"id": "export", "estimatedBytes": 1, "sources": []})
     assert await _release(repo, "export") is True
     assert await _release(repo, "export") is False
@@ -105,8 +107,9 @@ async def test_cancel_before_execution_releases_existing_claim(tmp_path):
     repo = await repository(tmp_path, 200_000)
     job = {"id": "cancelled", "actor": "verify", "status": "CANCELLED", "workerInstanceId": "worker",
            "estimatedBytes": 1, "sources": []}
-    await repo.db.coredump_exports.insert_one(job)
+    await repo.db.coredump_exports.insert_one(job | {"status": "RUNNING", "executionState": "WRITING"})
     await _reserve(repo, job)
+    await repo.db.coredump_exports.update_one({"id": job["id"]}, {"$set": {"status": "CANCELLED", "executionState": "FINISHED"}})
     assert (await run_export(repo, job))["status"] == "CANCELLED"
     claim = await repo.db.coredump_export_reservation_claims.find_one({"id": "cancelled"})
     assert claim["state"] == "RELEASED"
@@ -135,11 +138,11 @@ async def test_failed_begin_does_not_touch_another_writer_claim_or_directory(tmp
     from camera_logs.coredumps.jobs import run_export
 
     repo = await repository(tmp_path, 200_000)
-    await _reserve(repo, {"id": "shared", "estimatedBytes": 1, "sources": []})
     scratch = repo.settings.log_root / "exports" / "coredumps" / ".tmp" / "shared"
     scratch.mkdir(parents=True)
     await repo.db.coredump_exports.insert_one({"id": "shared", "status": "RUNNING", "workerInstanceId": "owner",
                                                 "executionState": "WRITING"})
+    await _reserve(repo, {"id": "shared", "workerInstanceId": "owner", "estimatedBytes": 1, "sources": []})
     result = await run_export(repo, {"id": "shared", "workerInstanceId": "late", "sources": [], "estimatedBytes": 1})
     assert result["status"] == "CANCELLED"
     assert scratch.exists()

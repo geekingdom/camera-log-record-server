@@ -22,6 +22,7 @@ HEALTH_INTERVAL_SECONDS = 60
 # 上一轮到期认证完成后，最多等待本间隔再次读取到期项；慢认证批次会顺延下一轮扫描。
 HEALTH_SCAN_INTERVAL_SECONDS = 1
 HEALTH_CONCURRENCY = 8
+HEALTH_BATCH_SIZE = HEALTH_CONCURRENCY
 
 
 def failure_backoff_seconds(failures: int) -> int:
@@ -368,34 +369,41 @@ async def _consume_authorized_recovery(repo, resource_id, task_id):
 
 
 async def health_once(repo, *, concurrency=HEALTH_CONCURRENCY):
-    """读取未删除网络资源快照并有限并发认证，单个失败不阻塞下一资源。"""
+    """固定批次领取到期资源并认证，资源租约仍协调多个实例的重复探测。"""
     timestamp = now()
-    resources = [item async for item in repo.db.resources.find(
-        {"kind": "HIKVISION_NETWORK", "deletedAt": None,
-         "$or": [{"nextHealthCheckAt": {"$exists": False}}, {"nextHealthCheckAt": {"$lte": timestamp}}]})]
-    semaphore = asyncio.Semaphore(concurrency)
+    due = {"kind": "HIKVISION_NETWORK", "deletedAt": None,
+           "$or": [{"nextHealthCheckAt": {"$exists": False}}, {"nextHealthCheckAt": {"$lte": timestamp}}]}
+    marker = await repo.db.leaders.find_one({"_id": "resource-health-cursor"})
+    cursor = marker.get("cursor") if marker else None
+    query = due | ({"id": {"$gt": cursor}} if cursor else {})
+    resources = [item async for item in repo.db.resources.find(query).sort("id", 1).limit(concurrency)]
+    if not resources and cursor:
+        resources = [item async for item in repo.db.resources.find(due).sort("id", 1).limit(concurrency)]
+    if resources:
+        # 多实例即使读到相同批次，也必须由下方资源级租约决定唯一实际网络请求。
+        await repo.db.leaders.update_one({"_id": "resource-health-cursor"},
+                                         {"$set": {"cursor": resources[-1]["id"]}}, upsert=True)
 
     async def guarded(item):
-        async with semaphore:
-            claimed_at = now()
-            token = new_id()
-            claimed = await repo.db.resources.find_one_and_update(
-                {"id": item["id"], "deletedAt": None,
-                 "$and": [
-                     {"$or": [{"healthRevision": item.get("healthRevision", 0)},
-                               {"healthRevision": {"$exists": False}}]},
-                     {"$or": [{"healthLeaseUntil": {"$exists": False}},
-                               {"healthLeaseUntil": {"$lte": claimed_at}}]},
-                 ]},
-                {"$set": {"healthLeaseUntil": claimed_at + timedelta(seconds=20), "healthLeaseStartedAt": claimed_at,
-                          "healthLeaseToken": token},
-                 "$inc": {"healthRevision": 1}},
-            )
-            if claimed:
-                claimed["healthRevision"] = item.get("healthRevision", 0) + 1
-                claimed["healthLeaseToken"] = token
-                claimed["healthLeaseStartedAt"] = claimed_at
-                await check_resource(repo, claimed)
+        claimed_at = now()
+        token = new_id()
+        claimed = await repo.db.resources.find_one_and_update(
+            {"id": item["id"], "deletedAt": None,
+             "$and": [
+                 {"$or": [{"healthRevision": item.get("healthRevision", 0)},
+                           {"healthRevision": {"$exists": False}}]},
+                 {"$or": [{"healthLeaseUntil": {"$exists": False}},
+                           {"healthLeaseUntil": {"$lte": claimed_at}}]},
+             ]},
+            {"$set": {"healthLeaseUntil": claimed_at + timedelta(seconds=20), "healthLeaseStartedAt": claimed_at,
+                      "healthLeaseToken": token},
+             "$inc": {"healthRevision": 1}},
+        )
+        if claimed:
+            claimed["healthRevision"] = item.get("healthRevision", 0) + 1
+            claimed["healthLeaseToken"] = token
+            claimed["healthLeaseStartedAt"] = claimed_at
+            await check_resource(repo, claimed)
 
     results = await asyncio.gather(*(guarded(item) for item in resources), return_exceptions=True)
     for item, result in zip(resources, results, strict=True):

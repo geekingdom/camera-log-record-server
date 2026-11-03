@@ -13,6 +13,7 @@ RESOURCE_TASK_SUMMARY = obj("资源详情内联的受限任务摘要，不等同
 
 RESOURCE = obj("设备资源公开详情；凭据密文、内部路径和资源监控租约不返回，现有投影会返回 Core 监控租约摘要。", {
     "id": field("string", "资源稳定标识。"), "name": field("string", "资源展示名称。"),
+    "description": field("string", "资源的管理备注；未填写时为 null，不参与认证、连接或调度。", nullable=True),
     "kind": field("string", "资源类型：HIKVISION_NETWORK 为海康网络设备，SERIAL_SERVER 为串口服务器。"), "ip": field("string", "规范化设备地址。"),
     "username": field("string", "网络设备登录用户名；不包含密码。"), "authType": field("string", "访问海康 ISAPI 的 HTTP 认证方式：DIGEST 或 BASIC；串口服务器通常省略。"),
     "model": field("string", "最近认证的设备型号。", nullable=True),

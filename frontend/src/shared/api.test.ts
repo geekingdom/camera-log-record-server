@@ -96,10 +96,10 @@ describe("资源共享 API", () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ id: "resource-1" })));
     vi.stubGlobal("fetch", fetch);
 
-    await api.createResource({ name: "共享资源", kind: "SERIAL_SERVER", ip: "192.0.2.1", sharedUserIds: ["user-a", "user-b"] });
+    await api.createResource({ name: "共享资源", description: "机柜 A", kind: "SERIAL_SERVER", ip: "192.0.2.1", sharedUserIds: ["user-a", "user-b"] });
     await api.updateResource("resource-1", { version: 3, sharedUserIds: [] });
 
-    expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({ sharedUserIds: ["user-a", "user-b"] });
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({ description: "机柜 A", sharedUserIds: ["user-a", "user-b"] });
     expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ version: 3, sharedUserIds: [] });
   });
 });

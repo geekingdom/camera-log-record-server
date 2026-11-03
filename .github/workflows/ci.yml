@@ -70,6 +70,12 @@ jobs:
         run: python scripts/verify_isapi_log_independence.py --isapi-test-port 18089 --auth-reconnect-latch
       - name: 验证Worker受控退出后自动恢复真实SSH采集
         run: sudo --preserve-env=MONGO_URI "$(command -v python)" scripts/verify_worker_sigterm_resume.py
+      - name: 验证调度公平性、巡检批次与资源摘要有界查询
+        run: python scripts/verify_optimization_bounds.py --mongo-uri "$MONGO_URI"
+      - name: 验证节点七天历史真实HTTP合同与索引
+        run: python scripts/verify_node_history_mongo.py --uri "$MONGO_URI"
+      - name: 验证大目录小时分页只读取当前页实体
+        run: python scripts/verify_log_hours_paging.py --uri "$MONGO_URI" --database verify_hour_paging
       - name: 回收临时数据库容器
         if: always()
         run: docker rm -fv gap-mongo

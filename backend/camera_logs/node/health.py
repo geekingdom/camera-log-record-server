@@ -78,6 +78,11 @@ def node_health(node, current=None):
     admission = node.get("writeAdmission") or {}
     if performance.get("admissionBlocked"):
         critical.append("节点有效内存不足或采集缓冲积压，暂停新任务准入")
+    storage_admission = node.get("storageAdmission") or {}
+    if storage_admission.get("collectingBlocked"):
+        critical.append("采集或归档目录磁盘压力/采样异常，暂停新采集和后台归档准入")
+    if storage_admission.get("downloadBlocked"):
+        warnings.append("下载目录磁盘压力/采样异常，暂停新下载；既有采集不受影响")
     if (performance.get("archives") or {}).get("oldestSeconds", 0) >= 300:
         archives = performance["archives"]
         if "waitingJobs" in archives:
@@ -95,7 +100,7 @@ def node_health(node, current=None):
     for key, label, warning, limit, source in (
         ("cpuPercent", "CPU使用率", 80, 95, sample),
         ("memoryPercent", "内存使用率", 85, 95, sample),
-        ("diskPercent", "磁盘使用率", 80, 90, node),
+        ("diskPercent", "采集与归档磁盘使用率", 80, 90, node),
         ("writeLatencyMs", "写入延迟", write_latency_limit(node) * .75, write_latency_limit(node), node),
     ):
         value = number(source.get(key))
@@ -140,7 +145,7 @@ def rank_nodes(nodes, occupancy, task=None):
         count = occupancy.get(node["id"], 0)
         if not fresh(node.get("heartbeat"), current) or not node.get("accepting") or node.get("isolated") \
                 or node.get("deletedAt") or node.get("configurationMismatch") or count >= capacity \
-                or (number(node.get("diskPercent")) or 0) >= 90 or write_latency_blocked(node) \
+                or (node.get("storageAdmission") or {}).get("collectingBlocked", (number(node.get("diskPercent")) or 0) >= 90) or write_latency_blocked(node) \
                 or resource_pressure(node, current) or input_rate_blocked(node):
             continue
         sample = measurements(node, current)

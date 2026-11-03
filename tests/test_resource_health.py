@@ -720,3 +720,28 @@ def test_user_auth_restores_only_after_worker_cleanup_and_manual_stop_cannot_ret
         assert (await repo.db.tasks.find_one({"id": "waiting"}))["desiredState"] == "RUNNING"
         assert (await repo.db.tasks.find_one({"id": "manual"}))["desiredState"] == "STOPPED"
     asyncio.run(scenario())
+
+
+def test_health_once_processes_a_bounded_batch_and_rotates_due_resources(tmp_path, monkeypatch):
+    """到期资源很多时单轮只创建固定数量探测，下一轮从持久游标后的资源继续。"""
+    async def scenario():
+        repo = _repo(tmp_path)
+        for index in range(5):
+            await repo.db.resources.insert_one({
+                "id": f"camera-{index}", "kind": "HIKVISION_NETWORK", "ip": f"192.0.2.{index + 80}",
+                "username": "admin", "authType": "DIGEST", "passwordEncrypted": repo.encrypt("secret"),
+                "deletedAt": None,
+            })
+        checked = []
+
+        async def verified(ip, **_kwargs):
+            checked.append(ip)
+            return {"model": "", "subSerialNumber": "", "softwareVersion": "V"}
+
+        monkeypatch.setattr("camera_logs.resources.health.authenticate_network_resource", verified)
+        await health_once(repo, concurrency=2)
+        assert checked == ["192.0.2.80", "192.0.2.81"]
+        await health_once(repo, concurrency=2)
+        assert checked == ["192.0.2.80", "192.0.2.81", "192.0.2.82", "192.0.2.83"]
+
+    asyncio.run(scenario())

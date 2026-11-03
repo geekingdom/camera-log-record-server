@@ -77,7 +77,13 @@ async def test_cancelled_reclaimer_waits_for_file_thread_and_retries_quota(tmp_p
 
     repo = await repository(tmp_path)
     root, stamp = snapshots_root(repo.settings), now()
+    await repo.db.coredump_files.insert_one(
+        {"id": "file", "nodeId": "node-a", "status": "FREEZING", "freezeToken": "cancel", "version": 1}
+    )
     await _reserve(repo, "cancel", "file", 3, version=1)
+    await repo.db.coredump_files.update_one(
+        {"id": "file"}, {"$set": {"status": "RECEIVING"}, "$unset": {"freezeToken": ""}}
+    )
     await repo.db.coredump_snapshot_claims.update_one(
         {"id": "cancel"}, {"$set": {"expiresAt": stamp - timedelta(seconds=1)}},
     )

@@ -54,11 +54,11 @@ def _claim_recovery(key: str) -> bool:
     expired = [entry for entry, until in _cooldowns.items() if until <= now]
     for entry in expired:
         del _cooldowns[entry]
+    if _cooldowns.get(key, 0) > now:
+        return False
     if len(_cooldowns) >= _MAX_LOCAL_COOLDOWNS:
         # 在罕见的大量不同目标告警中优先淘汰最早到期项，限制 Worker 常驻内存。
         del _cooldowns[min(_cooldowns, key=_cooldowns.__getitem__)]
-    if _cooldowns.get(key, 0) > now:
-        return False
     _cooldowns[key] = now + OUTPUT_RECOVERY_COOLDOWN_SECONDS
     return True
 

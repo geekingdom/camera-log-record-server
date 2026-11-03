@@ -28,6 +28,7 @@ from camera_logs.resources.lifecycle import reconcile_deleted_resources, reconci
 from camera_logs.tasks.claim import SchedulerLeaseLost, claim_task, requires_coredump_nfs
 
 logger = logging.getLogger(__name__)
+SCHEDULER_BATCH_SIZE = 500
 
 
 async def reconcile_stopped_tasks(db):
@@ -88,9 +89,27 @@ async def schedule_once(repo, lease=None):
     if active >= cluster_capacity:
         return
     node_configs = {item["id"]: item async for item in db.node_configs.find({})}
-    async for task in db.tasks.find({"desiredState": "RUNNING", "nodeId": None, "deletedAt": None,
-                                    "resourceDeleted": {"$ne": True},
-                                    "status": {"$in": ["STOPPED", "PENDING", "PAUSED"]}}).limit(500):
+    task_query = {"desiredState": "RUNNING", "nodeId": None, "deletedAt": None,
+                  "resourceDeleted": {"$ne": True}, "status": {"$in": ["STOPPED", "PENDING", "PAUSED"]}}
+    cursor = lease.get("cursor") if lease else getattr(repo, "_scheduler_cursor", None)
+    query = task_query | ({"id": {"$gt": cursor}} if cursor else {})
+    tasks = [task async for task in db.tasks.find(query).sort("id", 1).limit(SCHEDULER_BATCH_SIZE)]
+    if not tasks and cursor:
+        # 游标越过当前候选尾部后回卷；每轮仍只读取固定上限，避免历史首批永久饿死后项。
+        tasks = [task async for task in db.tasks.find(task_query).sort("id", 1).limit(SCHEDULER_BATCH_SIZE)]
+    for task in tasks:
+        # 每读取一项立即推进游标。领取、节点查询或外部超时即使中断本轮，后续周期
+        # 也只会从这一项之后继续；租约条件写入避免旧调度者覆盖新 owner 的进度。
+        if lease:
+            saved = await db.leaders.update_one(
+                {"_id": "scheduler", "owner": lease["owner"], "fence": lease["fence"],
+                 "expires": {"$gt": now()}},
+                {"$set": {"schedulerCursor": task["id"]}},
+            )
+            if not saved.matched_count:
+                raise SchedulerLeaseLost("调度租约在保存扫描游标前已失效")
+        else:
+            repo._scheduler_cursor = task["id"]
         nodes = [n async for n in db.nodes.find({"heartbeat": {"$gte": now()-timedelta(seconds=15)},
                                                 "diskPercent": {"$lt": 90}, "accepting": True, "deletedAt": None})]
         # 候选排序直接采用已保存容量，关闭准入也不等待下一次Worker心跳才排除。
@@ -199,7 +218,9 @@ async def scheduler_loop(repo):
                 {"$set": {"owner": owner, "expires": now()+timedelta(seconds=10)},
                  "$inc": {"fence": 1}}, return_document=ReturnDocument.AFTER)
             if lock:
-                await asyncio.wait_for(schedule_once(repo, lease={"owner": owner, "fence": lock["fence"]}), timeout=8)
+                await asyncio.wait_for(schedule_once(repo, lease={
+                    "owner": owner, "fence": lock["fence"], "cursor": lock.get("schedulerCursor"),
+                }), timeout=8)
         except asyncio.CancelledError:
             raise
         except SchedulerLeaseLost:

@@ -42,6 +42,22 @@ def test_running_behavioral_edit_records_stop_operation_cancels_opposite_and_aud
     assert audit is not None
 
 
+def test_running_description_edit_does_not_request_restart(client):
+    """备注复用既有非行为字段合同，运行中编辑不得停止或重建采集连接。"""
+    task = _task(client)
+    database = client.app.state.repo.db
+    client.portal.call(database.tasks.update_one, {"id": task["id"]}, {"$set": {
+        "desiredState": "RUNNING", "status": "COLLECTING", "nodeId": "worker-a",
+    }})
+
+    edited = client.patch(f'/api/v1/tasks/{task["id"]}', json={"version": 1, "description": "机柜 A"})
+
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["description"] == "机柜 A"
+    assert edited.json()["desiredState"] == "RUNNING"
+    assert client.portal.call(database.operations.count_documents, {"taskId": task["id"], "action": "edit-stop"}) == 0
+
+
 def test_queued_behavioral_edit_stays_schedulable(client, mock_claim_transaction):
     """无 Worker 的排队任务修改连接配置后仍保持运行意图，下一周期可以被领取。"""
     task = _task(client)

@@ -77,6 +77,49 @@ def test_hour_date_filter_uses_shanghai_day_and_keeps_pagination(client):
     assert client.get(path, params={"date": "bad"}).status_code == 422
 
 
+def test_log_hours_groups_sorts_and_pages_in_mongo_without_catalog_scan(client, monkeypatch):
+    """目录分页必须在数据库按小时完成，应用层只接收当前页的片段。"""
+    task = client.post("/api/v1/tasks", headers={"Idempotency-Key": "hour-paging"}, json={
+        "name": "hour paging", "protocol": "TELNET_SERIAL", "ip": "127.0.0.1", "port": 9090,
+        "resourceId": "fixture-device"}).json()
+    for index in range(12):
+        client.portal.call(client.app.state.repo.db.files.insert_one, {
+            "id": f"hour-{index}", "taskId": task["id"],
+            "hour": f"2026-09-08T{index:02d}:00:00+00:00", "status": "READY", "bytes": index + 1,
+        })
+
+    files, captured = client.app.state.repo.db.files, []
+    collection_type = type(files)
+    original_aggregate, original_find = collection_type.aggregate, collection_type.find
+
+    def aggregate(self, pipeline, *args, **kwargs):
+        if self.name == "files":
+            captured.append(pipeline)
+        return original_aggregate(self, pipeline, *args, **kwargs)
+
+    def forbidden_find(self, *args, **kwargs):
+        if self.name == "files":
+            assert args and "$and" in args[0], "必须限定分页后的小时范围"
+            assert len(args[0]["$and"][1]["hour"]["$in"]) <= 3
+        return original_find(self, *args, **kwargs)
+
+    monkeypatch.setattr(collection_type, "aggregate", aggregate)
+    monkeypatch.setattr(collection_type, "find", forbidden_find)
+    response = client.get(f'/api/v1/tasks/{task["id"]}/log-hours', params={"page": 2, "pageSize": 3})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["total"] == 12
+    assert [item["hourId"] for item in response.json()["items"]] == [
+        "2026-09-08T08:00:00+00:00", "2026-09-08T07:00:00+00:00", "2026-09-08T06:00:00+00:00",
+    ]
+    assert captured == [[
+        {"$match": {"taskId": task["id"], "status": {"$ne": "DELETED"}}},
+        {"$group": {"_id": "$hour"}},
+        {"$sort": {"_id": -1}},
+        {"$facet": {"items": [{"$skip": 3}, {"$limit": 3}], "total": [{"$count": "value"}]}},
+    ]]
+
+
 def test_log_days_month_uses_shanghai_boundaries_and_only_effective_files(client):
     """按月目录只返回上海自然日，排除删除和没有任何字节的片段。"""
     task = client.post("/api/v1/tasks", headers={"Idempotency-Key": "log-days"}, json={

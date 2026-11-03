@@ -43,6 +43,19 @@ def test_resource_input_uses_normalized_ip_when_creation_name_is_missing():
         ResourcePatch(version=1, name=" ", kind="HIKVISION_NETWORK", ip="192.0.2.8", username="admin")
 
 
+def test_resource_and_task_description_are_optional_and_bounded():
+    """备注是管理字段；旧对象可省略，过长输入在 API 边界拒绝。"""
+    from camera_logs.common.models import TaskPatch
+
+    assert ResourceInput(kind="SERIAL_SERVER", ip="192.0.2.9").description is None
+    assert ResourcePatch(version=1, name="串口", kind="SERIAL_SERVER", ip="192.0.2.9").description is None
+    assert TaskPatch(version=1, description="现场机柜 A").description == "现场机柜 A"
+    with pytest.raises(ValidationError):
+        ResourceInput(kind="SERIAL_SERVER", ip="192.0.2.9", description="x" * 2001)
+    with pytest.raises(ValidationError):
+        TaskPatch(version=1, description="x" * 2001)
+
+
 def test_resource_batch_rejects_duplicate_or_non_network_addresses():
     """批量入口只接受一至256个互异的海康网络设备，避免认证后才发现请求内冲突。"""
     item = {"kind": "HIKVISION_NETWORK", "ip": "192.0.2.8", "username": "admin", "password": "secret"}
