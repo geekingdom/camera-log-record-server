@@ -302,6 +302,7 @@ defineExpose({ reload: load });
     <el-table-column label="创建用户" prop="creator" sortable="custom" min-width="130"><template #default="{ row }">{{ row.createdByName || row.createdBy || "未知" }}</template></el-table-column>
     <el-table-column label="创建时间（北京时间）" prop="createdAt" sortable="custom" min-width="180"><template #default="{ row }">{{ formatDate(row.createdAt) }}</template></el-table-column>
     <el-table-column label="删除时间（北京时间）" prop="deletedAt" sortable="custom" min-width="180"><template #default="{ row }">{{ formatDate(row.deletedAt) }}</template></el-table-column>
+    <el-table-column label="备注" prop="description" min-width="240" show-overflow-tooltip><template #default="{ row }">{{ row.description || "-" }}</template></el-table-column>
     <el-table-column label="操作" width="364" :fixed="narrowViewport ? false : 'right'"><template #default="{ row }"><div class="resource-actions">
       <el-button text type="primary" :icon="row.deletedAt ? Archive : Eye" @click="emit('tasks', row)">{{ row.deletedAt ? '查看历史日志' : '查看任务' }}</el-button>
       <el-tooltip v-if="row.kind === 'HIKVISION_NETWORK'" content="查看认证记录"><el-button text :icon="History" aria-label="查看认证记录" @click="viewAuthenticationRecords(row)" /></el-tooltip>

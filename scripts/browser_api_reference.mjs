@@ -22,6 +22,7 @@ try {
   for (const [width, height] of [[1440, 900], [390, 844], [320, 760]]) {
     let referenceRequests = 0;
     let adminMode = false;
+    let activeServiceToken = false;
     const context = await browser.newContext({ viewport: { width, height } });
     await context.addInitScript(() => {
       Object.defineProperty(navigator, "clipboard", {
@@ -34,8 +35,8 @@ try {
       if (path === "/api/v1/auth/me") {
         await route.fulfill({ contentType: "application/json", body: JSON.stringify({
           user: adminMode
-            ? { id: "admin", username: "admin", displayName: "文档管理员", scopes: ["*"], resourceIds: null, isAdmin: true, mustChangePassword: false, hasActiveServiceToken: true }
-            : { id: "fixture", username: "fixture", displayName: "文档验收", scopes: ["tasks:read"], resourceIds: null, isAdmin: false, mustChangePassword: false, hasActiveServiceToken: true },
+            ? { id: "admin", username: "admin", displayName: "文档管理员", scopes: ["*"], resourceIds: null, isAdmin: true, mustChangePassword: false, hasActiveServiceToken: activeServiceToken }
+            : { id: "fixture", username: "fixture", displayName: "文档验收", scopes: ["tasks:read"], resourceIds: null, isAdmin: false, mustChangePassword: false, hasActiveServiceToken: activeServiceToken },
         }) });
         return;
       }
@@ -54,9 +55,20 @@ try {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.goto(`${process.env.BASE_URL || "http://127.0.0.1:5173"}/#resources`);
+    await page.getByRole("tab", { name: "采集任务", exact: true }).waitFor();
+    assert.equal(await page.getByRole("tab", { name: "API 文档", exact: true }).count(), 0, "未开通服务账号的普通用户不显示入口");
+    await page.goto(`${process.env.BASE_URL || "http://127.0.0.1:5173"}/#api-reference`);
+    await page.reload();
+    await page.getByRole("tab", { name: "采集任务", exact: true }).waitFor();
+    assert.equal(await page.getByRole("tab", { name: "API 文档", exact: true }).count(), 0);
+    assert.equal(referenceRequests, 0, "普通用户不能通过直达哈希绕过入口资格");
+    activeServiceToken = true;
+    await page.reload();
+    await page.getByRole("tab", { name: "API 文档", exact: true }).waitFor();
     assert.equal(await page.getByRole("tab", { name: "后台配置", exact: true }).count(), 0, "普通用户不应看到后台配置入口");
     assert.equal(await page.getByRole("tab", { name: "API 文档", exact: true }).count(), 1, "普通用户必须能访问 API 文档");
     adminMode = true;
+    activeServiceToken = false;
     await page.reload();
     // reload 只等待文档加载；会话恢复异步完成后才会渲染管理员导航。
     await page.getByRole("tab", { name: "后台配置", exact: true }).waitFor();
@@ -65,8 +77,6 @@ try {
     assert.notEqual(settingsIndex, -1, "管理员导航必须包含后台配置");
     assert.equal(administratorTabs[settingsIndex + 1], "API 文档", "管理员导航中 API 文档必须紧随后台配置");
     await page.screenshot({ path: `${screenshots}/api-reference-navigation-admin-${width}.png`, fullPage: true, animations: "disabled" });
-    adminMode = false;
-    await page.reload();
     await page.getByRole("tab", { name: "API 文档", exact: true }).click();
     await page.getByRole("alert").waitFor();
     await page.getByRole("button", { name: "重试", exact: true }).click();

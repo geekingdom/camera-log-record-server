@@ -277,6 +277,7 @@ const rows = computed(() => props.items);
     <el-table-column label="创建时间" prop="createdAt" sortable="custom" min-width="180"><template #default="{ row }">{{ row.createdAt ? new Date(row.createdAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }) : '-' }}</template></el-table-column>
     <el-table-column v-if="props.includeDeleted" label="任务删除时间" min-width="180"><template #default="{ row }">{{ row.deletedAt ? new Date(row.deletedAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }) : '-' }}</template></el-table-column>
     <el-table-column label="资源删除时间" prop="resourceDeletedAt" sortable="custom" min-width="180"><template #default="{ row }">{{ row.resourceDeletedAt ? new Date(row.resourceDeletedAt).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }) : '-' }}</template></el-table-column>
+    <el-table-column label="备注" prop="description" min-width="240" show-overflow-tooltip><template #default="{ row }">{{ row.description || "-" }}</template></el-table-column>
     <el-table-column label="操作" width="250" fixed="right"
       ><template #default="{ row }">
         <el-tooltip v-if="canDelete(row) && !row.deletedAt && !row.resourceDeleted" content="删除任务，保留历史日志"><el-button text type="danger" :icon="Trash2" aria-label="删除采集任务" :disabled="busy(row) || deleting || applying || row.version == null" @click="remove(row)" /></el-tooltip>

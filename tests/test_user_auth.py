@@ -402,7 +402,7 @@ def test_login_and_password_change_return_current_effective_base_scopes(client):
 
 
 def test_current_identity_reports_only_active_service_tokens(client):
-    """文档入口只承认当前用户未撤销且未到期的服务账号。"""
+    """普通用户文档入口只承认当前用户未撤销且未到期的服务账号。"""
     change_initial_password(client)
     operator = create_operator(client, username="api-reference-user")
     assert client.post("/api/v1/auth/logout", headers=CSRF).status_code == 204

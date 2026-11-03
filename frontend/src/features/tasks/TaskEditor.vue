@@ -478,7 +478,6 @@ async function save() {
               <el-form-item label="用户名" prop="username"
                 ><el-input v-model="form.username" autocomplete="off" @input="form.useResourceCredentials = false"
               /></el-form-item>
-              <el-form-item label="备注" class="task-remark"><el-input v-model="form.description" type="textarea" :rows="2" maxlength="2000" show-word-limit /></el-form-item>
               <el-form-item
                 :label="props.task ? '密码（留空保持原值）' : '密码'"
                 prop="password"
@@ -492,6 +491,7 @@ async function save() {
                   :loading="credentialLoading"
                   @input="form.useResourceCredentials = false"
               /></el-form-item>
+              <el-form-item label="备注" class="task-remark"><el-input v-model="form.description" type="textarea" :rows="2" maxlength="2000" show-word-limit /></el-form-item>
             </div>
             <el-checkbox v-if="serial && props.task" v-model="clearPassword">清除已保存密码</el-checkbox>
             <el-checkbox v-if="!props.task && permissions.can('tasks:control')" v-model="autoStart"

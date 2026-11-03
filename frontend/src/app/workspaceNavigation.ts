@@ -35,6 +35,6 @@ export function visibleWorkspaceNavigation(
     (!item.admin || user?.isAdmin)
     && hasScope(item.scope)
     && (item.key !== "dashboard" || hasScope("tasks:read"))
-    && (item.key !== "api-reference" || user?.hasActiveServiceToken === true),
+    && (item.key !== "api-reference" || user?.isAdmin === true || user?.hasActiveServiceToken === true),
   );
 }

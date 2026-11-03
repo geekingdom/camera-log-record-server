@@ -46,8 +46,25 @@ function subject(hash = "#dashboard", { enabled = true, busy = false, failSynchr
 }
 
 describe("useWorkspaceNavigation", () => {
-  it("仅有可用服务账号的当前用户可以进入 API 文档，失去资格时直达哈希回退", async () => {
-    const hidden = visibleWorkspaceNavigation({ isAdmin: true, scopes: ["*"], hasActiveServiceToken: false });
+  it.each([true, false, undefined])("管理员不依赖服务账号状态 %s 即可恢复 API 文档页", async (hasActiveServiceToken) => {
+    const state = subject("#api-reference");
+    state.available.value = visibleWorkspaceNavigation({ isAdmin: true, scopes: ["*"], hasActiveServiceToken });
+    state.navigation.restoreWorkspaceFromHash();
+    await settleNavigation();
+    expect(state.activeTab.value).toBe("api-reference");
+    state.available.value = visibleWorkspaceNavigation({ isAdmin: true, scopes: ["*"], hasActiveServiceToken: false });
+    await settleNavigation();
+    expect(state.activeTab.value).toBe("api-reference");
+  });
+
+  it("未登录或未提供服务账号资格的普通用户不显示文档入口", () => {
+    for (const user of [undefined, { isAdmin: false, scopes: ["*"] }]) {
+      expect(visibleWorkspaceNavigation(user).some(item => item.key === "api-reference")).toBe(false);
+    }
+  });
+
+  it("普通用户仅有可用服务账号时可进入 API 文档，失去资格时直达哈希回退", async () => {
+    const hidden = visibleWorkspaceNavigation({ isAdmin: false, scopes: ["*"], hasActiveServiceToken: false });
     expect(hidden.some((item) => item.key === "api-reference")).toBe(false);
 
     const state = subject("#api-reference");

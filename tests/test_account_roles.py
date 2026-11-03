@@ -2,7 +2,7 @@
 # ruff: noqa: F811
 from datetime import UTC, datetime
 
-from test_user_auth import CSRF, client  # noqa: F401
+from test_user_auth import CSRF, change_initial_password, client  # noqa: F401
 
 
 def create(client, name, **values):
@@ -41,6 +41,24 @@ def test_roles_protect_other_admins_and_allow_ordinary_management(client):
     assert result.json()['role'] == 'ADMIN'
     own = client.get('/api/v1/auth/me').json()['user']
     assert own['id'] == first['id']
+
+
+def test_admin_roles_read_api_reference_without_service_account(client):
+    """两类管理员均返回导航所需身份，无服务账号也能读取实际文档。"""
+    change_initial_password(client)
+    for role in ('SUPER_ADMIN', 'ADMIN'):
+        if role == 'ADMIN':
+            create(client, 'documentation-admin', role='ADMIN')
+            sign_in(client, 'documentation-admin')
+        response = client.get('/api/v1/auth/me')
+        assert response.status_code == 200
+        identity = response.json()['user']
+        assert identity['effectiveRole'] == role
+        assert identity['isAdmin'] is True
+        assert identity['hasActiveServiceToken'] is False
+        reference = client.get('/api/v1/api-reference')
+        assert reference.status_code == 200, reference.text
+        assert reference.json()['operations']
 
 
 def test_permission_expiry_shanghai_day_and_legacy_role():
