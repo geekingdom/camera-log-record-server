@@ -11,7 +11,7 @@ from camera_logs.common.config import Settings
 from camera_logs.common.database import Repository, now
 from camera_logs.coredumps.safety import snapshots_root
 from camera_logs.coredumps.scanner import CoredumpScanner
-from camera_logs.coredumps.snapshots import _reserve, freeze, reconcile_snapshots
+from camera_logs.coredumps.snapshots import _claim, _reserve, freeze, reconcile_snapshots
 from cryptography.fernet import Fernet
 from pymongo import AsyncMongoClient
 
@@ -64,13 +64,24 @@ async def verify(repo: Repository) -> None:
         {"id": original["id"]}, {"$set": {"status": "RECEIVING"}, "$unset": {"snapshot": ""}},
     )
     current = await repo.db.coredump_files.find_one({"id": original["id"]})
+    root = snapshots_root(repo.settings)
+    # 按真实顺序先领取 FREEZING 再预留容量，模拟该次冻结未发布便中断。
+    # 不允许在后继快照已经 FROZEN 时绕过当前令牌围栏创建一份旧声明。
+    reserved_claim = await _claim(repo, current, root)
+    assert reserved_claim is not None
+    reserved_token, _reserved_temporary = reserved_claim
+    await _reserve(repo, reserved_token, original["id"], len(payload), version=current["version"])
+    await expire(repo, reserved_token)
+    recovered = await repo.db.coredump_files.update_one(
+        {"id": original["id"], "status": "FREEZING", "freezeToken": reserved_token},
+        {"$set": {"status": "RECEIVING"}, "$unset": {"freezeToken": "", "freezeStartedAt": "",
+                                                      "freezeLeaseUntil": "", "freezeTemporaryPath": ""}},
+    )
+    assert recovered.modified_count == 1
+    current = await repo.db.coredump_files.find_one({"id": original["id"]})
     replacement = await freeze(repo, current)
     replacement_path = Path(replacement["snapshot"]["path"])
 
-    reserved_token = uuid4().hex
-    await _reserve(repo, reserved_token, original["id"], len(payload))
-    await expire(repo, reserved_token)
-    root = snapshots_root(repo.settings)
     temporary = root / f".{original['id']}-{original['version']}.{reserved_token}.partial"
     final = root / f"{original['id']}-{original['version']}.{reserved_token}.core"
     temporary.write_bytes(payload)

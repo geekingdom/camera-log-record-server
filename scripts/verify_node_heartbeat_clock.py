@@ -65,7 +65,11 @@ class StableTelemetry:
 
 
 def telemetry(cpu_percent: float) -> dict[str, object]:
-    """构造完整连续采样；sampledAt 故意保留节点本机时间供校准检查。"""
+    """构造完整连续采样；sampledAt 故意保留节点本机时间供校准检查。
+
+    存储角色必须覆盖 Worker 的全部新准入依赖，避免把验证夹具缺字段误作
+    生产目录未知。所有点均处于正常水位，因此本脚本仍只验收时钟与 CPU 准入。
+    """
     return {
         "sampledAt": now(),
         "scope": "HOST",
@@ -77,6 +81,14 @@ def telemetry(cpu_percent: float) -> dict[str, object]:
                            "memoryAvailableBytes": 1024**3, "source": "TEST"},
         "networkUploadBytesPerSecond": 100.0,
         "networkDownloadBytesPerSecond": 200.0,
+        "storage": [
+            {"filesystemId": "clock-log", "roles": ["log"], "status": "OK", "percent": 10.0,
+             "totalBytes": 100, "usedBytes": 10, "freeBytes": 90},
+            {"filesystemId": "clock-archive", "roles": ["archiveScratch", "archiveSpool"], "status": "OK", "percent": 10.0,
+             "totalBytes": 100, "usedBytes": 10, "freeBytes": 90},
+            {"filesystemId": "clock-download", "roles": ["downloadTemp", "downloadOutput"], "status": "OK", "percent": 10.0,
+             "totalBytes": 100, "usedBytes": 10, "freeBytes": 90},
+        ],
     }
 
 
