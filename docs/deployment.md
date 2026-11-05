@@ -99,6 +99,10 @@ sudo ./deploy-worker.sh --env-file /etc/camera-logs/worker-b.env
 
 两份带 `DEPLOY_TOPOLOGY=multi-host` 的配置都会自动进行跨机预检，也可显式附加 `--multi-host`。预检拒绝 `mongo1`、`mongo2`、`mongo3`、`api`、`worker` 等 Compose 私网名称。B 的 `NODE_URL` 必须是 API 从 A 主动访问 B 的稳定 HTTP 地址，并与 `NODE_PORT` 一致；它不能填写 `http://worker:18081`。B 的 `HOST_LOG_ROOT` 必须是 B 本机的非根绝对路径，不能与 A 或另一台 Worker 共用。B 入口只启动已有的 `worker.yml`，不启动数据库、API 或前端。
 
+同一 `NODE_ID` 同时只运行一个 Worker 进程。启动时通过数据库事务领取实例归属：已有新鲜心跳的进程（包括旧版本）会阻止重复启动；升级应先完成旧进程受控退出，再启动新版本。受控关闭证明在采集连接、后台作业、压缩/索引及写入池均收尾后生成。异常失联后新进程可以接管节点身份，但可能仍由旧进程持有连接的任务保持 `BLOCKED`，继续沿用已有关闭收据或外部隔离确认流程，不能仅因心跳过期便自动重连。失去实例归属的旧进程停止业务执行并返回健康检查 503；未确认关闭的本地连接持续重试隔离。
+
+每个 `NODE_ID` 必须拥有独立的**物理**日志树，而不只是不同的配置字符串。平台不支持多个 Worker 共用同一个 `LOG_ROOT` 实体目录：归档恢复会扫描本节点根目录并以当前节点身份登记发现的成员，保留期维护也会删除本节点根内的归档文件。使用 NFS 时可以让多个 Worker 挂载同一文件系统，但必须按节点分配不重叠子目录，例如 `collector-01` 使用 `/mnt/camera-logs/collector-01`，`collector-02` 使用 `/mnt/camera-logs/collector-02`。不得通过相同 NFS 子目录、软链接、bind mount 或等价路径将同一物理目录提供给多个 `NODE_ID`。不同主机上恰好都填写 `/var/lib/camera-logs` 不代表共享存储；应以实际挂载源和目录 inode 归属判断。
+
 四个共享值 `MONGO_URI`、`ENCRYPTION_KEY`、`BOOTSTRAP_TOKEN`、`INTERNAL_TOKEN` 必须在 A 的 API 与每个 Worker 上逐字相同。Worker 初始化刻意不会生成这四项，避免节点接入时产生无法解密既有设备密码的新密钥。`DATABASE_NAME` 必须与 `MONGO_URI` 路径中的库名逐字相同，预检会拒绝不一致的 B 配置。
 
 部署后分别使用组件项目名诊断，避免将 B 的日志与 A 的服务混淆：
@@ -137,7 +141,7 @@ docker compose --env-file /etc/camera-logs/worker-b.env --project-name camera-lo
 | `DOWNLOAD_TEMP_ROOT` | 下载与搜索准备临时文件 | 可放 Worker 本地快盘，需预留峰值临时空间。 |
 | `DOWNLOAD_OUTPUT_ROOT` | 下载成品 | 按下载保留期规划为可读持久存储。 |
 
-这些路径只要求执行该任务的 Worker 进程可访问。API 不必与 Worker 同机，也不挂载这些目录；它经 Worker 内部 HTTP 流式获取下载结果。独立 Worker 可使用本地路径或已经挂载到该 Worker 主机的网络文件系统，但多个 `NODE_ID` 不得共享同一 spool 或下载成品根，避免恢复/清理和写入所有权冲突。
+这些路径只要求执行该任务的 Worker 进程可访问。API 不必与 Worker 同机，也不挂载这些目录；它经 Worker 内部 HTTP 流式获取下载结果。独立 Worker 可使用本地路径或已经挂载到该 Worker 主机的网络文件系统，但多个 `NODE_ID` 不得共享同一 spool 或下载成品根，避免恢复/清理和写入所有权冲突。即使工作目录已分开，`LOG_ROOT` 本身也必须遵守上文的节点级物理隔离；跨节点读取和下载由 `NODE_URL` 内部接口完成，不依赖共享日志目录。
 
 Docker 配置非空路径时必须填写 Worker Docker 主机上的无空格非根绝对路径，部署入口会将宿主机路径映射到容器中的同一路径，仅 Worker 可见。空值不会增加绑定挂载，因而与既有命名卷和 `HOST_LOG_ROOT` 布局兼容。原生 systemd 部署直接使用这些绝对路径。以下仅为按实际磁盘替换的示例，不能据此推断服务器挂载：
 

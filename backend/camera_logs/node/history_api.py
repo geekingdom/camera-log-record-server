@@ -8,6 +8,7 @@ from fastapi import Depends, HTTPException, Query
 from fastapi import Path as ApiPath
 from pydantic import BaseModel, Field
 
+from camera_logs.common.api_time import parse_api_datetime
 from camera_logs.common.database import now
 from camera_logs.common.presentation_time import SHANGHAI, utc_instant
 from camera_logs.common.security import actor, authorize
@@ -46,7 +47,7 @@ class NodeHistoryResponse(BaseModel):
     nodeId: str = Field(description="查询的 Worker 稳定节点标识。")
     start: str = Field(description="实际查询窗口起点，带上海时区 +08:00 的 ISO 8601 时间。")
     end: str = Field(description="实际查询窗口终点（不包含），带上海时区 +08:00 的 ISO 8601 时间。")
-    intervalMinutes: int = Field(description="聚合间隔分钟；默认 5，服务端保证最多 2016 点。")
+    intervalMinutes: int = Field(description="聚合间隔分钟；固定为 1，七天窗口最多返回 10080 个真实桶。")
     points: list[NodeHistoryPoint] = Field(description="实际存在的历史桶，缺失桶不补造离线或零值。")
 
 
@@ -55,22 +56,46 @@ def install_node_history_routes(app) -> None:
     User = Annotated[dict, Depends(actor)]
 
     @app.get("/api/v1/nodes/{node_id}/history", response_model=NodeHistoryResponse,
-             description="管理员查询节点近七天运维趋势。days 为 1 至 7；intervalMinutes 默认 5，最小 1，服务端会自动放大以保证最多 2016 个时间桶。缺失历史不补离线或零值。")
-    async def node_history(node_id: Annotated[str, ApiPath(description="要查询运维历史的 Worker 稳定节点标识。")], user: User, days: int = Query(7, ge=1, le=7, description="回看天数，最大 7 天。"),
-                           intervalMinutes: int = Query(5, ge=1, le=60, description="聚合桶分钟数；默认 5。")):
+             description="管理员查询节点近七天运维趋势。days 为 1 至 7，固定按一分钟真实桶返回；最多 10080 点。缺失分钟保持稀疏，不补离线或零值。")
+    async def node_history(
+        node_id: Annotated[str, ApiPath(description="要查询运维历史的 Worker 稳定节点标识。")],
+        user: User,
+        days: int | None = Query(None, ge=1, le=7, description="回看天数，最大 7 天；不与 start、end 同时使用。"),
+        start: Annotated[str | None, Query(description="自定义查询窗口起点，ISO 8601（不带时区按北京时间解释，也兼容显式时区）；必须与 end 同时提供且最长七天。")] = None,
+        end: Annotated[str | None, Query(description="自定义查询窗口终点（不包含），ISO 8601（不带时区按北京时间解释，也兼容显式时区）；必须与 start 同时提供且不晚于服务器当前时间。")] = None,
+        intervalMinutes: int | None = Query(None, deprecated=True, description="兼容旧客户端的废弃参数；节点趋势固定一分钟聚合，传入值会被忽略。"),
+    ):
         authorize(user, "admin")
         repo = app.state.repo
         if await repo.db.nodes.find_one({"id": node_id}) is None:
             raise HTTPException(404, "节点不存在")
-        end = now()
-        start = end - timedelta(days=days)
-        interval = max(intervalMinutes, (days * 24 * 60 + MAX_POINTS - 1) // MAX_POINTS)
-        cursor = repo.db.node_runtime_history.aggregate(aggregate_pipeline(node_id, start, end, interval))
+        if (start is None) != (end is None):
+            raise HTTPException(422, "start 和 end 必须同时提供")
+        if start is not None and days is not None:
+            raise HTTPException(422, "自定义时间窗口不能与 days 同时提供")
+        current = now()
+        if start is None:
+            end = current
+            start = end - timedelta(days=days or 7)
+        else:
+            try:
+                start, end = parse_api_datetime(start), parse_api_datetime(end)
+            except ValueError as error:
+                raise HTTPException(422, "start 和 end 必须是有效 ISO 8601 日期时间") from error
+            if start >= end:
+                raise HTTPException(422, "start 必须早于 end")
+            if end > utc_instant(current):
+                raise HTTPException(422, "end 不能晚于服务器当前时间")
+            if end - start > timedelta(days=7):
+                raise HTTPException(422, "自定义时间窗口不能超过七天")
+            if start < utc_instant(current) - timedelta(days=7):
+                raise HTTPException(422, "自定义时间窗口只能查询最近七天")
+        cursor = repo.db.node_runtime_history.aggregate(aggregate_pipeline(node_id, start, end))
         if inspect.isawaitable(cursor):
             cursor = await cursor
-        # 查询窗口可能跨越两个不完整聚合桶；仅保留最近的上限个真实桶。
+        # $match 已限制最长七天；二次限量应对旧库异常重复，避免响应内存无界。
         points = [item async for item in cursor][-MAX_POINTS:]
         for point in points:
             point["bucket"] = utc_instant(point["bucket"]).astimezone(SHANGHAI)
-        return {"nodeId": node_id, "start": start.isoformat(), "end": end.isoformat(),
-                "intervalMinutes": interval, "points": points}
+        return {"nodeId": node_id, "start": utc_instant(start).astimezone(SHANGHAI).isoformat(), "end": utc_instant(end).astimezone(SHANGHAI).isoformat(),
+                "intervalMinutes": 1, "points": points}

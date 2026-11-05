@@ -172,6 +172,86 @@ def test_remote_snapshot_uses_archive_metadata_name_and_old_records_fall_back(tm
     assert remote_old_name == "remote-old.tar.gz"
 
 
+def test_multi_hour_remote_download_rebuilds_when_source_names_match_export_names(tmp_path, monkeypatch):
+    """远端快照沿用小时归档名时，多小时重组仍必须保留每个来源并产出 ZIP。"""
+    async def scenario():
+        settings = Settings(encryption_key=Fernet.generate_key().decode(), log_root=tmp_path / "logs", node_id="worker-a")
+        settings.download_temp_root = tmp_path / "download-temp"
+        settings.download_output_root = tmp_path / "download-output"
+        repo = Repository(AsyncMongoMockClient().db, settings)
+        job = {"id": "download", "taskId": "task", "taskName": "task", "taskIp": "192.0.2.10",
+               "files": []}
+        expected: dict[str, bytes] = {}
+        archive_sources: dict[str, Path] = {}
+        for number, hour in enumerate(("2026-09-08T00:00:00+00:00", "2026-09-08T01:00:00+00:00"), start=1):
+            file_id, raw = f"remote-{number}", f"remote hour {number}\n".encode()
+            filename = hour_download.hour_export_name(job, hour)
+            archive = tmp_path / f"source-{number}.tar.gz"
+            with tarfile.open(archive, "w:gz") as bundle:
+                member = tarfile.TarInfo("part-000001.log")
+                member.size = len(raw)
+                bundle.addfile(member, io.BytesIO(raw))
+            document = {"id": file_id, "nodeId": "worker-b", "status": "READY", "bytes": len(raw),
+                        "hour": hour, "archiveName": filename, "archiveMember": "part-000001.log"}
+            await repo.db.files.insert_one(document)
+            job["files"].append(document.copy())
+            expected[filename] = raw
+            archive_sources[file_id] = archive
+        await repo.db.jobs.insert_one(job)
+
+        async def remote_copy(_repo, file, _frozen, target, *_args, **_kwargs):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive_sources[file["id"]].read_bytes())
+            return target
+
+        monkeypatch.setattr(jobs, "_remote_archive", remote_copy)
+        return await jobs._download(repo, job), expected
+
+    result, expected = asyncio.run(scenario())
+    assert Path(result["resultPath"]).name == "task-hours.zip"
+    with zipfile.ZipFile(result["resultPath"]) as package:
+        assert sorted(package.namelist()) == sorted(expected)
+        for filename, raw in expected.items():
+            with tarfile.open(fileobj=io.BytesIO(package.read(filename)), mode="r:gz") as archive:
+                member = archive.getmembers()[0]
+                assert archive.extractfile(member).read() == raw
+
+
+def test_hour_rebuild_failure_logs_bounded_source_ids(tmp_path, monkeypatch, caplog):
+    """重组失败日志保留定位所需摘要，但不能随同小时分片数线性膨胀。"""
+    async def scenario():
+        settings = Settings(encryption_key=Fernet.generate_key().decode(), log_root=tmp_path, node_id="worker-a")
+        repo = Repository(AsyncMongoMockClient().db, settings)
+        hour = "2026-09-08T00:00:00+00:00"
+        job = {"id": "download", "taskId": "task", "files": []}
+        for number in range(9):
+            identifier = f"file-{number}"
+            archive = tmp_path / f"{identifier}.tar.gz"
+            with tarfile.open(archive, "w:gz") as bundle:
+                member = tarfile.TarInfo("part-000001.log")
+                member.size = 1
+                bundle.addfile(member, io.BytesIO(b"x"))
+            document = {"id": identifier, "nodeId": "worker-a", "status": "READY", "path": str(archive),
+                        "bytes": 1, "hour": hour, "archiveMember": "part-000001.log"}
+            await repo.db.files.insert_one(document)
+            job["files"].append(document.copy())
+        await repo.db.jobs.insert_one(job)
+
+        def rebuild_failure(*_args, **_kwargs):
+            raise OSError("synthetic rebuild failure")
+
+        monkeypatch.setattr(jobs, "write_hour_archive", rebuild_failure)
+        with pytest.raises(OSError, match="synthetic rebuild failure"):
+            await jobs._download(repo, job)
+
+    asyncio.run(scenario())
+    messages = [record.getMessage() for record in caplog.records if record.name == "camera_logs.logs.jobs"]
+    rebuild_log = next(message for message in messages if message.startswith("hour archive rebuild failed"))
+    assert "sourceFileIds=['file-0', 'file-1', 'file-2', 'file-3', 'file-4', 'file-5', 'file-6', 'file-7']" in rebuild_log
+    assert "sourceCount=9" in rebuild_log
+    assert "file-8" not in rebuild_log
+
+
 def test_node_temp_reservation_counts_existing_tmp_files(tmp_path, monkeypatch):
     async def scenario():
         repo = SimpleNamespace(settings=SimpleNamespace(log_root=tmp_path))

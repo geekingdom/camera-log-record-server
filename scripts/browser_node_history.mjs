@@ -6,6 +6,7 @@ const imported = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
 const { chromium } = imported.default || imported;
 const baseUrl = process.env.BASE_URL || process.env.BROWSER_BASE_URL || "http://127.0.0.1:5173";
 const screenshots = process.env.BROWSER_SCREENSHOTS || "output/playwright";
+const viewportWidths = (process.env.BROWSER_NODE_HISTORY_WIDTHS || "1440,390,320").split(",").map(Number);
 const stamp = new Date().toISOString();
 const pageOf = items => ({ items, total: items.length, page: 1, pageSize: 100 });
 const nodes = [{ id: "node-trend", name: "趋势节点", url: "http://node.test", heartbeat: stamp, assessedAt: stamp,
@@ -14,25 +15,26 @@ const nodes = [{ id: "node-trend", name: "趋势节点", url: "http://node.test"
   health: { status: "HEALTHY", reasons: [] }, storage: [{ filesystemId: "a", roles: ["log", "archiveScratch"], status: "OK", percent: 42 }], storageAdmission: { collectingBlocked: false, downloadBlocked: false } },
   { id: "node-empty", name: "空历史节点", url: "http://empty.test", heartbeat: stamp, assessedAt: stamp,
     accepting: true, capacity: 4, activeTasks: 0, diskPercent: 10, health: { status: "HEALTHY", reasons: [] } }];
-const history = { nodeId: "node-trend", start: "2026-10-27T00:00:00Z", end: "2026-11-03T00:00:00Z", intervalMinutes: 5,
-  points: [
-    { bucket: "2026-10-27T00:00:00Z", online: true, health: "HEALTHY", accepting: true, activeTasks: 2, capacity: 20, writeLatencyMs: 11, cpuPercent: 21, memoryPercent: 32, diskPercent: 41, storage: [] },
-    { bucket: "2026-10-29T00:00:00Z", online: false, health: "OFFLINE", accepting: false, activeTasks: null, capacity: 20, writeLatencyMs: null, cpuPercent: null, memoryPercent: null, diskPercent: null, storage: [] },
-    { bucket: "2026-11-03T00:00:00Z", online: true, health: "WARNING", accepting: false, activeTasks: 3, capacity: 20, writeLatencyMs: 88, cpuPercent: 75, memoryPercent: 83, diskPercent: 90, storage: [] },
-  ] };
+const historyStart = Date.parse("2026-10-27T00:00:00Z");
+const history = { nodeId: "node-trend", start: "2026-10-27T00:00:00Z", end: "2026-11-03T00:00:00Z", intervalMinutes: 1,
+  // 密集七天分钟样本验证 10080 点图表；缺口仍由生产接口返回的真实稀疏桶表达。
+  points: Array.from({ length: 7 * 24 * 60 }, (_, index) => ({ bucket: new Date(historyStart + index * 60_000).toISOString(), online: true, health: index % 31 ? "HEALTHY" : "WARNING", accepting: index % 17 !== 0, activeTasks: index % 8, capacity: 20, writeLatencyMs: 11 + index % 9, cpuPercent: 21 + index % 50, memoryPercent: 32 + index % 40, diskPercent: 41 + index % 30, storage: [] })),
+};
 const browser = await chromium.launch({ headless: true, channel: "chrome" });
 try {
   await mkdir(screenshots, { recursive: true });
-  for (const width of [1440, 390, 320]) {
+  for (const width of viewportWidths) {
     const context = await browser.newContext({ viewport: { width, height: 844 } });
     await context.addInitScript(() => sessionStorage.setItem("camera-log-record-token", "node-history-browser"));
     let delayedHistory = false;
+    const historyQueries = [];
     await context.route("**/api/v1/**", async route => {
       const request = route.request(); const path = new URL(request.url()).pathname;
       const json = body => route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
       if (path === "/api/v1/auth/me") return json({ user: { id: "admin", username: "admin", displayName: "管理员", isAdmin: true, enabled: true, mustChangePassword: false, scopes: ["*"] } });
       if (path === "/api/v1/nodes") return json(pageOf(nodes));
       if (path === "/api/v1/nodes/node-trend/history") {
+        historyQueries.push(Object.fromEntries(new URL(request.url()).searchParams));
         if (delayedHistory) { await new Promise(resolve => setTimeout(resolve, 250)); return json(history); }
         return json(history);
       }
@@ -47,22 +49,54 @@ try {
     const card = page.locator(".node-card").filter({ hasText: "趋势节点" });
     await card.getByRole("button", { name: "查看详细状态" }).click();
     await page.getByRole("dialog").getByText("近 7 天运维趋势", { exact: false }).waitFor();
-    await page.locator(".history-chart-canvas canvas").waitFor();
+    const timeRange = page.getByLabel("节点趋势时间范围（北京时间）", { exact: true });
+    await timeRange.first().waitFor();
+    assert.deepEqual(historyQueries[0], { days: "7" }, "默认近七天范围必须由服务端时钟确定");
+    await page.getByText("2026/10/27 08:00:00", { exact: false }).waitFor();
+    await page.locator(".history-chart-canvas canvas").first().waitFor();
     await page.getByText("空缺表示未采到可信历史", { exact: false }).waitFor();
+    const canvas = page.locator(".history-chart-canvas canvas");
+    assert.ok(await canvas.boundingBox(), "趋势画布必须可交互");
+    // inside 缩放从完整七天窗口向内收缩，dataZoom 事件必须写回绝对时间窗口。
+    const box = await canvas.boundingBox();
+    assert.ok(box, "趋势画布必须有可用边界");
+    await page.locator(".history-chart-canvas").hover({ position: { x: box.width / 2, y: box.height / 2 } });
+    await page.mouse.wheel(0, 600);
+    await page.waitForFunction(() => {
+      const canvas = document.querySelector(".history-chart-canvas");
+      return Boolean(canvas && canvas.getAttribute("data-zoom-start") !== null);
+    }, undefined, { timeout: 5_000 });
+    const zoom = await page.locator(".history-chart-canvas").evaluate(element => ({ start: element.getAttribute("data-zoom-start"), end: element.getAttribute("data-zoom-end") }));
+    assert.ok(Number(zoom.start) < Number(zoom.end), "缩放后必须保存有效绝对时间区间");
     const oldChart = await page.locator(".history-chart-canvas").getAttribute("_echarts_instance_");
     for (const [label, group] of [["任务容量", "capacity"], ["在线与健康", "status"], ["CPU / 内存 / 磁盘", "resources"], ["写入延迟", "latency"]]) {
       await page.locator(".history-groups .el-radio-button").filter({ hasText: label }).click();
       assert.equal(await page.getByRole("radio", { name: label, exact: true }).isChecked(), true);
       await page.getByRole("img", { name: `节点趋势图：${group}` }).waitFor();
-      await page.locator(".history-chart-canvas canvas").waitFor();
+      await page.locator(".history-chart-canvas canvas").first().waitFor();
+      assert.deepEqual(await page.locator(".history-chart-canvas").evaluate(element => ({ start: element.getAttribute("data-zoom-start"), end: element.getAttribute("data-zoom-end") })), zoom, `${group} 必须保持同一缩放时间窗口`);
       await page.waitForTimeout(100);
       const bounds = await page.getByRole("dialog").evaluate(element => ({ width: element.clientWidth, scroll: element.scrollWidth }));
       assert.ok(bounds.scroll <= bounds.width + 1, `${width}px 弹窗内部横向溢出`);
       await page.screenshot({ path: `${screenshots}/node-history-${width}-${group}.png`, animations: "disabled" });
     }
+    const selectedCanvasId = await page.locator(".history-chart-canvas").getAttribute("_echarts_instance_");
+    await timeRange.first().fill("2026-11-02 08:00:00");
+    await timeRange.nth(1).fill("2026-11-02 08:30:00");
+    await timeRange.nth(1).press("Tab");
+    await page.waitForFunction(previousInstanceId => {
+      const canvas = document.querySelector(".history-chart-canvas");
+      const instanceId = canvas?.getAttribute("_echarts_instance_");
+      return Boolean(canvas?.querySelector("canvas") && instanceId && instanceId !== previousInstanceId);
+    }, selectedCanvasId, { timeout: 5_000 });
+    assert.deepEqual(historyQueries.at(-1), { start: "2026-11-02T08:00:00", end: "2026-11-02T08:30:00" }, "北京时间时间框必须发成对 start/end");
+    assert.notEqual(await page.locator(".history-chart-canvas").getAttribute("_echarts_instance_"), selectedCanvasId, "改时间后必须创建新图表实例");
+    await page.getByRole("button", { name: "近 7 天", exact: true }).click();
+    await page.locator(".history-chart-canvas canvas").first().waitFor();
+    assert.deepEqual(historyQueries.at(-1), { days: "7" }, "重置必须回到服务端 days=7 边界");
     await page.getByRole("button", { name: "关闭" }).click();
     await card.getByRole("button", { name: "查看详细状态" }).click();
-    await page.locator(".history-chart-canvas canvas").waitFor();
+    await page.locator(".history-chart-canvas canvas").first().waitFor();
     assert.notEqual(await page.locator(".history-chart-canvas").getAttribute("_echarts_instance_"), oldChart, "重开应绑定新的图表DOM");
     await page.getByRole("button", { name: "关闭" }).click();
     delayedHistory = true;

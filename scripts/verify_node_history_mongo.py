@@ -41,11 +41,17 @@ async def verify(uri: str) -> None:
             common | {"bucket": base + timedelta(minutes=4), "online": False, "health": "OFFLINE", "accepting": False,
                       "activeTasks": None, "writeLatencyMs": None, "cpuPercent": None, "memoryPercent": None, "diskPercent": None},
         ])
-        cursor = await repo.db.node_runtime_history.aggregate(aggregate_pipeline("node", base, base + timedelta(minutes=5), 5))
+        cursor = await repo.db.node_runtime_history.aggregate(aggregate_pipeline("node", base, base + timedelta(minutes=5)))
         points = [item async for item in cursor]
-        assert len(points) == 1 and points[0]["health"] == "OFFLINE" and points[0]["writeLatencyMs"] == 1
-        explain = await repo.db.command("explain", {"aggregate": "node_runtime_history", "pipeline": aggregate_pipeline("node", stamp - timedelta(days=1), stamp + timedelta(minutes=1), 5), "cursor": {}})
+        # 稀疏输入只返回它们自己的分钟，不用插值伪造中间桶。
+        assert [point["bucket"] for point in points] == [base + timedelta(minutes=1), base + timedelta(minutes=4)]
+        assert points[-1]["health"] == "OFFLINE" and points[0]["writeLatencyMs"] == 1
+        explain = await repo.db.command({
+            "explain": {"aggregate": "node_runtime_history", "pipeline": aggregate_pipeline("node", stamp - timedelta(days=1), stamp + timedelta(minutes=1)), "cursor": {}},
+            "verbosity": "executionStats",
+        })
         assert "node_runtime_history_node_bucket_unique" in str(explain)
+        assert "executionStages" in str(explain), explain
         # 正式 HTTP 路由必须使用生产 PyMongo Async，不能用 Motor 掩盖 await 约定差异。
         app = create_app(settings, repo.db)
         async with (app.router.lifespan_context(app),
@@ -54,20 +60,25 @@ async def verify(uri: str) -> None:
             response = await http.get("/api/v1/nodes/node/history")
             assert response.status_code == 200, response.text
             body = response.json()
-            assert body["points"][0]["health"] == "OFFLINE", body
+            assert [point["health"] for point in body["points"]] == ["HEALTHY", "OFFLINE"], body
             assert all(body[key].endswith("+08:00") for key in ("start", "end")), body
             assert body["points"][0]["bucket"].endswith("+08:00"), body
             await repo.db.node_runtime_history.delete_many({"nodeId": "node"})
-            # 覆盖七天窗口跨两个不完整桶的边界，响应仍不得超过2016点。
+            # 覆盖七天窗口边界，响应保留全部 10080 个实际分钟桶。
             await repo.db.node_runtime_history.insert_many([
                 common | {"bucket": stamp - timedelta(minutes=index), "online": True,
                           "health": "UNKNOWN", "accepting": False, "activeTasks": 0,
                           "writeLatencyMs": None, "cpuPercent": None, "memoryPercent": None, "diskPercent": None}
                 for index in range(10080)
             ])
-            response = await http.get("/api/v1/nodes/node/history", params={"days": 7, "intervalMinutes": 1})
+            # 10080 个分钟点的首尾间距仅 10079 分钟，保留一分钟余量避免 HTTP 处理延迟
+            # 使精确 now-7d 边界被正确的服务端时钟拒绝。
+            range_end = stamp + timedelta(seconds=1)
+            range_start = stamp - timedelta(minutes=10079)
+            response = await http.get("/api/v1/nodes/node/history", params={"start": range_start.isoformat(), "end": range_end.isoformat()})
             assert response.status_code == 200, response.text
-            assert len(response.json()["points"]) <= 2016
+            assert len(response.json()["points"]) == 10080
+            assert response.json()["intervalMinutes"] == 1
             assert (await http.get("/api/v1/nodes/node/history", params={"days": 8})).status_code == 422
             print(json.dumps({"passed": True, "productionAsyncDriver": True,
                               "httpResponseValidated": True, "sevenDayPoints": len(response.json()["points"]),

@@ -17,8 +17,11 @@ SHUTDOWN_CONCURRENCY = 16
 
 async def mark_unavailable_for_shutdown(worker):
     """关闭前撤销节点准入，防止旧心跳有效期内被再次分配任务。"""
+    query = {"id": worker.repo.settings.node_id}
+    if getattr(worker, "node_instance_acquired", False):
+        query["workerInstanceId"] = worker.instance_id
     changed = await worker.repo.db.nodes.update_one(
-        {"id": worker.repo.settings.node_id},
+        query,
         {"$set": {"accepting": False, "shuttingDownAt": now(), "shutdownToken": worker.instance_id},
          "$unset": {"shutdownCompletedAt": ""}},
     )

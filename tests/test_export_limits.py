@@ -1,6 +1,7 @@
 """导出产物应在写入前限制实际字节数，并支持大型小时包的 ZIP64。"""
 
 import io
+import os
 import tarfile
 import zipfile
 
@@ -46,6 +47,30 @@ def test_hour_rebuild_rejects_before_exceeding_limit(tmp_path):
     with pytest.raises(ValueError, match="export output"):
         write_hour_archive(target, [(document, document, source, True)], max_output_bytes=32)
     assert target.stat().st_size <= 32
+
+
+@pytest.mark.parametrize("same_path", [True, False], ids=["same-path", "hard-link"])
+def test_hour_rebuild_rejects_same_inode_without_damaging_source(tmp_path, same_path):
+    """重组输出不能覆盖输入归档或其硬链接，拒绝前必须保持固定源完整。"""
+    source = tmp_path / "hour.tar.gz"
+    raw = b"protected source\n"
+    with tarfile.open(source, "w:gz") as archive:
+        member = tarfile.TarInfo("part-000001.log")
+        member.size = len(raw)
+        archive.addfile(member, io.BytesIO(raw))
+    destination = source if same_path else tmp_path / "rebuild.tar.gz"
+    if not same_path:
+        os.link(source, destination)
+    before = source.read_bytes()
+    document = {"id": "file", "bytes": len(raw), "archiveMember": "part-000001.log"}
+
+    with pytest.raises(ValueError, match="must not share an inode"):
+        write_hour_archive(destination, [(document, document, source, True)])
+
+    assert source.read_bytes() == before
+    assert destination.read_bytes() == before
+    with tarfile.open(source, "r:gz") as archive:
+        assert archive.extractfile("part-000001.log").read() == raw
 
 
 def test_copy_rejects_before_exceeding_limit(tmp_path):

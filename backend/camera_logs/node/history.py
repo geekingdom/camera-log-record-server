@@ -12,7 +12,7 @@ from camera_logs.node.health import measurements, node_health
 
 RETENTION = timedelta(days=7)
 BUCKET_SECONDS = 60
-MAX_POINTS = 2016
+MAX_POINTS = 7 * 24 * 60
 logger = logging.getLogger(__name__)
 
 
@@ -64,13 +64,14 @@ async def history_loop(repo) -> None:
         await asyncio.sleep(BUCKET_SECONDS)
 
 
-def aggregate_pipeline(node_id: str, start, end, minutes: int) -> list[dict[str, Any]]:
-    """状态按最后样本阶梯显示，数值按桶均值聚合，空桶不在服务端伪造。"""
+def aggregate_pipeline(node_id: str, start, end) -> list[dict[str, Any]]:
+    """读取有界的一分钟真实桶；缺失分钟保持稀疏，绝不补造中间观测。"""
     return [
         {"$match": {"nodeId": node_id, "bucket": {"$gte": start, "$lt": end}}},
-        # 必须在截断桶前按真实分钟排序；否则同一五分钟桶的 $last 状态没有合同顺序。
+        # 采样键本身为真实分钟；保留排序和一分钟归桶，异常稀疏数据也只能原样返回，
+        # 不能由聚合把一个观测拆成多个并不存在的分钟。
         {"$sort": {"bucket": 1}},
-        {"$project": {"bucket": {"$dateTrunc": {"date": "$bucket", "unit": "minute", "binSize": minutes}},
+        {"$project": {"bucket": {"$dateTrunc": {"date": "$bucket", "unit": "minute", "binSize": 1}},
                        "online": 1, "health": 1, "accepting": 1, "activeTasks": 1, "capacity": 1,
                        "writeLatencyMs": 1, "cpuPercent": 1, "memoryPercent": 1, "diskPercent": 1, "storage": 1}},
         {"$group": {"_id": "$bucket", "online": {"$last": "$online"}, "health": {"$last": "$health"},
@@ -82,4 +83,7 @@ def aggregate_pipeline(node_id: str, start, end, minutes: int) -> list[dict[str,
         {"$project": {"_id": 0, "bucket": "$_id", "online": 1, "health": 1, "accepting": 1,
                        "activeTasks": 1, "capacity": 1, "storage": 1, "writeLatencyMs": 1,
                        "cpuPercent": 1, "memoryPercent": 1, "diskPercent": 1}},
+        # 唯一键正常时七天本就不超过 10080 条；额外限制保护历史异常数据或错误替身，
+        # 使数据库游标和 HTTP 响应均保持有界。
+        {"$limit": MAX_POINTS},
     ]

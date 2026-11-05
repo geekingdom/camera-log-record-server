@@ -36,6 +36,7 @@ def public(document):
             "leaseUntil",
             "executionToken",
             "workerInstanceId",
+            "instanceClaimedAt",
             "outputWriterToken",
             "outputReaders",
             "outputExecutionState",

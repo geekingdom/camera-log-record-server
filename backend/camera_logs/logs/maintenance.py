@@ -363,7 +363,9 @@ async def _ready_group_matches(repo: Any, path: Path) -> bool:
     if metadata is None:
         return False
     names, archive_bytes = metadata
-    records = [record async for record in repo.db.files.find({"path": str(path), "status": "READY"})]
+    records = [record async for record in repo.db.files.find({
+        "nodeId": repo.settings.node_id, "path": str(path), "status": "READY",
+    })]
     return (len(records) == len(names) and {record.get("archiveMember") for record in records} == names
             and all(record.get("archiveBytes") == archive_bytes for record in records))
 
@@ -661,7 +663,8 @@ async def apply_retention(repo: Any, *, development_file_ids: frozenset[str] | N
                 or Path(str(document["path"]) + ".catalog.pending.json").exists()):
             skipped += 1
             continue
-        group = [item async for item in repo.db.files.find({"path": document["path"]})]
+        group_query = {"nodeId": repo.settings.node_id, "path": document["path"]}
+        group = [item async for item in repo.db.files.find(group_query)]
         eligible = bool(group)
         for member in group:
             if development_file_ids is not None:
@@ -711,7 +714,7 @@ async def apply_retention(repo: Any, *, development_file_ids: frozenset[str] | N
         if not eligible:
             skipped += 1
             continue
-        claimed_group = [item async for item in repo.db.files.find({"path": document["path"]})]
+        claimed_group = [item async for item in repo.db.files.find(group_query)]
         if not claimed_group or any(item.get("status") != "DELETING" for item in claimed_group):
             skipped += 1
             continue
@@ -728,7 +731,9 @@ async def apply_retention(repo: Any, *, development_file_ids: frozenset[str] | N
                 if member.get("indexPath"):
                     sidecars.add(_contained(repo, member["indexPath"]))
             await asyncio.gather(*(asyncio.to_thread(sidecar.unlink, missing_ok=True) for sidecar in sidecars))
-            deleted = await repo.db.files.delete_many({"path": str(path), "status": "DELETING"})
+            deleted = await repo.db.files.delete_many({
+                "nodeId": repo.settings.node_id, "path": str(path), "status": "DELETING",
+            })
             removed += deleted.deleted_count
             if cleanup_allowed:
                 await asyncio.to_thread(_remove_empty_log_ancestors, Path(repo.settings.log_root), cleanup_path)
@@ -736,7 +741,7 @@ async def apply_retention(repo: Any, *, development_file_ids: frozenset[str] | N
             failures += 1
             logger.exception("归档保留清理失败 path=%s", document.get("path"))
             await repo.db.files.update_many(
-                {"path": document["path"], "status": "DELETING"},
+                {"nodeId": repo.settings.node_id, "path": document["path"], "status": "DELETING"},
                 {"$set": {"retentionErrorAt": now()}},
             )
     return {"removed": removed, "skipped": skipped, "failures": failures}

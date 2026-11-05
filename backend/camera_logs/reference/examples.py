@@ -251,7 +251,7 @@ def response_example(path, method, status):
                 "version": 1, "updatedAt": STAMP}
     if "/nodes" in path:
         if path.endswith("/history"):
-            return {"nodeId": "collector-01", "start": STAMP, "end": STAMP, "intervalMinutes": 5,
+            return {"nodeId": "collector-01", "start": STAMP, "end": STAMP, "intervalMinutes": 1,
                     "points": [{"bucket": STAMP, "online": True, "health": "HEALTHY", "accepting": True,
                                 "activeTasks": 1, "capacity": 100, "writeLatencyMs": 12.5, "cpuPercent": 31.2,
                                 "memoryPercent": 48.6, "diskPercent": 40.1,

@@ -320,6 +320,7 @@ def test_reference_response_examples_preserve_route_specific_contracts(client):
     assert operations["GET /api/v1/users/permissions"]["responseExample"] == {
         "scopes": [{"value": "tasks:read", "label": "查看设备与任务", "fixed": True}]
     }
+    assert operations["GET /api/v1/nodes/{node_id}/history"]["responseExample"]["intervalMinutes"] == 1
     assert operations["POST /api/v1/auth/logout"]["responseStatus"] == 204
     assert operations["POST /api/v1/auth/logout"]["responseExample"] is None
     assert operations["GET /api/v1/log-files/{identifier}/content"]["responseExample"] == {

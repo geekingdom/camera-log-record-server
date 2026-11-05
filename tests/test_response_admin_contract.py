@@ -85,6 +85,8 @@ async def test_current_worker_runtime_and_configuration_fields_are_documented(cl
     status = await update_performance(worker, {}, latency, 10)
     node = {
         "id": "contract-node",
+        "workerInstanceId": "internal-instance",
+        "instanceClaimedAt": now(),
         "url": "http://node",
         "capacity": 4,
         "activeTasks": 0,
@@ -114,6 +116,7 @@ async def test_current_worker_runtime_and_configuration_fields_are_documented(cl
     assert response.status_code == 200, response.text
     assert_documented(response.json()["items"][0], NODE)
     documented = response.json()["items"][0]
+    assert "workerInstanceId" not in documented and "instanceClaimedAt" not in documented
     assert documented["writeAdmission"] == node["writeAdmission"]
     assert documented["writeAdmission"]["reason"] == "ISOLATED_SLOW_SESSIONS"
     assert documented["claimVersion"] == 7

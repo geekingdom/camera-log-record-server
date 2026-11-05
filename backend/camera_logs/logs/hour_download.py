@@ -237,6 +237,11 @@ def write_hour_archive(destination: Path, sources: list[Source], *, task_name: o
     ordered = ordered_files([frozen | file for frozen, file, _, _ in sources])
 
     destination.parent.mkdir(parents=True, exist_ok=True)
+    # ``open('wb')`` 会在读取任一输入前截断目标。来源可能是固定源建立的
+    # hard link，或由调用方错误复用同一路径；必须先按 inode 拒绝，保证固定源
+    # 即使在失败作业中也保持可读，不能将错误伪装为损坏的空 tar。
+    if destination.exists() and any(os.path.samefile(destination, path) for _, _, path, _ in sources):
+        raise ValueError("export destination must not share an inode with a source archive")
     number = 1
     with destination.open("wb") as target, gzip_tar_writer(
         LimitedWriter(target, max_output_bytes, "export output exceeds size limit")

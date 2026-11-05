@@ -376,8 +376,8 @@ export const api = {
     }),
   nodes: (page?: number, pageSize?: number) =>
     request<Page<Node>>(`/nodes${query(page, pageSize)}`),
-  nodeHistory: (id: string, days = 7, signal?: AbortSignal) =>
-    request<NodeHistoryResponse>(`/nodes/${encodeURIComponent(id)}/history?days=${days}&intervalMinutes=5`, { signal }),
+  nodeHistory: (id: string, range: { days: number } | { start: string; end: string } = { days: 7 }, signal?: AbortSignal) =>
+    request<NodeHistoryResponse>(`/nodes/${encodeURIComponent(id)}/history?${new URLSearchParams("days" in range ? { days: String(range.days) } : range)}`, { signal }),
   download: (taskId: string, hourIds: string[], allowPartial: boolean) =>
     request<{ id: string }>("/downloads", {
       method: "POST",

@@ -342,11 +342,19 @@ async def _download(repo: Any, job: dict[str, Any]) -> dict[str, Any]:
                     raise ValueError("export output exceeds 20GB limit")
                 hourly.append((reusable, filename))
                 continue
-            hourly_path = scratch / filename
-            await job_thread(write_hour_archive, hourly_path, members,
-                             task_name=job.get("taskName") or job.get("taskId"),
-                             device_ip=job.get("taskIp"), max_output_bytes=OUTPUT_LIMIT - hourly_bytes,
-                             max_member_bytes=segment_bytes)
+            # 远端/冻结快照按原归档名落入 scratch；该名字与用户小时包名相同。
+            # 重组产物必须使用独立目录，不能在打开输出时截断仍待读取的源 tar。
+            hourly_path = scratch / "rebuilt" / filename
+            try:
+                await job_thread(write_hour_archive, hourly_path, members,
+                                 task_name=job.get("taskName") or job.get("taskId"),
+                                 device_ip=job.get("taskIp"), max_output_bytes=OUTPUT_LIMIT - hourly_bytes,
+                                 max_member_bytes=segment_bytes)
+            except Exception:
+                source_ids = [str(frozen.get("id")) for frozen, _file, _path, _temporary in members]
+                _log.exception("hour archive rebuild failed jobId=%s hour=%s sourceFileIds=%s sourceCount=%s",
+                               job["id"], hour, source_ids[:8], len(source_ids))
+                raise
             hourly_bytes += hourly_path.stat().st_size
             hourly.append((hourly_path, filename))
         await job_thread(output.mkdir, parents=True, exist_ok=True)
@@ -619,7 +627,8 @@ async def run_job(repo: Any, job: dict[str, Any]) -> dict[str, Any]:
                 update = ({"status": "FAILED", "error": "WORKER_EXECUTION_LOST"}
                           if job.get("_execution_lost") else {"status": "CANCELLED"})
             except Exception as error:  # noqa: BLE001 - 所有执行异常记录原因并尝试原子收尾
-                _log.exception("job failed id=%s kind=%s", job.get("id"), job.get("kind"))
+                _log.exception("job failed id=%s kind=%s nodeId=%s",
+                               job.get("id"), job.get("kind"), repo.settings.node_id)
                 update = {"status": "FAILED", "error": type(error).__name__}
             if job["kind"] == "DOWNLOAD" and writer_started:
                 # _download 的 finally 已等待每个文件线程和临时目录删除；这一步之后

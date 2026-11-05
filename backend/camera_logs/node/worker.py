@@ -17,6 +17,7 @@ from camera_logs.common.database import now
 from camera_logs.common.ownership import owner_filter
 from camera_logs.node.health import resource_pressure
 from camera_logs.node.input_admission import input_rate_blocked, input_rate_limit
+from camera_logs.node.instance import NodeInstanceLost, owns_node_instance
 from camera_logs.node.manual_queue import next_manual_command
 from camera_logs.node.recovery import finalize_closed_task, record_closed_receipt
 from camera_logs.node.shutdown import mark_unavailable_for_shutdown, shutdown_runtimes
@@ -62,6 +63,11 @@ class Worker:
         self.coredump_scan_task = None
         self.last_coredump_scan = 0.0
         self.instance_id = uuid.uuid4().hex
+        # app 生命周期领取成功后才要求每轮复核；保留直接构造 Worker 的既有单元
+        # 测试兼容，但生产入口绝不允许跳过围栏。
+        self.node_instance_acquired = False
+        self.node_instance_lost = False
+        self.shutdown_ready = False
         # 保持 TelemetryRuntime 的单参构造兼容测试注入与外部扩展，再附加目录快照。
         self.telemetry = TelemetryRuntime(repo.settings.host_proc_root)
         root = getattr(repo.settings, "log_root", None)
@@ -348,6 +354,59 @@ class Worker:
         from camera_logs.node.failover import self_fence_active_sessions
         await self_fence_active_sessions(self)
 
+    async def isolate_lost_node_instance(self):
+        """失去实例围栏时仅停止本地连接，不能修改继任者的持久化状态。"""
+        self.node_instance_lost = True
+        self.cancel_background_work()
+        for runtime in list(self.active.values()):
+            runtime.retired = True
+            runtime.stopping = True
+            try:
+                await runtime.stop()
+            except Exception:
+                logger.exception("失去节点实例围栏后本地连接停止失败 task=%s", runtime.task["id"])
+            else:
+                self.discard_closed(runtime)
+
+    def cancel_background_work(self):
+        """取消本机后台副作用；调用方随后统一等待，避免泄漏失权协程。"""
+        for task in [*self.jobs, *self.manual_jobs.values(), self.maintenance_task,
+                     self.archive_pump_task, self.coredump_scan_task]:
+            if task is not None:
+                task.cancel()
+
+    async def close_unowned(self):
+        """未取得节点围栏时只回收本地资源，绝不触碰 nodes 或 tasks。"""
+        await self.event_loop_watchdog.close()
+        await self.isolate_lost_node_instance()
+        await self.telemetry.close()
+        tasks = [*self.jobs, *self.manual_jobs.values()]
+        for task in (self.maintenance_task, self.archive_pump_task, self.coredump_scan_task):
+            if task is not None:
+                tasks.append(task)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def shutdown_unowned_dispatchers(self):
+        """失权且本地连接已确认关闭后停止进程级 I/O，不生成受控完成证明。"""
+        from camera_logs.logs.compression import shutdown_compression
+        from camera_logs.logs.write_io import shutdown as shutdown_write_io
+
+        try:
+            await shutdown_compression(timeout_seconds=5)
+        finally:
+            # 失权进程仍可能留在 HTTP 生命周期中，不能依赖 app finally 再补清理。
+            await shutdown_write_io()
+
+    async def require_node_instance(self):
+        """生产 Worker 的所有执行周期先复核实例围栏，防止旧进程写入继任节点。"""
+        if not self.node_instance_acquired:
+            return
+        if await owns_node_instance(self.repo, self.instance_id):
+            return
+        if not self.node_instance_lost:
+            await self.isolate_lost_node_instance()
+        raise NodeInstanceLost("节点实例围栏已失效")
+
     async def stop_unresponsive_health_failed_runtimes(self, assigned, current_monotonic):
         """用本地接收证据延后认证失败停止，避免 HTTP 探测盖过真实设备日志。
 
@@ -383,6 +442,7 @@ class Worker:
 
     async def tick(self):
         """更新资源心跳、处理期望状态并分发作业，不在本周期等待耗时归档。"""
+        await self.require_node_instance()
         from camera_logs.collection.connections import connect
         from camera_logs.collection.ssh_admission import SshAdmission
 
@@ -465,7 +525,7 @@ class Worker:
         rate = self.input_rate.sample(self.active.values())
         # 管理配置每周期重读；已分配但尚未建连的任务也必须等吞吐恢复。
         accepting = accepting and not input_rate_blocked({"inputBytesPerSecond": rate}, config)
-        await self.repo.db.nodes.update_one({"id": self.repo.settings.node_id}, {"$set": {
+        heartbeat = await self.repo.db.nodes.update_one({"id": self.repo.settings.node_id, "workerInstanceId": self.instance_id} if self.node_instance_acquired else {"id": self.repo.settings.node_id}, {"$set": {
             "id": self.repo.settings.node_id, "url": self.repo.settings.node_url, "workerReportedAt": now(),
             "telemetryAgeSeconds": self.telemetry.age_seconds(),
             "capacity": capacity, "activeTasks": len(self.active),
@@ -482,7 +542,9 @@ class Worker:
             "capabilities": {"coredumpNfs": bool(self.repo.settings.nfs_server_ip)},
             # 心跳由平台数据库接收时生成，禁止将节点墙上时间作为在线依据。
             "accepting": accepting}, "$currentDate": {"heartbeat": True},
-            "$unset": {"shuttingDownAt": ""}}, upsert=True)
+            "$unset": {"shuttingDownAt": ""}}, upsert=not self.node_instance_acquired)
+        if self.node_instance_acquired and not heartbeat.matched_count:
+            await self.require_node_instance()
         from camera_logs.node.failover import persist_self_fenced_receipts, retry_self_fence_pending
         await persist_self_fenced_receipts(self)
         for task_id, future in list(self.releases.items()):
@@ -567,6 +629,7 @@ class Worker:
                 # 调度心跳可能已经过期，建连前以本周期磁盘值复核；保留排队任务直到空间恢复。
                 if not accepting or len(self.active) >= capacity:
                     continue
+                await self.require_node_instance()
                 self.active[task["id"]] = SessionRuntime(self.repo, task, admitted_connect)
             elif runtime is None and task["status"] not in ("STOPPED", "BLOCKED"):
                 await self.repo.db.tasks.update_one(owner_filter(task),
@@ -577,12 +640,14 @@ class Worker:
                     self.manual_jobs[task["id"]] = asyncio.create_task(self.dispatch_manual(runtime))
         self.jobs = {job for job in self.jobs if not job.done()}
         if len(self.jobs) < 2:
+            await self.require_node_instance()
             from camera_logs.logs.job_lease import claim_job
             job = await claim_job(self.repo, self.instance_id)
             if job:
                 from camera_logs.logs.job_execution import run_leased_job
                 self.track_background(asyncio.create_task(run_leased_job(self.repo, job)), "日志查询与导出")
         if len(self.jobs) < 2:
+            await self.require_node_instance()
             export = await self.repo.db.coredump_exports.find_one_and_update(
                 {"coordinatorNodeId": self.repo.settings.node_id, "status": "QUEUED"},
                 {"$set": {"status": "RUNNING", "startedAt": now(), "workerInstanceId": self.instance_id,
@@ -591,14 +656,18 @@ class Worker:
                 from camera_logs.coredumps.jobs import run_export
                 self.track_background(asyncio.create_task(run_export(self.repo, export)), "coredump 导出")
         if time.monotonic() - self.last_maintenance >= 60:
+            await self.require_node_instance()
             self.start_maintenance()
         # 归档盘压力只暂停新的后台归档准入；已经交给压缩器的不可变 spool 不强行取消，
         # 以保留既有发布和恢复语义。
         if not collecting_disk_blocked and time.monotonic() - self.last_archive_pump >= 5:
+            await self.require_node_instance()
             self.start_archive_pump()
 
     def start_maintenance(self):
         """启动与周期共用唯一维护作业；历史恢复再慢也不阻塞心跳或服务就绪。"""
+        if self.node_instance_lost:
+            return None
         if self.maintenance_task is None or self.maintenance_task.done():
             self.last_maintenance = time.monotonic()
             self.maintenance_task = asyncio.create_task(self._maintain_guarded())
@@ -606,6 +675,8 @@ class Worker:
 
     def start_archive_pump(self):
         """独立补充持久归档槽位，不等待历史归档登记或全文索引回填。"""
+        if self.node_instance_lost:
+            return None
         if self.archive_pump_task is None or self.archive_pump_task.done():
             self.last_archive_pump = time.monotonic()
             self.archive_pump_task = asyncio.create_task(self._pump_archives_guarded())
@@ -614,6 +685,7 @@ class Worker:
     async def _pump_archives_guarded(self):
         """保留轻量扫描异常并让下个五秒周期重试。"""
         try:
+            await self.require_node_instance()
             from camera_logs.logs.maintenance import pump_pending_archives
 
             await pump_pending_archives(self.repo)
@@ -625,6 +697,7 @@ class Worker:
     async def _maintain_guarded(self):
         """取回维护异常并允许下周期重试，取消仍由节点生命周期负责。"""
         try:
+            await self.require_node_instance()
             await self._maintain()
         except asyncio.CancelledError:
             raise
@@ -634,6 +707,7 @@ class Worker:
     async def dispatch_manual(self, runtime):
         """单任务查询与发送共用一个作业；慢查询不阻塞监督、停止或其它任务。"""
         try:
+            await self.require_node_instance()
             async with self.manual_query_slots:
                 async with asyncio.timeout(3):
                     command = await next_manual_command(self.repo, runtime)
@@ -673,6 +747,15 @@ class Worker:
                 await asyncio.wait_for(self.tick(), timeout=10)
             except asyncio.CancelledError:
                 raise
+            except NodeInstanceLost:
+                # 围栏失效后不得恢复任何业务副作用；但本地 stop 曾失败的连接仍需
+                # 保留句柄并持续隔离，直到得到真实关闭确认或进程被外部终止。
+                while self.active:
+                    await asyncio.sleep(1)
+                    await self.isolate_lost_node_instance()
+                await self.close_unowned()
+                await self.shutdown_unowned_dispatchers()
+                return
             except Exception:
                 control_age = time.monotonic() - self.last_database_ok
                 logger.exception("节点周期失败 node=%s control_snapshot_age_seconds=%.3f active_tasks=%d",
@@ -686,6 +769,16 @@ class Worker:
     async def close(self):
         """进程退出时回收本机连接，并保留已确认的任务控制意图。"""
         await self.event_loop_watchdog.close()
+        if self.node_instance_acquired:
+            try:
+                owned = await owns_node_instance(self.repo, self.instance_id)
+            except Exception:
+                # 数据库不可用时不能据此假定仍拥有围栏；只做保守本地隔离。
+                logger.exception("关闭时无法确认节点实例围栏，仅隔离本地资源")
+                owned = False
+            if not owned:
+                await self.close_unowned()
+                return
         try:
             await mark_unavailable_for_shutdown(self)
         except Exception:
@@ -694,27 +787,33 @@ class Worker:
         else:
             allow_release = True
         await shutdown_runtimes(self, allow_release=allow_release)
+        # 完成标记是接班者恢复计划重启任务的证明，必须等待所有本机副作用（特别是
+        # shield 的导出/写盘收尾）结束；仅取消任务不能证明其真实 I/O 已停止。
+        self.cancel_background_work()
+        background = [*self.jobs, *self.manual_jobs.values()]
+        for task in (self.maintenance_task, self.archive_pump_task, self.coredump_scan_task):
+            if task is not None:
+                background.append(task)
+        results = await asyncio.gather(*background, return_exceptions=True)
+        if any(isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)
+               for result in results):
+            allow_release = False
         # 只有本 Worker 的所有运行和收尾都完成后，新的 Worker 才能消费计划重启
         # 标记。超时或异常退出不会写完成标记，旧归属继续走隔离证明流程。
-        if allow_release and not self.active and not self.releases:
-            await self.repo.db.nodes.update_one(
-                {"id": self.repo.settings.node_id, "shutdownToken": self.instance_id, "accepting": False},
-                {"$set": {"shutdownCompletedAt": now()}},
-            )
-        for job in self.jobs | set(self.manual_jobs.values()):
-            job.cancel()
-        tasks = [*self.jobs, *self.manual_jobs.values()]
-        if self.maintenance_task:
-            self.maintenance_task.cancel()
-            tasks.append(self.maintenance_task)
-        if self.archive_pump_task:
-            self.archive_pump_task.cancel()
-            tasks.append(self.archive_pump_task)
-        if self.coredump_scan_task:
-            self.coredump_scan_task.cancel()
-            tasks.append(self.coredump_scan_task)
+        self.shutdown_ready = allow_release and not self.active and not self.releases and not any(
+            not task.done() for task in background
+        )
         await self.telemetry.close()
-        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def complete_shutdown(self):
+        """仅在 app 已停止全局压缩和写入池后固化受控关闭完成证明。"""
+        if not self.shutdown_ready:
+            return
+        await self.repo.db.nodes.update_one(
+            {"id": self.repo.settings.node_id, "workerInstanceId": self.instance_id,
+             "shutdownToken": self.instance_id, "accepting": False},
+            {"$set": {"shutdownCompletedAt": now()}},
+        )
 
 
 def create_worker_app(settings=None):

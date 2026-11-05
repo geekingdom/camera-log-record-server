@@ -68,6 +68,33 @@ async def test_tick_retries_completed_self_fence_before_regular_runtime_reconcil
     assert "task" in worker.self_fenced
 
 
+async def test_tick_losing_instance_before_new_connection_does_not_claim_any_work(tmp_path, monkeypatch):
+    """旧 tick 在中途失权后不能建连，也不能继续领取日志或导出作业。"""
+    worker, repo, _runtime = await setup_worker(tmp_path, monkeypatch)
+    worker.active.clear()
+    worker.node_instance_acquired = True
+    await repo.db.nodes.update_one({"id": "node"}, {"$set": {"workerInstanceId": worker.instance_id}})
+    await repo.db.tasks.update_one({"id": "task"}, {"$set": {"status": "PENDING"}})
+    calls, constructed, claimed = 0, [], []
+
+    async def fence():
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            from camera_logs.node.instance import NodeInstanceLost
+            raise NodeInstanceLost("successor acquired node")
+
+    async def claim(*_args):
+        claimed.append(True)
+
+    monkeypatch.setattr(worker, "require_node_instance", fence)
+    monkeypatch.setattr("camera_logs.node.worker.SessionRuntime", lambda *_args: constructed.append(True))
+    monkeypatch.setattr("camera_logs.logs.job_lease.claim_job", claim)
+    with pytest.raises(Exception, match="successor acquired"):
+        await worker.tick()
+    assert constructed == [] and claimed == []
+
+
 async def test_slow_manual_lookup_does_not_block_control_snapshot(tmp_path, monkeypatch):
     """命令查询挂起时监督仍核对归属并刷新存活，同任务不重复排队。"""
     worker, _repo, runtime = await setup_worker(tmp_path, monkeypatch)

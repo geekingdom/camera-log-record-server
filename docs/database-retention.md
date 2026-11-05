@@ -249,8 +249,10 @@ python scripts/backfill_runtime_event_time.py --apply
 会话、写入或恢复的事实来源；Mongo TTL 异步清理，查询仍明确限定最近七天。
 保存容量、状态、CPU/内存/磁盘和写入延迟，不保存设备日志、密码或绝对工作目录。
 离线样本保留离线状态，动态测量缺失保持 null；平台停止采样的间隔不能补造为零。
-查询使用 `node_runtime_history_node_bucket_unique` 的节点及时间范围，默认五分钟
-聚合，七天最多 2016 点，状态使用桶内最后样本，数值使用可用样本均值。
+查询使用 `node_runtime_history_node_bucket_unique` 的节点及时间范围，固定一分钟
+聚合，七天最多 10080 个真实桶。采样一直按分钟写入，缺失分钟、零值或离线状态均不补造；
+查询窗口始终带 `nodeId,bucket` 的 `$gte/$lt` 上界，聚合末端再限
+10080 条，避免 TTL 异步回收期间读取到窗口外或异常无界数据。
 
 `coredump_snapshot_claims` 和 `coredump_export_reservation_claims` 不设置 TTL。
 RELEASED 声明在释放至少一天后进入有界维护候选，每节点每轮最多 100 条；一天只是
@@ -272,3 +274,9 @@ WRITING 即使执行租约过期也不能视为物理关闭证明；仍有引用
 `scripts/verify_log_hours_paging.py` 在 20000 小时、60000 条片段上验证：100 小时页面
 实体查询只扫描和返回 300 条，小时键统计扫描 60000 条。此结果为本机短时合成验证，
 不代表公司磁盘或 NFS 的生产延迟。
+
+节点实例围栏复用 `nodes` 的唯一 `id` 文档，新增固定大小的内部 `workerInstanceId`、
+`instanceClaimedAt`，只在进程领取时覆写；启动恢复期间每5秒按实例CAS更新既有heartbeat，
+常规运行沿用原心跳。无新增集合、无逐次追加历史、无需新索引。字段参与重启与失权保护，
+不能设置独立TTL或按任务终态删除；不进入公开节点响应或分钟历史。
+真实Mongo7十路并发唯一赢家、旧版受控交接与过期接管验证见 `scripts/verify_worker_instance_guard.py`。
