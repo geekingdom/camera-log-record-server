@@ -35,6 +35,8 @@ describe("节点看板状态", () => {
     expect(nodeOnline(activeNode, now)).toBe(true);
     expect(nodeAdmissible(activeNode, now)).toBe(true);
     expect(nodeAdmissible({ ...activeNode, activeTasks: 8 }, now)).toBe(false);
+    expect(nodeAdmissible({ ...activeNode, activeTasks: 0, cleanupTasks: 8 }, now)).toBe(false);
+    expect(nodeAdmissible({ ...activeNode, activeTasks: 0, cleanupTasks: 1 }, now)).toBe(true);
   });
   it("过期遥测不展示资源指标，但保留服务端即时健康原因", () => {
     const stale = { ...activeNode, telemetry: { ...activeNode.telemetry, sampledAt: new Date(now - 16_000).toISOString() }, health: { status: "CRITICAL", reasons: ["节点已隔离"] } };

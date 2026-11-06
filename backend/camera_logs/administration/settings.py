@@ -212,6 +212,7 @@ def _public_node_config(config: dict, node: dict | None, current=None) -> dict:
         result["reportedUrl"] = node.get("url")
         result["urlMismatch"] = node.get("url") != config["url"]
         result["activeTasks"] = node.get("activeTasks", 0)
+        result["cleanupTasks"] = node.get("cleanupTasks", 0)
         result["diskPercent"] = node.get("diskPercent")
         result["performanceStatus"] = node.get("performanceStatus")
         result["writeAdmission"] = node.get("writeAdmission")
@@ -235,6 +236,7 @@ def _public_discovered_node(node: dict, current=None) -> dict:
         "reportedAt": _reported_at(node),
         "performanceRecommendation": performance_recommendation(node, current),
         "activeTasks": node.get("activeTasks", 0),
+        "cleanupTasks": node.get("cleanupTasks", 0),
         "diskPercent": node.get("diskPercent"),
         "performanceStatus": node.get("performanceStatus"),
         "writeAdmission": node.get("writeAdmission"),

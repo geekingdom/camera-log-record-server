@@ -90,6 +90,7 @@ async def test_current_worker_runtime_and_configuration_fields_are_documented(cl
         "url": "http://node",
         "capacity": 4,
         "activeTasks": 0,
+        "cleanupTasks": 2,
         "claimVersion": 7,
         "heartbeat": now(),
         "telemetryAgeSeconds": 0,
@@ -116,6 +117,7 @@ async def test_current_worker_runtime_and_configuration_fields_are_documented(cl
     assert response.status_code == 200, response.text
     assert_documented(response.json()["items"][0], NODE)
     documented = response.json()["items"][0]
+    assert documented["activeTasks"] == 0 and documented["cleanupTasks"] == 2
     assert "workerInstanceId" not in documented and "instanceClaimedAt" not in documented
     assert documented["writeAdmission"] == node["writeAdmission"]
     assert documented["writeAdmission"]["reason"] == "ISOLATED_SLOW_SESSIONS"

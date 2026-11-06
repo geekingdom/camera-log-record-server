@@ -62,6 +62,9 @@ async def test_tick_retries_completed_self_fence_before_regular_runtime_reconcil
     assert worker.self_fence_pending["task"] is runtime
 
     await worker.tick()
+    assert runtime.stop.await_count == 1
+    worker.cleanup_backoff[id(runtime)] = (1, 0)
+    await worker.tick()
 
     assert runtime.stop.await_count == 2
     assert "task" not in worker.self_fence_pending
@@ -132,7 +135,7 @@ async def test_manual_lookup_failure_does_not_close_runtime(tmp_path, monkeypatc
     runtime.manual.assert_awaited_once_with({"id": "command"})
 
 
-@pytest.mark.parametrize("change", ["missing", "node", "generation", "run", "blocked", "isolated"])
+@pytest.mark.parametrize("change", ["missing", "node", "generation", "run", "isolated"])
 async def test_tick_closes_disowned_or_blocked_runtime_without_releasing_lock(tmp_path, monkeypatch, change):
     """隔离只证明本机连接关闭，不擅自放行任务锁或修改后继领取状态。"""
     worker, repo, runtime = await setup_worker(tmp_path, monkeypatch)
@@ -145,7 +148,6 @@ async def test_tick_closes_disowned_or_blocked_runtime_without_releasing_lock(tm
             "node": {"nodeId": "other"},
             "generation": {"generation": 2},
             "run": {"runId": "other"},
-            "blocked": {"status": "BLOCKED"},
         }[change]
         await repo.db.tasks.update_one({"id": "task"}, {"$set": changed})
     before = await repo.db.tasks.find_one({"id": "task"})
@@ -157,6 +159,28 @@ async def test_tick_closes_disowned_or_blocked_runtime_without_releasing_lock(tm
     assert "task" not in worker.active
     assert await repo.db.tasks.find_one({"id": "task"}) == before
     assert await repo.db.endpoint_locks.count_documents({}) == 1
+
+
+async def test_blocked_current_runtime_recovers_without_manual_restart(tmp_path, monkeypatch):
+    """同一真实会话确认关闭后，RUNNING意图自动释放旧运行，不依赖人工操作。"""
+    worker, repo, runtime = await setup_worker(tmp_path, monkeypatch)
+    runtime.task.update(sessionId="session", resourceId="resource")
+    runtime.collector = SimpleNamespace(session_id="session")
+    await repo.db.resources.insert_one({"id": "resource", "deletedAt": None, "healthStatus": "ONLINE"})
+    await repo.db.tasks.update_one({"id": "task"}, {"$set": {
+        "status": "BLOCKED", "sessionId": "session", "resourceId": "resource",
+    }})
+    await repo.db.runs.insert_one({"id": "run", "taskId": "task"})
+    await worker.tick()
+    await asyncio.gather(*worker.releases.values())
+    runtime.stop.assert_awaited_once()
+    current = await repo.db.tasks.find_one({"id": "task"})
+    assert (current["status"], current["desiredState"], current["nodeId"]) == ("STOPPED", "RUNNING", None)
+    assert not worker.active
+    assert await repo.db.endpoint_locks.count_documents({}) == 0
+    await worker.tick()
+    node = await repo.db.nodes.find_one({"id": "node"})
+    assert node["activeTasks"] == node["cleanupTasks"] == 0
 
 
 @pytest.mark.parametrize("restart_requested", [False, True])

@@ -503,7 +503,7 @@ class SessionRuntime:
                 logger.exception("SSH名额结果未知，保持隔离 task=%s", self.task["id"])
                 self.connection_uncertain = SshSlotUncertain(
                     exc.address, exc.token, preconnect=exc.preconnect,
-                    admission_epoch=exc.admission_epoch,
+                    admission_epoch=exc.admission_epoch, release_confirmed=exc.release_confirmed,
                 )
                 self.error = str(exc)
                 break
@@ -597,14 +597,21 @@ class SessionRuntime:
             # acquire 阶段尚未返回 socket；只按同一 token 和运行身份精确协调占位。
             # 非预建连异常不能据此推断物理连接不存在，仍由关闭/隔离证明路径处理。
             uncertainty = self.connection_uncertain
-            from camera_logs.collection.ssh_admission import reconcile_preconnect_uncertain_slot
-            if not uncertainty.preconnect:
+            from camera_logs.collection.ssh_admission import (
+                reconcile_confirmed_closed_slot,
+                reconcile_preconnect_uncertain_slot,
+            )
+            if uncertainty.release_confirmed:
+                await reconcile_confirmed_closed_slot(self.repo, self.task, uncertainty)
+            elif uncertainty.preconnect:
+                await reconcile_preconnect_uncertain_slot(self.repo, self.task, uncertainty)
+                # 工厂在 acquire 前抛出，Collector 没有得到连接对象；协调成功不是关闭收据。
+                self.preconnect_slot_reconciled = True
+            else:
+                # 非预建连且没有传输关闭证明的异常，不能据此推断物理连接不存在。
                 raise SshSlotUncertain(uncertainty.address, uncertainty.token,
                                        admission_epoch=uncertainty.admission_epoch) from None
-            await reconcile_preconnect_uncertain_slot(self.repo, self.task, uncertainty)
             self.connection_uncertain = None
-            # 工厂在 acquire 前抛出，Collector 没有得到连接对象；协调成功不是关闭收据。
-            self.preconnect_slot_reconciled = True
             if self.error == str(uncertainty):
                 self.error = None
 

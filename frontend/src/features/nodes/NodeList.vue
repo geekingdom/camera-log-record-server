@@ -79,7 +79,7 @@ function admissionLabel(node: Node) {
   if (Number(node.diskPercent ?? 0) >= 90) return "磁盘压力过高";
   if (Number(currentTelemetry(node, now.value)?.cpuPercent ?? 0) >= 95) return "CPU 压力过高";
   if (Number(currentTelemetry(node, now.value)?.memoryPercent ?? 0) >= 95) return "内存压力过高";
-  if (Number(node.activeTasks ?? 0) >= Number(node.capacity ?? 0)) return "容量已满";
+  if (Number(node.activeTasks ?? 0) + Number(node.cleanupTasks ?? 0) >= Number(node.capacity ?? 0)) return "容量已满";
   if (writeAdmissionBlocked(node)) {
     const reason = node.writeAdmission?.reason;
     if (reason === "EXECUTOR_SATURATED") return "写入执行器已满且存在等待，暂停新任务";
@@ -194,7 +194,8 @@ function actualWriteStatus(node: Node) { return writeIoDiagnostics(node.performa
         <div class="node-actions"><el-button size="small" @click="openHistory(node)">查看详细状态</el-button></div>
 
         <div class="node-facts">
-          <div><span>任务容量</span><strong>{{ node.activeTasks ?? "暂无数据" }}<template v-if="node.capacity !== undefined"> / {{ node.capacity }}</template></strong></div>
+          <div><span>运行任务 / 容量</span><strong>{{ node.activeTasks ?? "暂无数据" }}<template v-if="node.capacity !== undefined"> / {{ node.capacity }}</template></strong></div>
+          <div><span>等待回收</span><strong :title="'关闭或回收尚未确认的实例，继续占用容量并自动重试，不代表正在采集'">{{ node.cleanupTasks ?? "暂无数据" }}</strong></div>
           <div><span>新任务准入</span><strong :class="{ admitted: nodeAdmissible(node, now), blocked: !nodeAdmissible(node, now) }">{{ admissionLabel(node) }}</strong></div>
           <div><span>最慢会话写入延迟 / 上限</span><strong>{{ formatLatency(node) }} / {{ formatWriteLatencyLimit(node.writeLatencyLimitMs) }}</strong></div>
           <div><span>遥测范围</span><strong>{{ telemetryScope(node) }}</strong></div>

@@ -367,6 +367,9 @@ async def test_failed_self_fence_retries_only_its_own_runtime(tmp_path):
     assert worker.self_fence_pending[task["id"]] is runtime and task["id"] in worker.active
     worker.releases.clear()
     await retry_self_fence_pending(worker)
+    assert stop.await_count == 1  # 未到10秒时不能每个tick重复关闭。
+    worker.cleanup_backoff[id(runtime)] = (1, 0)
+    await retry_self_fence_pending(worker)
     await asyncio.gather(*worker.releases.values())
     assert stop.await_count == 2 and task["id"] not in worker.active
     assert worker.self_fenced[task["id"]] is runtime and not worker.self_fence_pending
@@ -449,16 +452,36 @@ async def test_preconnect_reconciled_isolation_never_writes_closed_receipt(tmp_p
     assert not (await repo.db.tasks.find_one({"id": task["id"]})).get("closedReceipt")
 
 
-async def test_preconnect_reconciled_recovery_rejects_synthetic_closed_receipt(tmp_path):
-    """恢复路径同样不能把仅构造的采集器对象当作已经关闭的 socket。"""
+async def test_preconnect_reconciled_recovery_never_fabricates_closed_receipt(tmp_path):
+    """实际准入未知经精确协调后可恢复，但预分配的会话不能冒充物理关闭收据。"""
+    from camera_logs.collection.runtime import SessionRuntime
+    from camera_logs.collection.ssh_admission import SshSlotUncertain
+
     repo = await _repository(tmp_path)
     worker = Worker(repo)
-    task = _task() | {"status": "BLOCKED", "sessionId": "not-connected"}
+    task = _task() | {"status": "PENDING", "sessionId": None, "protocol": "SSH",
+                      "nodeId": repo.settings.node_id, "username": "test",
+                      "passwordEncrypted": repo.encrypt("test-only"), "storageIdentity": "synthetic"}
+    await repo.db.resources.insert_one({"id": "resource", "deletedAt": None, "healthStatus": "ONLINE"})
     await repo.db.tasks.insert_one(task)
-    runtime = SimpleNamespace(task=task, collector=SimpleNamespace(session_id="not-connected"), stop=AsyncMock(),
-                              preconnect_slot_reconciled=True)
+    await repo.db.runs.insert_one({"id": task["runId"], "taskId": task["id"]})
+    await repo.db.endpoint_locks.insert_one({"taskId": task["id"], "runId": task["runId"]})
+    await repo.db.ssh_connection_slots.insert_one({"_id": task["ip"], "claims": [{
+        "taskId": task["id"], "runId": task["runId"], "generation": task["generation"],
+        "nodeId": task["nodeId"], "token": "unknown-token", "port": 22,
+    }]})
 
-    with pytest.raises(RuntimeError, match="缺少已关闭会话"):
-        await worker.recover_blocked_runtime(runtime)
+    async def unknown(_config):
+        raise SshSlotUncertain(task["ip"], "unknown-token", preconnect=True)
 
-    assert not (await repo.db.tasks.find_one({"id": task["id"]})).get("closedReceipt")
+    runtime = SessionRuntime(repo, task, unknown)
+    worker.active[task["id"]] = runtime
+    await asyncio.wait_for(runtime.background, 2)
+    await repo.db.tasks.update_one({"id": task["id"]}, {"$set": {"status": "BLOCKED"}})
+    await worker.recover_blocked_runtime(runtime)
+
+    current = await repo.db.tasks.find_one({"id": task["id"]})
+    assert (current["status"], current["desiredState"], current["nodeId"]) == ("STOPPED", "RUNNING", None)
+    assert not current.get("closedReceipt")
+    assert task["id"] not in worker.active
+    assert await repo.db.ssh_connection_slots.count_documents({"claims.taskId": task["id"]}) == 0

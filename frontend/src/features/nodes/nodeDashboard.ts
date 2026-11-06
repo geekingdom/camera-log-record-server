@@ -61,7 +61,7 @@ export function writeAdmissionBlocked(node: Node) {
 /** 仅以现有的准入信号判断是否可接收新任务，不擅自推导调度评分。 */
 export function nodeAdmissible(node: Node, current = Date.now()) {
   const capacity = Number(node.capacity ?? 0);
-  const activeTasks = Number(node.activeTasks ?? 0);
+  const activeTasks = Number(node.activeTasks ?? 0) + Number(node.cleanupTasks ?? 0);
   const telemetry = currentTelemetry(node, current);
   const pressured = Number(node.diskPercent ?? 0) >= 90 || writeAdmissionBlocked(node) ||
     Number(telemetry?.cpuPercent ?? 0) >= 95 || Number(telemetry?.memoryPercent ?? 0) >= 95;

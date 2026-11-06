@@ -70,6 +70,11 @@ async def schedule_once(repo, lease=None):
     stale_nodes = [node async for node in db.nodes.find({"heartbeat": {"$lt": cutoff}})]
     await request_reachable_worker_fencing(repo, stale_nodes)
     await consume_confirmed_failovers(repo)
+    from camera_logs.node.blocked_recovery import recover_blocked_tasks
+
+    # AUTO_FAILOVER_FENCED 已由上方消费并保留回退围栏；这里只处理其它精确关闭收据。
+    # 仅租约持有者扫描全局阻塞任务，每项事务再次验证 owner，避免多 Worker 重复扫描。
+    await recover_blocked_tasks(repo)
     for node in stale_nodes:
         # 计划重启标记只说明曾请求受控退出；没有精确关闭收据时仍可能是强制终止的旧会话。
         await db.tasks.update_many({"nodeId": node["id"], "status": {"$nin": ["STOPPED", "BLOCKED"]}},

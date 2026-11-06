@@ -53,6 +53,10 @@ jobs:
         run: python scripts/verify_node_auto_failover.py --isapi-test-port 18089 --single-node-fallback
       - name: 验证计划重启关闭凭据与原子回收
         run: python scripts/verify_planned_restart_recovery.py
+      - name: 验证阻塞任务自动恢复与到期扫描索引
+        run: python scripts/verify_blocked_recovery.py
+      - name: 验证真实SSH关闭后名额未知的自动回收
+        run: python scripts/verify_ssh_slot_recovery.py
       - name: 验证同节点实例竞争与旧版本受控交接
         run: python scripts/verify_worker_instance_guard.py
       - name: 验证受控部署文件证明与原子回收

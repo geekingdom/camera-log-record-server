@@ -63,6 +63,8 @@ def public(document):
             "resumeClaimToken",
             "resumeClaimExpires",
             "outputRecoveryLeases",
+            "blockedRecoveryAttempts",
+            "blockedRecoveryNextAt",
             "slaveSshPort",
             "slaveSshBootstrap",
         }
@@ -174,6 +176,11 @@ class Repository:
         await self.db.coredump_exports.create_index("expiresAt", expireAfterSeconds=0)
         await self.db.tasks.create_index([("desiredState", 1), ("nodeId", 1)])
         await self.db.tasks.create_index([("desiredState", 1), ("nodeId", 1), ("status", 1)])
+        # BLOCKED 收据消费按到期时间和稳定 ID 有界轮转；所有节点只由调度租约持有者扫描。
+        await self.db.tasks.create_index(
+            [("status", 1), ("blockedRecoveryNextAt", 1), ("id", 1)],
+            name="tasks_blocked_recovery_due",
+        )
         # 默认任务列表和调度候选均排除软删除记录，索引覆盖筛选前缀及稳定列表排序。
         await self.db.tasks.create_index([("deletedAt", 1), ("createdAt", -1), ("id", 1)],
                                          name="tasks_visible_created")

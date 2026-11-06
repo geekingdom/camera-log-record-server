@@ -280,3 +280,7 @@ WRITING 即使执行租约过期也不能视为物理关闭证明；仍有引用
 常规运行沿用原心跳。无新增集合、无逐次追加历史、无需新索引。字段参与重启与失权保护，
 不能设置独立TTL或按任务终态删除；不进入公开节点响应或分钟历史。
 真实Mongo7十路并发唯一赢家、旧版受控交接与过期接管验证见 `scripts/verify_worker_instance_guard.py`。
+
+### 等待隔离的有界恢复（2026-11-06）
+
+复用 `tasks` 的内部标量 `blockedRecoveryAttempts`（封顶6）与 `blockedRecoveryNextAt`，不追加重试历史、不新建集合；恢复成功清除，两字段均不对公开任务响应返回。调度器每次最多扫描100项，失败后依次10/20/30/40/50/60秒、之后固定60秒覆盖更新。稳定异常阶段每个阻塞任务至多每分钟一次到期检查和退避写入（事务围栏另有一次固定字段更新）；不因每秒调度追加事件。索引 `tasks_blocked_recovery_due(status, blockedRecoveryNextAt, id)` 支持默认到期排序，并以真实Mongo Explain验证；既有集合不加TTL，未知连接、原运行锁及关闭收据的恢复依赖继续保留。SSH物理关闭已确认后的未知名额释放复用原端点 `admissionEpoch` 围栏与精确owner/token协调，不引入无界墓碑。

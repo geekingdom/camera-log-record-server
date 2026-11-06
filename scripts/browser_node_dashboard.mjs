@@ -13,7 +13,7 @@ let assessedAt = new Date(now).toISOString();
 const nodes = [
   {
     id: "healthy-node", name: "采集节点 A", url: "https://worker-a.example.test", heartbeat: fresh,
-    accepting: true, capacity: 12, activeTasks: 3, diskPercent: 42, inputBytesPerSecond: 3_145_728, writeLatencyLimitMs: 500, writeLatencyMs: 28, writeLatencySamples: 84,
+    accepting: true, capacity: 12, activeTasks: 0, cleanupTasks: 2, diskPercent: 42, inputBytesPerSecond: 3_145_728, writeLatencyLimitMs: 500, writeLatencyMs: 28, writeLatencySamples: 84,
     telemetry: { sampledAt: fresh, scope: "HOST", cpuPercent: 36, memoryPercent: 58, memoryUsedBytes: 4_000_000_000, memoryTotalBytes: 8_000_000_000, networkUploadBytesPerSecond: 1_024_000, networkDownloadBytesPerSecond: 1_250_000, networkInterfaces: ["eth0"], networkSampleSeconds: 1.2 },
     health: { status: "HEALTHY", reasons: [] },
   },
@@ -85,6 +85,8 @@ try {
   await refresh();
   const healthyCard = page.locator(".node-card").filter({ hasText: "采集节点 A" });
   await healthyCard.getByText("在线", { exact: true }).waitFor();
+  assert.match(await healthyCard.locator(".node-facts").innerText(), /运行任务 \/ 容量\s*0\s*\/\s*12/);
+  assert.match(await healthyCard.locator(".node-facts").innerText(), /等待回收\s*2/);
   // 客户端墙上时钟偏移八小时，不应影响服务端快照的新鲜度。
   await page.clock.setSystemTime(new Date(now + 8 * 3600_000));
   await refresh();

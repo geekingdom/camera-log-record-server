@@ -234,6 +234,7 @@ export interface Node {
   heartbeat?: string;
   capacity?: number;
   activeTasks?: number;
+  cleanupTasks?: number;
   accepting?: boolean;
   isolated?: boolean;
   configurationMismatch?: boolean;

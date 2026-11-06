@@ -200,29 +200,133 @@ async def finish_blocked_run(repo, task, session, *, restart, operation_id=None,
         }, session=session)
 
 
-async def finalize_closed_task(repo, task):
-    """Worker 无运行对象时消费精确关闭收据；重新读取控制意图避免覆盖并发停止。"""
+async def _finish_paused_blocked_run(repo, task, session):
+    """以精确收据完成暂停，保留同一运行预算和端点锁供后续恢复复用。"""
+    from camera_logs.collection.ssh_admission import release_task_slots
+
+    timestamp = now()
+    foreign = await repo.db.endpoint_locks.find_one(
+        {"taskId": task["id"], "runId": {"$ne": task["runId"]}}, session=session,
+    )
+    if foreign:
+        raise HTTPException(409, "任务存在后继运行锁，不能完成旧运行暂停")
+    if task.get("protocol") == "SSH":
+        await release_task_slots(repo, task, session=session)
+    for old, new in (("SENDING", "UNKNOWN"), ("QUEUED", "CANCELLED")):
+        await repo.db.commands.update_many(
+            {"taskId": task["id"], "runId": task["runId"], "status": old},
+            {"$set": {"status": new, "completedAt": timestamp}}, session=session,
+        )
+    changed = await repo.db.tasks.update_one(
+        owner_filter(task) | {"status": "BLOCKED", "desiredState": "PAUSED",
+                              "controlOperationId": task.get("controlOperationId"),
+                              "deletedAt": None, "resourceDeleted": {"$ne": True}},
+        {"$set": {"nodeId": None, "status": "PAUSED", "pausedAt": timestamp,
+                  "error": None, "restartRequested": False, "updatedAt": timestamp},
+         "$unset": {"blockedRecoveryAttempts": "", "blockedRecoveryNextAt": "", "closedReceipt": ""}},
+        session=session,
+    )
+    if not changed.matched_count:
+        raise HTTPException(409, "任务控制意图或旧运行归属已变化，请重新查询")
+    await repo.db.operations.update_many(
+        {"taskId": task["id"], "desiredState": "PAUSED", "status": "PENDING"},
+        {"$set": {"status": "SUCCEEDED", "completedAt": timestamp}, "$unset": {"phase": ""}},
+        session=session,
+    )
+    await repo.db.events.insert_one(
+        {"taskId": task["id"], "runId": task["runId"], "nodeId": task["nodeId"],
+         "type": "USER_PAUSED", "createdAt": timestamp}, session=session,
+    )
+
+
+async def _finish_verified_blocked_task(repo, current, session, *, automatic):
+    """按事务内最新控制意图收尾已证明关闭的运行，兼容既有人工重启操作。"""
+    removed = current.get("deletedAt") is not None or current.get("resourceDeleted") is True
+    desired, operation_id = current.get("desiredState"), current.get("controlOperationId")
+    # failover 的 AUTO_FAILOVER_FENCED 收据必须由专用消费者保留原节点回退稳定期；
+    # Worker 直调普通自动恢复只能在已有人工 restart-blocked 请求时继续。
+    receipt = current.get("closedReceipt") or {}
+    if automatic and receipt.get("reason") == "AUTO_FAILOVER_FENCED" and not current.get("restartRequested"):
+        return False
+    if automatic and not removed and desired == "PAUSED":
+        await _finish_paused_blocked_run(repo, current, session)
+        return True
+    restart = False
+    has_requested_restart = not removed and bool(current.get("restartRequested"))
+    if has_requested_restart:
+        operation = await repo.db.operations.find_one({
+            "id": operation_id, "taskId": current["id"], "action": "restart-blocked", "status": "PENDING",
+        }, session=session)
+        restart = operation is not None
+        if not restart:
+            return False
+    elif automatic and not removed and desired == "RUNNING":
+        restart = True
+    if not automatic and not restart and desired != "STOPPED" and not removed:
+        return False
+    if automatic and not restart and not removed and desired != "STOPPED":
+        return False
+    if restart:
+        await _guard_resources(repo.db, current, session)
+    # 自动 RUNNING 没有人工操作；已存在的 restart-blocked 操作保持 PENDING，直到新运行实际领取。
+    await finish_blocked_run(repo, current, session, restart=restart,
+                             operation_id=operation_id if has_requested_restart else None)
+    await repo.db.tasks.update_one(
+        {"id": current["id"], "status": "STOPPED", "nodeId": None},
+        {"$unset": {"blockedRecoveryAttempts": "", "blockedRecoveryNextAt": ""}}, session=session,
+    )
+    return True
+
+
+async def finalize_closed_task(repo, task, *, automatic=False):
+    """消费精确关闭收据；自动模式遵循当前意图并复用有效人工重启操作。"""
+    # Worker 固化收据后仍持有未含该字段的 runtime 快照；先只读刷新，不能为了
+    # 检查收据递增控制围栏。后续 find_one_and_update 再把完整收据身份纳入 CAS。
+    observed = await repo.db.tasks.find_one(owner_filter(task) | {"status": "BLOCKED"})
+    if observed is None or not matching_closed_receipt(observed):
+        # 缺失、过期或其它 owner 的收据只等待下一次退避检查，不能污染控制围栏。
+        return False
+    if automatic and (observed.get("closedReceipt") or {}).get("reason") == "AUTO_FAILOVER_FENCED" \
+            and not observed.get("restartRequested"):
+        # 专用 failover 消费器还需要维护原节点回退稳定期；普通 Worker 路径在声明
+        # 控制围栏前拒绝该收据，避免一次无效尝试影响用户后续控制 CAS。
+        return False
+    receipt = observed["closedReceipt"]
+    receipt_identity = {
+        f"closedReceipt.{key}": receipt[key]
+        for key in ("taskId", "runId", "generation", "nodeId", "sessionId", "instanceId", "closedAt")
+    }
+    receipt_identity["closedReceipt.reason"] = receipt.get("reason")
+
     async def commit(session):
         current = await repo.db.tasks.find_one_and_update(
-            owner_filter(task) | {"status": "BLOCKED"},
+            owner_filter(observed) | {"status": "BLOCKED"} | receipt_identity,
             {"$inc": {"controlClaimVersion": 1}},
             return_document=ReturnDocument.AFTER, session=session,
         )
         if current is None or not matching_closed_receipt(current):
             return False
-        removed = current.get("deletedAt") is not None or current.get("resourceDeleted") is True
-        restart = bool(current.get("restartRequested")) and not removed
-        if not restart and current.get("desiredState") != "STOPPED" and not removed:
+        return await _finish_verified_blocked_task(repo, current, session, automatic=automatic)
+
+    return await audited_mutations.mutation_transaction(repo, commit)
+
+
+async def finalize_preconnect_closed_task(repo, task, expected_session_id: str):
+    """仅供 Worker 在已证明从未创建 socket 的预建连失败后完成旧运行。
+
+    此分支不写 ``closedReceipt``；调用方必须先完成 SSH 准入未知结果的精确协调，
+    且当前任务会话标识仍等于该 Collector 预先分配的值。普通失联、心跳过期和
+    未知 runtime 均不得调用。
+    """
+    async def commit(session):
+        current = await repo.db.tasks.find_one_and_update(
+            owner_filter(task) | {"status": "BLOCKED", "sessionId": expected_session_id},
+            {"$inc": {"controlClaimVersion": 1}},
+            return_document=ReturnDocument.AFTER, session=session,
+        )
+        if current is None:
             return False
-        operation_id = current.get("controlOperationId")
-        if restart:
-            operation = await repo.db.operations.find_one({"id": operation_id, "taskId": current["id"],
-                "action": "restart-blocked", "status": "PENDING"}, session=session)
-            if operation is None:
-                return False
-            await _guard_resources(repo.db, current, session)
-        await finish_blocked_run(repo, current, session, restart=restart, operation_id=operation_id)
-        return True
+        return await _finish_verified_blocked_task(repo, current, session, automatic=True)
 
     return await audited_mutations.mutation_transaction(repo, commit)
 

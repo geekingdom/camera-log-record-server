@@ -13,6 +13,7 @@ from pymongo.errors import PyMongoError
 from camera_logs.common import audited_mutations
 from camera_logs.common.database import now
 from camera_logs.common.ownership import owner_filter
+from camera_logs.node.cleanup import cleanup_due, defer_cleanup
 from camera_logs.node.recovery import finish_blocked_run, matching_closed_receipt
 from camera_logs.tasks.control import _guard_resources
 
@@ -303,8 +304,10 @@ async def self_fence_active_sessions_for(worker, runtimes):
             await runtime.stop()
         except Exception:
             worker.self_fence_pending[task_id] = runtime
+            defer_cleanup(worker, runtime)
             logger.exception("数据库失联时关闭采集实例失败 task=%s", task_id)
         else:
+            worker.cleanup_backoff.pop(id(runtime), None)
             if worker.self_fence_pending.get(task_id) is runtime:
                 worker.self_fence_pending.pop(task_id, None)
             worker.self_fenced[task_id] = runtime
@@ -312,7 +315,7 @@ async def self_fence_active_sessions_for(worker, runtimes):
                 worker.active.pop(task_id, None)
 
     for task_id, runtime in runtimes:
-        if task_id not in worker.releases:
+        if task_id not in worker.releases and cleanup_due(worker, runtime):
             runtime.retired = runtime.stopping = True
             worker.releases[task_id] = asyncio.create_task(fence(task_id, runtime))
     await asyncio.sleep(0)

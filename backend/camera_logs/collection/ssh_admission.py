@@ -30,7 +30,7 @@ class SshSlotUncertain(RuntimeError):
     """Mongo 提交结果未知，调用方不得建立 socket 或主动重试占位。"""
 
     def __init__(self, address: str, token: str, *, preconnect: bool = False,
-                 admission_epoch: int | None = None) -> None:
+                 admission_epoch: int | None = None, release_confirmed: bool = False) -> None:
         super().__init__(f"SSH 连接名额占位结果未知 address={address}")
         self.address = address
         self.token = token
@@ -38,6 +38,9 @@ class SshSlotUncertain(RuntimeError):
         self.preconnect = preconnect
         # 申请绑定的端点准入代次；协调递增后，迟到的旧代次写入不能重新占位。
         self.admission_epoch = admission_epoch
+        # 仅在 SSH 传输 wait_closed 已成功后，由连接适配器标记。此时未知的是 Mongo
+        # $pull 的提交结果而非设备连接，可用代次围栏精确补齐；其他未知一律保持隔离。
+        self.release_confirmed = release_confirmed
 
 
 def normalize_ssh_address(value: Any) -> str:
@@ -172,7 +175,7 @@ class SshAdmission:
         except asyncio.CancelledError:
             # 取消关闭无法证明 $pull 是否已提交，保留 token 供运行时进入 BLOCKED。
             self._uncertain = True
-            raise
+            raise SshSlotUncertain(self.endpoint, claim["token"]) from None
         except (PyMongoError, TimeoutError) as error:
             self._uncertain = True
             raise SshSlotUncertain(self.endpoint, claim["token"]) from error
@@ -190,6 +193,22 @@ async def reconcile_preconnect_uncertain_slot(repo: Any, task: dict[str, Any], u
     """
     if not uncertainty.preconnect:
         raise ValueError("非预建连 SSH 未知结果不能自动协调")
+    return await _reconcile_uncertain_slot(repo, task, uncertainty)
+
+
+async def reconcile_confirmed_closed_slot(repo: Any, task: dict[str, Any], uncertainty: SshSlotUncertain) -> bool:
+    """在 SSH 传输已确认关闭后，精确补齐未知的 Mongo 名额删除。
+
+    仅连接适配器在 wait_closed 成功后才会附加 release_confirmed；不能以运行退出、超时
+    或 abort 调用替代该证明。协调仍可能未知，调用方必须继续保持 BLOCKED。
+    """
+    if not uncertainty.release_confirmed:
+        raise ValueError("未确认关闭的 SSH 未知结果不能自动协调")
+    return await _reconcile_uncertain_slot(repo, task, uncertainty)
+
+
+async def _reconcile_uncertain_slot(repo: Any, task: dict[str, Any], uncertainty: SshSlotUncertain) -> bool:
+    """用端点代次围栏和精确身份删除已证明不会对应活连接的未知占位。"""
     endpoint = normalize_ssh_endpoint(task.get("ip"), task.get("port", 22))
     claim = _owner(task, uncertainty.token, uncertainty.admission_epoch)
     # claimedAt 是调用本地时间，协调时不能重建后要求相等；其余身份和 token 不可省略。
@@ -205,12 +224,24 @@ async def reconcile_preconnect_uncertain_slot(repo: Any, task: dict[str, Any], u
             {"$pull": {"claims": exact}, "$set": {"updatedAt": now()}},
         )
     except asyncio.CancelledError as error:
-        raise SshSlotUncertain(endpoint, uncertainty.token, preconnect=True) from error
+        raise SshSlotUncertain(
+            endpoint, uncertainty.token, preconnect=uncertainty.preconnect,
+            admission_epoch=uncertainty.admission_epoch,
+            release_confirmed=uncertainty.release_confirmed,
+        ) from error
     except DuplicateKeyError as error:
         # acquire 与围栏首次建文档竞争时，无法确认围栏是否已经落库，保持隔离。
-        raise SshSlotUncertain(endpoint, uncertainty.token, preconnect=True) from error
+        raise SshSlotUncertain(
+            endpoint, uncertainty.token, preconnect=uncertainty.preconnect,
+            admission_epoch=uncertainty.admission_epoch,
+            release_confirmed=uncertainty.release_confirmed,
+        ) from error
     except (PyMongoError, TimeoutError) as error:
-        raise SshSlotUncertain(endpoint, uncertainty.token, preconnect=True) from error
+        raise SshSlotUncertain(
+            endpoint, uncertainty.token, preconnect=uncertainty.preconnect,
+            admission_epoch=uncertainty.admission_epoch,
+            release_confirmed=uncertainty.release_confirmed,
+        ) from error
     return True
 
 

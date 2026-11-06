@@ -15,6 +15,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
+from camera_logs.collection.ssh_admission import SshSlotUncertain
+
 logger = logging.getLogger(__name__)
 CLOSE_TIMEOUT_SECONDS = 10
 TELNET_CONNECT_TIMEOUT_SECONDS = 30
@@ -61,7 +63,15 @@ class _SshConnection:
                 await asyncio.wait_for(self._client.wait_closed(), timeout=CLOSE_TIMEOUT_SECONDS)
                 self._transport_closed = True
             if self._admission is not None:
-                await self._admission.release()
+                try:
+                    await self._admission.release()
+                except SshSlotUncertain as error:
+                    # wait_closed 已确认设备侧传输结束；未知的只可能是 Mongo $pull。
+                    # 该标记不能由 close 超时、abort 或其它建连异常获得。
+                    raise SshSlotUncertain(
+                        error.address, error.token, admission_epoch=error.admission_epoch,
+                        release_confirmed=True,
+                    ) from error
                 self._admission = None
         except BaseException:
             _abort_transport(self._client)
@@ -191,6 +201,7 @@ async def _connect_ssh(task: Mapping[str, Any], host: str, port: int) -> Connect
     if slot is not None:
         await asyncio.wait_for(slot.acquire(), timeout=30)
     admission_acquired = False
+    transport_closed = False
 
     class ObservedClient(getattr(asyncssh, "SSHClient", object)):
         """TCP接通即保存句柄，认证尚未结束时取消也能明确关闭传输。"""
@@ -232,11 +243,20 @@ async def _connect_ssh(task: Mapping[str, Any], host: str, port: int) -> Connect
                 closed = await _cleanup_failed_ssh_client(client)
             if not closed:
                 if admission is not None:
-                    from .ssh_admission import SshSlotUncertain
                     raise SshSlotUncertain(host, "") from error
                 raise
+            transport_closed = True
         if admission_acquired:
-            await admission.release()
+            try:
+                await admission.release()
+            except SshSlotUncertain as release_error:
+                # 工厂未观察到 client 时尚未取得设备连接；若已观察到，则上面的收尾已
+                # 确认 wait_closed。两种情况都只补齐 Mongo $pull，不会释放活连接名额。
+                raise SshSlotUncertain(
+                    release_error.address, release_error.token,
+                    preconnect=not transport_closed, admission_epoch=release_error.admission_epoch,
+                    release_confirmed=transport_closed,
+                ) from release_error
         if slot is not None:
             slot.release()
         raise

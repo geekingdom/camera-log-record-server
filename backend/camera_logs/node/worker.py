@@ -15,6 +15,7 @@ from pymongo import ReturnDocument
 from camera_logs.collection.runtime import SessionRuntime
 from camera_logs.common.database import now
 from camera_logs.common.ownership import owner_filter
+from camera_logs.node.cleanup import cleanup_due, defer_cleanup, runtime_counts
 from camera_logs.node.health import resource_pressure
 from camera_logs.node.input_admission import input_rate_blocked, input_rate_limit
 from camera_logs.node.instance import NodeInstanceLost, owns_node_instance
@@ -127,9 +128,7 @@ class Worker:
             else:
                 await self.release(runtime, already_stopped=already_stopped)
         except Exception:
-            failures = self.cleanup_backoff.get(id(runtime), (0, 0))[0] + 1
-            # 每个故障运行独立退避，持续失败最多一分钟一次，不让单路异常刷屏拖累全节点。
-            self.cleanup_backoff[id(runtime)] = (failures, time.monotonic() + min(60, 2 ** min(failures, 6)))
+            defer_cleanup(self, runtime)
             if action != "isolate":
                 changed = await self.repo.db.tasks.update_one(ownership, {"$set": {
                     "status": "BLOCKED", "error": "连接或日志关闭未完成，禁止重新连接",
@@ -147,17 +146,27 @@ class Worker:
             raise
 
     async def recover_blocked_runtime(self, runtime):
-        """显式恢复先确认旧连接关闭并固化收据，历史运行错误不能否决新的恢复意图。"""
+        """恢复先确认旧连接关闭并固化精确证据，按最新控制意图结束或保留原运行。"""
         await runtime.stop()
         collector = getattr(runtime, "collector", None)
-        if collector is None or getattr(runtime, "preconnect_slot_reconciled", False):
+        if getattr(runtime, "preconnect_slot_reconciled", False) and collector is not None:
+            from camera_logs.node.recovery import finalize_preconnect_closed_task
+            if await finalize_preconnect_closed_task(self.repo, runtime.task, collector.session_id):
+                self.discard_closed(runtime)
+                return
+            current = await self.repo.db.tasks.find_one(owner_filter(runtime.task))
+            if current is None or current.get("status") != "BLOCKED":
+                self.discard_closed(runtime)
+                return
+            raise RuntimeError("预建连占位已回收，但旧运行状态尚未完成协调")
+        if collector is None:
             raise RuntimeError("阻塞恢复缺少已关闭会话，不能确认旧运行")
         current = await self.repo.db.tasks.find_one(owner_filter(runtime.task), {"sessionId": 1})
         if current is None or current.get("sessionId") != collector.session_id:
             self.discard_closed(runtime)
             return
         await record_closed_receipt(self.repo, runtime.task, self.instance_id, collector.session_id)
-        await finalize_closed_task(self.repo, runtime.task)
+        await finalize_closed_task(self.repo, runtime.task, automatic=True)
         self.discard_closed(runtime)
 
     async def retry_blocked_cleanup(self, runtime):
@@ -166,14 +175,17 @@ class Worker:
         pending = self.failed_cleanups.get(task_id)
         if pending is None or pending[0] is not runtime:
             return False
-        if time.monotonic() < self.cleanup_backoff.get(id(runtime), (0, 0))[1]:
+        if not cleanup_due(self, runtime):
             return False
         current = await self.repo.db.tasks.find_one(owner_filter(runtime.task))
         if current is None or current.get("status") != "BLOCKED":
             if self.failed_cleanups.get(task_id) == pending:
                 self.failed_cleanups.pop(task_id, None)
             return False
-        await self.finish_runtime(runtime, pending[1])
+        # 重试期间用户可能已停止或暂停；重新读取的意图优先于首次失败时的动作。
+        action = ("recover" if current.get("restartRequested") or current.get("desiredState") == "RUNNING"
+                  else "pause" if current.get("desiredState") == "PAUSED" else "release")
+        await self.finish_runtime(runtime, action)
         return True
 
     def write_latency(self):
@@ -528,7 +540,7 @@ class Worker:
         heartbeat = await self.repo.db.nodes.update_one({"id": self.repo.settings.node_id, "workerInstanceId": self.instance_id} if self.node_instance_acquired else {"id": self.repo.settings.node_id}, {"$set": {
             "id": self.repo.settings.node_id, "url": self.repo.settings.node_url, "workerReportedAt": now(),
             "telemetryAgeSeconds": self.telemetry.age_seconds(),
-            "capacity": capacity, "activeTasks": len(self.active),
+            "capacity": capacity, **runtime_counts(self),
             "performanceStatus": performance_status,
             "inputRateLimitMiB": input_rate_limit(config),
             "writeLatencyLimitMs": write_latency_limit(config),
@@ -566,6 +578,9 @@ class Worker:
         await self.stop_unresponsive_health_failed_runtimes(assigned, time.monotonic())
         for task_id, runtime in list(self.active.items()):
             current = assigned.get(task_id)
+            # 自围栏关闭失败有独立证明语义，退避期间也不能被普通收尾分支抢走。
+            if self.self_fence_pending.get(task_id) is runtime:
+                continue
             retry = self.failed_cleanups.get(task_id)
             if (
                 task_id not in self.releases
@@ -579,10 +594,12 @@ class Worker:
                 self.releases[task_id] = asyncio.create_task(self.retry_blocked_cleanup(runtime))
                 continue
             if task_id not in self.releases and current is not None and current["status"] == "BLOCKED" \
-                    and owner_filter(runtime.task) == owner_filter(current) and (current.get("restartRequested") \
-                    or current.get("desiredState") == "STOPPED") and not reported.get("isolated", False):
+                    and owner_filter(runtime.task) == owner_filter(current) and not reported.get("isolated", False):
                 # 本机仍持有同一运行时，stop 成功就是关闭证据；普通停止和受控重启都可收尾。
-                action = "recover" if current.get("restartRequested") else "release"
+                if not cleanup_due(self, runtime):
+                    continue
+                action = ("recover" if current.get("restartRequested") or current.get("desiredState") == "RUNNING"
+                          else "pause" if current.get("desiredState") == "PAUSED" else "release")
                 self.releases[task_id] = asyncio.create_task(self.finish_runtime(runtime, action))
                 continue
             if task_id not in self.releases and (
@@ -591,7 +608,7 @@ class Worker:
             ):
                 runtime.retired = True
                 runtime.stopping = True
-                if time.monotonic() < self.cleanup_backoff.get(id(runtime), (0, 0))[1]:
+                if not cleanup_due(self, runtime):
                     # 已失去归属仍要隔离，但关闭失败的旧连接不能每周期重新刷异常。
                     continue
                 self.releases[task_id] = asyncio.create_task(self.finish_runtime(runtime, "isolate"))
@@ -601,8 +618,7 @@ class Worker:
             runtime = self.active.get(task["id"])
             if task["status"] == "BLOCKED":
                 if runtime is None:
-                    if await finalize_closed_task(self.repo, task):
-                        continue
+                    # 调度器的有界持久退避负责消费关闭收据；Worker 不每秒绕过该节流。
                     await self.repo.db.operations.update_many(
                         {"taskId": task["id"], "status": "PENDING", "$or": [
                             {"action": "restart-blocked"}, {"desiredState": "STOPPED"},

@@ -9,6 +9,7 @@ import pytest
 from camera_logs.collection.runtime import SessionRuntime
 from camera_logs.common.config import Settings
 from camera_logs.common.database import Repository, now
+from camera_logs.node.blocked_recovery import recover_blocked_tasks
 from camera_logs.node.recovery import recover_planned_restart_tasks
 from camera_logs.node.worker import Worker
 from cryptography.fernet import Fernet
@@ -446,6 +447,7 @@ async def test_blocked_stop_without_runtime_consumes_exact_closed_receipt(tmp_pa
     worker.last_coredump_scan = worker.last_maintenance = time.monotonic()
 
     await worker.tick()
+    await recover_blocked_tasks(repo)
 
     stored = await repo.db.tasks.find_one({"id": "task"})
     assert (stored["status"], stored["desiredState"], stored["nodeId"]) == ("STOPPED", "STOPPED", None)
@@ -477,6 +479,7 @@ async def test_blocked_restart_without_runtime_consumes_receipt_but_stays_pendin
     worker.last_coredump_scan = worker.last_maintenance = time.monotonic()
 
     await worker.tick()
+    await recover_blocked_tasks(repo)
 
     stored = await repo.db.tasks.find_one({"id": "task"})
     assert (stored["status"], stored["desiredState"], stored["nodeId"], stored["restartRequested"]) == (

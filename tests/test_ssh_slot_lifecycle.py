@@ -162,6 +162,73 @@ def test_shell_failure_releases_admission_only_after_confirmed_client_close(monk
     assert admission.released == 1
 
 
+def test_shell_failure_marks_unknown_release_after_confirmed_client_close(monkeypatch):
+    """shell 创建失败后，已确认关闭 client 的未知 $pull 也必须保留关闭证据。"""
+    class Client(_Client):
+        async def create_process(self, **_kwargs):
+            raise RuntimeError("shell unavailable")
+
+    class UncertainAdmission(_Admission):
+        async def release(self) -> None:
+            raise SshSlotUncertain("192.0.2.81", "shell-close-token")
+
+    client, admission = Client(), UncertainAdmission()
+
+    async def fake_connect(*_args, **_kwargs):
+        return client
+
+    monkeypatch.setitem(sys.modules, "asyncssh", SimpleNamespace(connect=fake_connect))
+    with pytest.raises(SshSlotUncertain) as raised:
+        asyncio.run(_connect_ssh(
+            {"username": "u", "password": "p", "_sshAdmission": admission}, "192.0.2.81", 22,
+        ))
+    assert client.closed
+    assert raised.value.release_confirmed is True
+    assert raised.value.preconnect is False
+
+
+def test_confirmed_transport_close_marks_unknown_admission_release_reconcilable():
+    """只有 wait_closed 成功后的名额删除未知，才允许运行时补齐同一 token。"""
+    class UncertainAdmission:
+        async def release(self) -> None:
+            raise SshSlotUncertain("192.0.2.81", "closed-token")
+
+    async def scenario() -> SshSlotUncertain:
+        with pytest.raises(SshSlotUncertain) as raised:
+            await _SshConnection(_Client(), _Process(), admission=UncertainAdmission()).close()
+        return raised.value
+
+    error = asyncio.run(scenario())
+    assert error.release_confirmed is True
+    assert error.preconnect is False
+
+
+def test_cancelled_admission_release_after_confirmed_close_is_reconcilable():
+    """wait_closed 后 Mongo $pull 被取消时，也必须把关闭证明带到运行时收尾。"""
+    class CancelledSlots:
+        async def find_one(self, *_args, **_kwargs):
+            return None
+
+        async def find_one_and_update(self, *_args, **_kwargs):
+            return {"claims": []}
+
+        async def update_one(self, *_args, **_kwargs):
+            raise asyncio.CancelledError()
+
+    async def scenario() -> SshSlotUncertain:
+        task = {"id": "cancelled-release", "runId": "run", "generation": 1, "nodeId": "node",
+                "ip": "192.0.2.82", "port": 22}
+        admission = SshAdmission(SimpleNamespace(db=SimpleNamespace(ssh_connection_slots=CancelledSlots())), task)
+        await admission.acquire()
+        with pytest.raises(SshSlotUncertain) as raised:
+            await _SshConnection(_Client(), _Process(), admission=admission).close()
+        return raised.value
+
+    error = asyncio.run(scenario())
+    assert error.release_confirmed is True
+    assert error.preconnect is False
+
+
 def test_unknown_admission_blocks_before_asyncssh_connect(monkeypatch):
     """MongoDB 占位提交未知时，不得尝试建立可能成为第六路的 socket。"""
     calls = 0

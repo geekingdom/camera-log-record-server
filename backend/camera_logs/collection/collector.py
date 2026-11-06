@@ -99,6 +99,8 @@ class Collector:
         self._command_status: dict[str, str] = {}
         self._prefixer = LinePrefixer()
         self._terminal_error: Exception | None = None
+        self._reader_close_error: Exception | None = None
+        self._slave_close_error: Exception | None = None
         # 存活判定只观察实际设备字节。时间在读协程取得字节后立刻记录，不能等待
         # 批量写盘或目录回调，否则慢磁盘会被上层错误判断为设备静默。
         self.last_received_monotonic: float | None = None
@@ -600,7 +602,10 @@ class Collector:
             try:
                 await self._output_recovery.stop()
                 await self.stop_coredump_monitor(connection_usable=False)
-                await self._close_connection()
+                try:
+                    await self._close_connection()
+                except Exception as error:  # noqa: BLE001 - 关闭未知不能阻止已接收正文落盘。
+                    self._reader_close_error = error
                 if pending:
                     to_flush, pending = pending, []
                     pending_bytes = 0
@@ -637,6 +642,9 @@ class Collector:
             if cleanup_error:
                 self._terminal_error = cleanup_error
                 raise cleanup_error
+            if self._reader_close_error:
+                # 单独保留关闭失败，后续同一连接确认关闭后可消解；存储错误不可消解。
+                raise self._reader_close_error
 
     async def _read_budgeted(self, timeout):
         """读前预留最坏前缀空间；背压等待不计设备静默，失败/EOF及时释放。"""
@@ -735,7 +743,11 @@ class Collector:
             await self._close_connection()
             if self._reader:
                 # 先断开网络使 read 返回，再等待收尾落盘；禁止取消最终 flush/归档路径。
-                await self._reader
+                try:
+                    await self._reader
+                except Exception as error:
+                    if error is not self._reader_close_error or not self._connection_closed:
+                        raise
             if self._sender:
                 self._commands.fail_queued(ConnectionError("collector stopped before command dispatch"))
                 self._sender.cancel()
@@ -744,6 +756,9 @@ class Collector:
                 except asyncio.CancelledError:
                     pass
             self._closed.set()
+        if (self._connection_closed and self._slave_close_error is not None
+                and self._terminal_error is self._slave_close_error):
+            self._terminal_error = None
         if self._terminal_error:
             raise self._terminal_error
 
@@ -752,6 +767,7 @@ class Collector:
         try:
             await self._close_connection()
         except Exception as error:  # noqa: BLE001 - 保留关闭异常供运行时隔离，不能从sender后台丢失。
+            self._slave_close_error = error
             self._terminal_error = error
 
     async def _close_connection(self) -> None:
