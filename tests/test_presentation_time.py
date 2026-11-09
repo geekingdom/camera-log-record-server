@@ -79,6 +79,8 @@ def test_shanghai_hour_queries_keep_legacy_utc_catalog_visible(tmp_path):
     with _client(tmp_path) as client:
         client.headers["Authorization"] = "Bearer presentation-time"
         repo = client.app.state.repo
+        client.portal.call(repo.db.nodes.insert_one, {"id": "test", "heartbeat": datetime.now(UTC),
+            "accepting": False, "storageAdmission": {"downloadBlocked": False}})
         hour = "2026-10-15T16:00:00+00:00"
         client.portal.call(repo.db.tasks.insert_one, {"id": "timezone-task", "name": "时区任务", "ip": "192.0.2.80"})
         client.portal.call(repo.db.files.insert_one, {

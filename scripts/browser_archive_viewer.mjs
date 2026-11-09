@@ -35,6 +35,7 @@ const contentRequests = [];
 let delayMetadata = false;
 let searchRequest;
 let finishSearch = false;
+const downloadRequests = [];
 
 async function assertViewerLayout(page, dialog, viewport, screenshotName) {
   await page.setViewportSize(viewport);
@@ -80,6 +81,7 @@ async function assertViewerLayout(page, dialog, viewport, screenshotName) {
 
 async function json(route, body) { await route.fulfill({ contentType: "application/json", body: JSON.stringify(body) }); }
 await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request();
   const url = new URL(request.url());
   const path = url.pathname;
@@ -92,6 +94,12 @@ await context.route("**/api/v1/**", async route => {
   if (path === `/api/v1/tasks/${task.id}/log-days`) return json(route, { days: url.searchParams.get("month") === "2026-09" ? ["2026-09-11"] : [] });
   if (path === `/api/v1/tasks/${task.id}/log-hours`) return json(route, { items: [{ hourId: "hour", hour: "2026-09-11T00:00:00Z", status: "READY", integrity: "VERIFIED", bytes: file.bytes, archiveBytes: 2, files: [file] }], total: 1, page: 1, pageSize: 24 });
   if (path === "/api/v1/log-searches" && request.method() === "POST") { searchRequest = request.postDataJSON(); return json(route, { id: "search" }); }
+  if (path === "/api/v1/downloads" && request.method() === "POST") {
+    downloadRequests.push(request.postDataJSON()); return json(route, { id: `download-${downloadRequests.length}` }, 202);
+  }
+  if (path.startsWith("/api/v1/downloads/download-") && path.endsWith("/content")) return route.fulfill({ status: 200, headers: { "content-type": "application/gzip", "content-disposition": "attachment; filename=partial.tar.gz" }, body: "fixture" });
+  if (path === "/api/v1/downloads/download-1" || path === "/api/v1/downloads/download-2") return json(route, { id: path.split("/").at(-1), status: "FAILED", error: "ConnectError", unavailableSources: [{ nodeId: "node-b", hour: "hour", fileId: "archive-file", reason: "NODE_UNAVAILABLE", message: "采集节点文件暂不可用。" }] });
+  if (path === "/api/v1/downloads/download-3") return json(route, { id: "download-3", status: "SUCCEEDED", progress: 100, filename: "partial.tar.gz", partialExport: true });
   if (path === "/api/v1/log-searches/search") return json(route, { id: "search", status: finishSearch ? "SUCCEEDED" : "RUNNING", progress: finishSearch ? 100 : 50, resultCount: 2 });
   if (path === "/api/v1/log-searches/search/results") return json(route, { items: [{ fileId: file.id, offset: matchOffset, text: `\u001b[31m前置 ${keyword} 完整匹配行\u001b[0m` }, { fileId: lateFile.id, offset: 12, text: "迟到元数据匹配行" }], total: 2, page: 1, pageSize: 100 });
   if (path === `/api/v1/log-files/${lateFile.id}`) { await new Promise(resolve => setTimeout(resolve, 400)); return json(route, lateFile); }
@@ -122,6 +130,22 @@ try {
   await page.locator(".archive-table .el-table__row").first().waitFor();
   assert.equal(await date.inputValue(), "2026-09-11", "默认日期必须是上海当天");
   assert.ok(requests.some(url => url.pathname.endsWith("/log-hours") && url.searchParams.get("date") === "2026-09-11"));
+  await page.locator(".archive-table .el-table__body .el-checkbox").first().click();
+  // 执行期失败选择取消必须不触发部分重试。
+  await page.getByRole("button", { name: "下载选中小时", exact: true }).click();
+  const cancelPartial = page.getByRole("dialog", { name: "执行期发现不可用日志", exact: true });
+  await cancelPartial.waitFor();
+  await cancelPartial.getByRole("button", { name: "取消", exact: true }).click();
+  await page.waitForTimeout(100);
+  assert.equal(downloadRequests.length, 1, "执行期失败选择取消不得重试");
+  // 第二次失败明确确认后，保持相同小时集合且只提交一次 allowPartial=true。
+  const partialDownload = page.waitForEvent("download", { timeout: 12_000 });
+  await page.getByRole("button", { name: "下载选中小时", exact: true }).click();
+  const acceptPartial = page.getByRole("dialog", { name: "执行期发现不可用日志", exact: true });
+  await acceptPartial.waitFor();
+  await acceptPartial.getByRole("button", { name: "确认", exact: true }).click();
+  await partialDownload;
+  assert.deepEqual(downloadRequests, [{ taskId: task.id, hourIds: ["hour"], allowPartial: false }, { taskId: task.id, hourIds: ["hour"], allowPartial: false }, { taskId: task.id, hourIds: ["hour"], allowPartial: true }]);
   await page.locator(".archive-table .el-table__expand-icon").first().click();
   await page.getByText(archiveMember, { exact: true }).waitFor();
   assert.equal(await page.getByText(file.archiveName, { exact: true }).count(), 0, "片段列表不得把小时包名当作片段名");

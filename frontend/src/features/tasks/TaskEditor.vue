@@ -13,7 +13,7 @@ import LiveLogs from "../logs/LiveLogs.vue";
 import LogArchives from "../logs/LogArchives.vue";
 import CommandHistory from "../commands/CommandHistory.vue";
 const open = defineModel<boolean>({ required: true });
-const props = defineProps<{ task?: Task; templates: Template[]; initialWorkspace?: string; initialResource?: Resource; canEdit?: boolean; permissionsExpired?: boolean; userId?: string }>();
+const props = defineProps<{ task?: Task; templates: Template[]; initialWorkspace?: string; initialResource?: Resource; lockInitialResource?: boolean; canEdit?: boolean; permissionsExpired?: boolean; userId?: string }>();
 const emit = defineEmits<{ saved: [] }>();
 const permissions = usePermissions();
 const canSave = computed(() => !props.task
@@ -61,6 +61,8 @@ const linkedSerialServer = computed(() => resources.value.find((item) => item.id
 const serialUsesResource = computed(() => serial.value && Boolean(form.value.serialServerResourceId));
 const serialServerOwnedTask = computed(() => linkedResource.value?.kind === "SERIAL_SERVER" ||
   (!props.task && props.initialResource?.id === form.value.resourceId && props.initialResource?.kind === "SERIAL_SERVER"));
+// 资源页创建任务才锁定资源；任务页的筛选上下文仅用于预填，仍可自行切换。
+const resourceLocked = computed(() => Boolean(props.task?.resourceId || (!props.task && props.lockInitialResource)));
 const networkResourceUnavailable = computed(() => linkedResource.value?.kind === "HIKVISION_NETWORK" &&
   linkedResource.value.healthStatus !== "ONLINE");
 let generation = 0;
@@ -436,19 +438,22 @@ async function save() {
                 </el-select>
               </el-form-item>
               <el-form-item v-if="!serial" label="设备资源" prop="resourceId">
-                <el-select v-model="form.resourceId" filterable remote :remote-method="queueResourceSearch" @visible-change="(visible: boolean) => openResourceSearch(visible, 'HIKVISION_NETWORK')" :loading="resourceLoading" :disabled="Boolean(props.task?.resourceId)" placeholder="输入资源名称或 IP 搜索">
+                <el-select v-model="form.resourceId" filterable remote :remote-method="queueResourceSearch" @visible-change="(visible: boolean) => openResourceSearch(visible, 'HIKVISION_NETWORK')" :loading="resourceLoading" :disabled="resourceLocked" placeholder="输入资源名称或 IP 搜索">
                   <el-option v-for="item in resources.filter(resource => resource.kind === 'HIKVISION_NETWORK')" :key="item.id" :label="`${item.name} · ${item.ip}`" :value="item.id" />
                   <template #footer><el-pagination v-if="resourceTotal > 20" v-model:current-page="resourcePage" :disabled="resourceLoading" :page-size="20" :total="resourceTotal" layout="prev, pager, next" small @current-change="(page: number) => loadResources(page)" /></template>
                 </el-select>
                 <small v-if="props.task?.resourceId" class="inline-option">已关联任务不能转移资源</small>
+                <small v-else-if="resourceLocked" class="inline-option">从当前资源创建的任务不能切换资源</small>
                 <small v-else-if="networkResourceUnavailable" class="inline-option">当前认证未成功，只能创建 Telnet 串口任务</small>
               </el-form-item>
               <template v-else-if="serial">
                 <el-form-item label="关联设备资源" prop="resourceId">
-                  <el-select v-model="form.resourceId" filterable remote :remote-method="queueResourceSearch" @visible-change="(visible: boolean) => openResourceSearch(visible)" :loading="resourceLoading" :disabled="Boolean(props.task?.resourceId)" placeholder="输入资源名称或 IP 搜索">
+                  <el-select v-model="form.resourceId" filterable remote :remote-method="queueResourceSearch" @visible-change="(visible: boolean) => openResourceSearch(visible)" :loading="resourceLoading" :disabled="resourceLocked" placeholder="输入资源名称或 IP 搜索">
                     <el-option v-for="item in resources" :key="item.id" :label="`${item.name} · ${item.ip}`" :value="item.id" />
                     <template #footer><el-pagination v-if="resourceTotal > 20" v-model:current-page="resourcePage" :disabled="resourceLoading" :page-size="20" :total="resourceTotal" layout="prev, pager, next" small @current-change="(page: number) => loadResources(page)" /></template>
                   </el-select>
+                  <small v-if="props.task?.resourceId" class="inline-option">已关联任务不能转移资源</small>
+                  <small v-else-if="resourceLocked" class="inline-option">从当前资源创建的任务不能切换资源</small>
                 </el-form-item>
                 <el-form-item v-if="!serialServerOwnedTask" label="串口服务器来源">
                   <el-radio-group v-model="serialServerMode">

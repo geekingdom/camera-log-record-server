@@ -4,7 +4,14 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 from camera_logs.common.presentation_time import SHANGHAI
-from camera_logs.node.history import MAX_POINTS, aggregate_pipeline, snapshot
+from camera_logs.node.history import (
+    HISTORY_CLEANUP_BATCH_SIZE,
+    MAX_POINTS,
+    RETENTION,
+    aggregate_pipeline,
+    cleanup_expired,
+    snapshot,
+)
 from camera_logs.node.telemetry import TelemetrySampler
 
 pytest_plugins = ("test_api",)
@@ -32,6 +39,45 @@ def test_history_snapshot_keeps_offline_and_does_not_forge_measurements():
     assert item["online"] is False
     assert item["health"] == "OFFLINE"
     assert item["cpuPercent"] is None and item["diskPercent"] is None and item["activeTasks"] is None
+
+
+def test_history_snapshot_expiry_is_fixed_to_the_minute_bucket():
+    """同一分钟内的重试不能把原本到期的历史桶延长到第八天以后。"""
+    stamp = datetime(2026, 11, 9, 1, 2, 59, tzinfo=UTC)
+    item = snapshot({"id": "node-a", "heartbeat": stamp}, stamp)
+    assert item["bucket"] == datetime(2026, 11, 9, 1, 2, tzinfo=UTC)
+    assert item["expiresAt"] == item["bucket"] + RETENTION
+
+
+def test_history_cleanup_runs_once_per_shanghai_day_with_a_lease(client):
+    """物理清理只删到期项；同日第二实例不重复删除，当前七天内桶保持可查。"""
+    # 夹具仍保留旧 TTL 索引；用未来基准验证应用层清理，避免 MongoMock 先代替它删除。
+    reference = datetime.now(UTC).replace(second=0, microsecond=0) + timedelta(days=10)
+    repo = client.app.state.repo
+    client.portal.call(repo.db.node_runtime_history.insert_many, [
+        {"nodeId": "old", "bucket": reference - RETENTION - timedelta(minutes=1), "expiresAt": reference - timedelta(minutes=1)},
+        {"nodeId": "current", "bucket": reference - RETENTION + timedelta(minutes=1), "expiresAt": reference + timedelta(minutes=1)},
+    ])
+    first = client.portal.call(lambda: cleanup_expired(repo, reference=reference))
+    second = client.portal.call(lambda: cleanup_expired(repo, reference=reference + timedelta(minutes=1)))
+    assert first == {"leased": True, "removed": 1, "completed": True}
+    assert second == {"leased": False, "removed": 0, "completed": False}
+    assert client.portal.call(repo.db.node_runtime_history.find_one, {"nodeId": "old"}) is None
+    assert client.portal.call(repo.db.node_runtime_history.find_one, {"nodeId": "current"}) is not None
+
+
+def test_history_cleanup_limits_each_lease_to_a_bounded_batch(client):
+    """积压不能让一次零点维护变成无界删除，下一分钟会在同日续批。"""
+    reference = datetime.now(UTC).replace(second=0, microsecond=0) + timedelta(days=10)
+    repo = client.app.state.repo
+    client.portal.call(repo.db.node_runtime_history.insert_many, [
+        {"nodeId": f"old-{index}", "bucket": reference - RETENTION - timedelta(minutes=index + 1),
+         "expiresAt": reference - timedelta(minutes=1)}
+        for index in range(HISTORY_CLEANUP_BATCH_SIZE + 1)
+    ])
+    result = client.portal.call(lambda: cleanup_expired(repo, reference=reference))
+    assert result == {"leased": True, "removed": HISTORY_CLEANUP_BATCH_SIZE, "completed": False}
+    assert client.portal.call(repo.db.node_runtime_history.count_documents, {"expiresAt": {"$lte": reference}}) == 1
 
 
 def test_history_pipeline_uses_last_state_and_average_measurements():
@@ -128,6 +174,33 @@ def test_history_api_accepts_only_a_complete_bounded_custom_time_window(client, 
     response = client.get("/api/v1/nodes/node-range/history", params={"start": start.isoformat().replace("+00:00", "Z"), "end": shanghai_end.isoformat()})
     assert response.status_code == 200
     assert captured[-1][0]["$match"]["bucket"] == {"$gte": start, "$lt": end}
+
+
+def test_history_dates_only_marks_days_within_visible_seven_day_window(client, monkeypatch):
+    """日历不因低频清理前尚未物理删除的旧桶显示过期日期。"""
+    repo = client.app.state.repo
+    current = datetime.now(UTC).replace(second=0, microsecond=0)
+    client.portal.call(repo.db.nodes.insert_one, {"id": "node-calendar", "heartbeat": current})
+    captured = []
+
+    class Cursor:
+        def __init__(self): self.items = iter([{"day": current.astimezone(SHANGHAI).date().isoformat()}])
+        def __aiter__(self): return self
+        async def __anext__(self):
+            try: return next(self.items)
+            except StopIteration: raise StopAsyncIteration from None
+
+    collection_type = type(repo.db.node_runtime_history)
+    def aggregate(_self, pipeline):
+        captured.append(pipeline)
+        return Cursor()
+    monkeypatch.setattr(collection_type, "aggregate", aggregate)
+    response = client.get(f"/api/v1/nodes/node-calendar/history-dates?month={current.astimezone(SHANGHAI):%Y-%m}")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"days": [current.astimezone(SHANGHAI).date().isoformat()]}
+    bounds = captured[0][0]["$match"]["bucket"]
+    assert bounds["$gte"] >= current - timedelta(days=7)
+    assert bounds["$lt"] > bounds["$gte"]
 
 
 def test_history_does_not_republish_expired_cpu_sample_on_fresh_heartbeat():

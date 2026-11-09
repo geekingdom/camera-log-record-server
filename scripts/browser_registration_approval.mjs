@@ -51,6 +51,7 @@ const json = (route, body, status = 200, headers = {}) =>
     body: JSON.stringify(body),
   });
 await context.route("**/api/v1/**", async (route) => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request(),
     url = new URL(request.url()),
     path = url.pathname,
@@ -208,7 +209,7 @@ try {
   await registration.waitFor({ state: "hidden" });
   await login("admin");
   await page.getByRole("tab", { name: "账号管理", exact: true }).click();
-  await page.getByRole("tab", { name: "注册申请", exact: true }).click();
+  await page.getByRole("tab").filter({ hasText: "注册申请" }).click();
   await page.getByText("zhangsan", { exact: true }).waitFor();
   await page.getByRole("button", { name: "批准", exact: true }).click();
   await page.getByRole("button", { name: "确认批准", exact: true }).click();
@@ -250,7 +251,7 @@ try {
   // 使截图不包含过期的操作反馈或正在退出的遮罩。
   await page.reload({ waitUntil: "networkidle" });
   await page.getByRole("tab", { name: "账号管理", exact: true }).click();
-  await page.getByRole("tab", { name: "注册申请", exact: true }).click();
+  await page.getByRole("tab").filter({ hasText: "注册申请" }).click();
   await page.getByText("zhangsan", { exact: true }).waitFor();
   await waitForStableWorkspace();
   await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));

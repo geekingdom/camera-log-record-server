@@ -36,7 +36,7 @@ describe("HTTP环境幂等键", () => {
 
     expect(fetch.mock.calls[0][0]).toContain("/resources/resource%20%2F%201/coredumps?page=2&pageSize=50");
     expect(fetch.mock.calls[0][0]).toContain("name=core+dump");
-    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ fileIds: ["file-1", "file-2"] });
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ fileIds: ["file-1", "file-2"], allowPartial: false });
     expect(new Headers(fetch.mock.calls[1][1].headers).get("Idempotency-Key")).toBe("coredump-key");
   });
   it("公开归档和 coredump 内容 URL 仅编码标识，不申请短期浏览器票据", () => {

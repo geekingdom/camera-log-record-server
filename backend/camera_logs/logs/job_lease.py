@@ -94,10 +94,12 @@ async def recover_expired_jobs(repo: Any, *, all_nodes: bool = False) -> int:
 
 
 async def recovery_loop(repo: Any) -> None:
-    """API 后台定期扫描所有节点遗留租约；单轮故障不得终止后续崩溃恢复。"""
+    """API 后台恢复遗留租约并有界收尾未领取的离线协调导出。"""
     while True:
         try:
             await recover_expired_jobs(repo, all_nodes=True)
+            from camera_logs.logs.export_coordination import maintain_queued_exports
+            await maintain_queued_exports(repo)
         except asyncio.CancelledError:
             raise
         except Exception:

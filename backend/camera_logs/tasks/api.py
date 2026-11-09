@@ -11,7 +11,8 @@ from fastapi import Path as ApiPath
 from pymongo import ReturnDocument
 
 from camera_logs.common.audited_mutations import audited_mutation
-from camera_logs.common.database import now, public
+from camera_logs.common.database import now
+from camera_logs.common.database import public as public_document
 from camera_logs.common.expired_ownership import authorize_expired_owned
 from camera_logs.common.models import BlockedRestart, TaskCreate, TaskPatch, new_id
 from camera_logs.common.security import actor, authorize
@@ -22,6 +23,14 @@ from camera_logs.tasks.creation import create_task as create_task_atomic
 from camera_logs.tasks.editing import edit_task as edit_task_atomic
 from camera_logs.tasks.recovery import request_blocked_restart
 from camera_logs.tasks.resource_binding import bind_resource
+
+
+def public(document):
+    """任务旧版本遗留的资源级Core开关不再属于任务响应；仅过滤副本，保留数据库原值。"""
+    result = public_document(document)
+    if isinstance(result, dict):
+        result.pop("enableCoredumpMonitor", None)
+    return result
 
 
 def _task_sort(sort_by: str | None, sort_order: str | None) -> list[tuple[str, int]]:

@@ -55,6 +55,7 @@ try {
       sessionStorage.setItem("camera-log-record-token", "navigation-admin");
   });
   await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
     const request = route.request();
     const url = new URL(request.url());
     const path = url.pathname;

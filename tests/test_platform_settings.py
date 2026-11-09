@@ -15,6 +15,7 @@ def test_platform_settings_have_default_version_and_detect_conflict(client):  # 
     assert initial.json()["liveLogBufferMiB"] == 10
     assert initial.json()["serviceLogRetentionDays"] == 7
     assert initial.json()["logSegmentMiB"] == 10
+    assert initial.json()["resourceExpiry"] == {"enabled": False, "days": 30}
     assert initial.json()["version"] == 1
 
     updated = client.patch("/api/v1/platform-settings", json={"retentionDays": 14, "version": 1})
@@ -25,6 +26,28 @@ def test_platform_settings_have_default_version_and_detect_conflict(client):  # 
     assert client.patch("/api/v1/platform-settings", json={"retentionDays": 30, "version": 1}).status_code == 409
     assert client.portal.call(client.app.state.repo.db.audit.count_documents,
                               {"action": "update_platform_settings", "targetId": "platform"}) == 1
+
+
+def test_resource_expiry_policy_is_versioned_validated_and_preserved(client):  # noqa: F811
+    """资源到期删除必须默认关闭，且局部保存不覆盖管理员已确认的策略。"""
+    initial = client.get("/api/v1/platform-settings").json()
+    changed = client.patch("/api/v1/platform-settings", json={
+        "retentionDays": initial["retentionDays"], "version": initial["version"],
+        "resourceExpiry": {"enabled": True, "days": 31},
+    })
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["resourceExpiry"] == {"enabled": True, "days": 31}
+    preserved = client.patch("/api/v1/platform-settings", json={
+        "retentionDays": 8, "version": changed.json()["version"],
+    })
+    assert preserved.status_code == 200, preserved.text
+    assert preserved.json()["resourceExpiry"] == {"enabled": True, "days": 31}
+    for invalid in (0, 366, True, 1.5):
+        rejected = client.patch("/api/v1/platform-settings", json={
+            "retentionDays": 8, "version": preserved.json()["version"],
+            "resourceExpiry": {"enabled": True, "days": invalid},
+        })
+        assert rejected.status_code == 422
 
 
 def test_log_segment_size_is_versioned_strict_and_preserved_when_omitted(client):  # noqa: F811

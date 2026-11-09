@@ -17,8 +17,17 @@ from camera_logs.common.database import now
 from camera_logs.common.models import new_id
 from camera_logs.common.security import actor, authorize
 from camera_logs.resources.lifecycle import mark_resource_deletion, reconcile_resource_deletion
-from camera_logs.users.models import PERMISSIONS, Login, PasswordChange, PasswordReset, UserCreate, UserPatch
+from camera_logs.users.models import (
+    PERMISSIONS,
+    BatchUserMutation,
+    Login,
+    PasswordChange,
+    PasswordReset,
+    UserCreate,
+    UserPatch,
+)
 from camera_logs.users.passwords import hash_password, password_work, verify_password
+from camera_logs.users.registration_login import matching_registration_login_message
 from camera_logs.users.registrations import (
     claim_username,
     install_registration_routes,
@@ -88,6 +97,11 @@ def install_user_routes(app):
             valid = False
         if not valid or not user or not user.get("enabled") or user.get("deletedAt"):
             await _record_login_failure(repo(), body.username)
+            # 有效账号（包括密码不匹配或已停用）不回看申请，避免登录入口成为
+            # 历史审批状态查询接口。没有活动账号时才按注册申请的安全规则提示。
+            registration_message = None if user else await matching_registration_login_message(repo(), username, body.password)
+            if registration_message:
+                raise HTTPException(401, registration_message)
             raise HTTPException(401, "用户名或密码错误，或账号不可用")
         # 登录入口没有 actor 依赖，只在凭据校验成功后绑定访问日志主体。
         request.state.actor = {"id": user["id"]}
@@ -161,9 +175,33 @@ def install_user_routes(app):
                 "page": page, "pageSize": pageSize, "total": await repo().db.users.count_documents(query)}
 
     @app.get("/api/v1/users")
-    async def users(user: User, page: int = Query(1, ge=1, description='从 1 开始的分页页码。'), pageSize: int = Query(20, ge=1, le=100, description='每页返回的记录数，受接口允许的最大值限制。')):
+    async def users(user: User, page: int = Query(1, ge=1, description='从 1 开始的分页页码。'), pageSize: int = Query(20, ge=1, le=100, description='每页返回的记录数，受接口允许的最大值限制。'),
+                    search: str = Query('', max_length=128, description='按用户名或显示名称的字面子串筛选，不区分英文大小写；筛选发生在服务端分页前。'),
+                    role: Literal['SUPER_ADMIN', 'ADMIN', 'USER'] | None = Query(default=None, description='按配置角色筛选；SUPER_ADMIN 仅匹配内置超级管理员。'),
+                    enabled: bool | None = Query(default=None, description='按账户是否启用筛选；false 表示不能登录且服务令牌不可用。')):
         authorize(user, "admin")
-        query = {"deletedAt": None}
+        query: dict = {"deletedAt": None}
+        term = search.strip()
+        if term:
+            query['$or'] = [
+                {'username': {'$regex': re.escape(term), '$options': 'i'}},
+                {'displayName': {'$regex': re.escape(term), '$options': 'i'}},
+            ]
+        if enabled is not None:
+            query['enabled'] = enabled
+        if role == 'SUPER_ADMIN':
+            query['id'] = 'builtin-admin'
+        elif role == 'ADMIN':
+            query['$and'] = [
+                *([{'$or': query.pop('$or')}] if '$or' in query else []),
+                {'$or': [{'role': 'ADMIN'}, {'role': {'$exists': False}, 'isAdmin': True}]},
+            ]
+        elif role == 'USER':
+            query['$and'] = [
+                *([{'$or': query.pop('$or')}] if '$or' in query else []),
+                {'id': {'$ne': 'builtin-admin'}},
+                {'$nor': [{'role': 'ADMIN'}, {'role': {'$exists': False}, 'isAdmin': True}]},
+            ]
         items = repo().db.users.find(query).sort("createdAt", -1).skip((page-1)*pageSize).limit(pageSize)
         return {"items": [public_user(item) async for item in items], "page": page, "pageSize": pageSize,
                 "total": await repo().db.users.count_documents(query)}
@@ -239,6 +277,31 @@ def install_user_routes(app):
         return await update(identifier, body.version, {
             "passwordHash": await password_work(repo(), hash_password, body.password),
             "mustChangePassword": True}, user, "reset_user_password")
+
+    @app.post('/api/v1/users/batch')
+    async def batch_mutate(body: BatchUserMutation, user: User):
+        """逐项执行批量账号操作；拒绝一项不会绕过其余目标的授权或版本检查。"""
+        authorize(user, 'admin')
+        results = []
+        for target in body.items:
+            try:
+                if body.action == 'RESET_PASSWORD':
+                    changed = await update(target.id, target.version, {
+                        'passwordHash': await password_work(repo(), hash_password, body.password),
+                        'mustChangePassword': True,
+                    }, user, 'batch_reset_user_password')
+                elif body.action == 'UPDATE_STATUS':
+                    changed = await update(target.id, target.version, {'enabled': body.enabled}, user, 'batch_edit_user_status')
+                else:
+                    changed = await update(target.id, target.version, {
+                        'scopes': body.scopes,
+                        'permissionsExpiresOn': body.permissionsExpiresOn,
+                    }, user, 'batch_edit_user_permissions')
+                results.append({'id': target.id, 'status': 'SUCCEEDED', 'user': changed})
+            except HTTPException as error:
+                code = 'FORBIDDEN' if error.status_code == 403 else 'CONFLICT' if error.status_code == 409 else 'FAILED'
+                results.append({'id': target.id, 'status': 'FAILED', 'code': code, 'message': str(error.detail)})
+        return {'items': results}
 
     @app.delete("/api/v1/users/{identifier}", status_code=204)
     async def delete(identifier: Annotated[str, ApiPath(description='要停用并软删除的平台用户 ID，可由创建用户响应、用户列表或创建人列表返回。')], user: User,

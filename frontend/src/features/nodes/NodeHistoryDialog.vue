@@ -8,6 +8,7 @@ import { DataZoomComponent, GridComponent, LegendComponent, TooltipComponent } f
 import { CanvasRenderer } from "echarts/renderers";
 import { api } from "../../shared/api";
 import type { Node, NodeHistoryResponse } from "../../shared/types";
+import NodeHistoryDatePicker from "./NodeHistoryDatePicker.vue";
 
 echarts.use([LineChart, DataZoomComponent, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer]);
 const open = defineModel<boolean>({ required: true });
@@ -17,8 +18,11 @@ const loading = ref(false);
 const error = ref("");
 const history = ref<NodeHistoryResponse>();
 const metricGroup = ref("capacity");
+type Preset = "1h" | "1d" | "3d" | "7d" | "custom";
+const preset = ref<Preset>("1h");
 // 选择器输出上海墙钟字符串，避免浏览器本地时区影响 API 的无偏移时间合同。
 const selectedRange = ref<[string, string] | null>(null);
+const calendarAnchor = ref(new Date());
 // 所有指标组共用绝对时间窗口，避免各组数据密度不同导致百分比缩放落在不同分钟。
 const axisWindow = ref<{ start?: number; end?: number }>({});
 let chart: echarts.ECharts | undefined;
@@ -59,7 +63,11 @@ function zoomWithWheel(event: WheelEvent) {
   chart?.setOption({ dataZoom: [{ type: "inside", ...zoomRange() }, { type: "slider", ...zoomRange() }] });
 }
 function selectedHistoryQuery() {
-  if (!selectedRange.value) return { days: 7 };
+  if (preset.value !== "custom" || !selectedRange.value) {
+    const hours = preset.value === "1d" ? 24 : preset.value === "3d" ? 72 : preset.value === "7d" ? 168 : 1;
+    const end = new Date();
+    return { start: new Date(end.getTime() - hours * 60 * 60_000).toISOString(), end: end.toISOString() };
+  }
   return { start: selectedRange.value[0].replace(" ", "T"), end: selectedRange.value[1].replace(" ", "T") };
 }
 function shanghaiWallInstant(value: string) {
@@ -133,26 +141,31 @@ async function load() {
 }
 function applySelectedRange() {
   if (!validSelectedRange()) { ElMessage.warning("时间范围必须早于当前时刻且不超过 7 天"); return; }
+  preset.value = "custom";
   axisWindow.value = {}; void load();
 }
-function resetToSevenDays() { selectedRange.value = null; axisWindow.value = {}; void load(); }
+function applyPreset() { selectedRange.value = null; axisWindow.value = {}; void load(); }
 watch(metricGroup, () => { if (open.value) render(); });
+watch(selectedRange, () => { if (preset.value === "custom" && selectedRange.value) applySelectedRange(); });
 function dispose() { observer?.disconnect(); observer = undefined; chart?.dispose(); chart = undefined; }
-watch(() => [open.value, props.node?.id], () => { if (open.value) void load(); else { generation += 1; controller?.abort(); dispose(); } }, { immediate: true });
+watch(() => [open.value, props.node?.id], () => {
+  if (open.value) { preset.value = "1h"; selectedRange.value = null; calendarAnchor.value = new Date(); void load(); }
+  else { generation += 1; controller?.abort(); dispose(); }
+}, { immediate: true });
 onBeforeUnmount(() => { generation += 1; controller?.abort(); dispose(); });
 </script>
 
 <template>
-  <el-dialog v-model="open" :title="`${node?.name || node?.id || '节点'} 近 7 天运维趋势`" width="min(1040px, calc(100vw - 24px))" destroy-on-close>
+  <el-dialog v-model="open" :title="`${node?.name || node?.id || '节点'} 运维趋势`" width="min(1040px, calc(100vw - 24px))" destroy-on-close>
     <p class="history-note">{{ history ? `${time(history.start)} 至 ${time(history.end)}，${history.intervalMinutes} 分钟聚合；空缺表示未采到可信历史，不代表离线或零值。` : '正在读取平台历史快照。' }}</p>
-    <div class="history-range-tools"><el-date-picker v-model="selectedRange" type="datetimerange" value-format="YYYY-MM-DD HH:mm:ss" format="YYYY-MM-DD HH:mm:ss" range-separator="至" start-placeholder="开始时间" end-placeholder="结束时间" aria-label="节点趋势时间范围（北京时间）" @change="applySelectedRange" /><el-button size="small" @click="resetToSevenDays">近 7 天</el-button></div>
+    <div class="history-range-tools"><el-radio-group v-model="preset" aria-label="节点趋势快捷时间范围" @change="applyPreset"><el-radio-button value="1h">近 1 小时</el-radio-button><el-radio-button value="1d">近 1 天</el-radio-button><el-radio-button value="3d">近 3 天</el-radio-button><el-radio-button value="7d">近 7 天</el-radio-button><el-radio-button value="custom">自定义</el-radio-button></el-radio-group><NodeHistoryDatePicker v-if="preset === 'custom' && node" v-model="selectedRange" :node-id="node.id" :anchor="calendarAnchor" /></div>
     <el-radio-group v-model="metricGroup" class="history-groups" aria-label="趋势指标分组">
       <el-radio-button value="capacity">任务容量</el-radio-button><el-radio-button value="status">在线与健康</el-radio-button>
       <el-radio-button value="resources">CPU / 内存 / 磁盘</el-radio-button><el-radio-button value="latency">写入延迟</el-radio-button>
     </el-radio-group>
     <p v-if="metricGroup === 'status'" class="history-note">健康等级：0 离线、1 未知、2 严重、3 警告、4 健康；在线和新任务准入：1 是、0 否。</p>
     <el-alert v-if="error" type="error" :closable="false" :title="error" />
-    <div v-loading="loading" class="history-chart"><el-empty v-if="history && !history.points.length && !loading" description="所选近七天没有可信节点历史" /><div v-else-if="history && !error" ref="chartElement" class="history-chart-canvas" role="img" :aria-label="`节点趋势图：${metricGroup}`" :data-zoom-start="axisWindow.start" :data-zoom-end="axisWindow.end" @wheel.capture.prevent="zoomWithWheel" /></div>
+    <div v-loading="loading" class="history-chart"><el-empty v-if="history && !history.points.length && !loading" description="所选时间范围没有可信节点历史" /><div v-else-if="history && !error" ref="chartElement" class="history-chart-canvas" role="img" :aria-label="`节点趋势图：${metricGroup}`" :data-zoom-start="axisWindow.start" :data-zoom-end="axisWindow.end" @wheel.capture.prevent="zoomWithWheel" /></div>
   </el-dialog>
 </template>
 

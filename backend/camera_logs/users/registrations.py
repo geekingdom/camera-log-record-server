@@ -89,7 +89,7 @@ class RegistrationReview(PermissionExpiry):
     version: int = Field(ge=1, description="待审批申请当前版本；不匹配时拒绝覆盖。")
     decision: Literal["APPROVE", "REJECT"] = Field(description="审批决定：APPROVE 创建普通用户，REJECT 释放用户名供重新申请。")
     scopes: list[str] = Field(default_factory=list, max_length=32, description="批准时授予的附加权限；省略或空数组只保留固定基础权限。")
-    reason: str | None = Field(default=None, max_length=512, description="审批说明；可为空，拒绝原因仅管理员查询可见。")
+    reason: str | None = Field(default=None, max_length=512, description="审批说明；可为空。管理员审批接口可见；拒绝后最新申请的正确密码登录会显示该原因，无哈希旧拒绝记录仅在没有同名软删账户时兼容显示。")
 
     @field_validator("scopes")
     @classmethod
@@ -215,7 +215,11 @@ def install_registration_routes(app) -> None:
             update = {"status": "APPROVED" if body.decision == "APPROVE" else "REJECTED", "updatedAt": timestamp,
                       "reviewedAt": timestamp, "reviewedBy": user["id"], "reason": body.reason,
                       "permissionsExpiresOn": body.permissionsExpiresOn if body.decision == "APPROVE" else None,
-                      "scopes": body.scopes if body.decision == "APPROVE" else [], "passwordHash": None}
+                      "scopes": body.scopes if body.decision == "APPROVE" else []}
+            # 已拒绝申请不再可认证，但保留不可逆哈希，以便登录入口仅在正确
+            # 密码匹配时提示拒绝原因；批准后已转交给账户，仍清除申请副本。
+            if body.decision == "APPROVE":
+                update["passwordHash"] = None
             if body.decision == "APPROVE":
                 account = {"id": new_id(), "username": request_document["username"], "displayName": request_document["displayName"],
                            "passwordHash": request_document["passwordHash"], "role": "USER", "isAdmin": False, "builtin": False,

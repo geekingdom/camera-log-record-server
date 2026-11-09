@@ -33,6 +33,7 @@ try {
     const context = await browser.newContext({ viewport: { width, height: 900 } });
     await context.addInitScript(() => sessionStorage.setItem("camera-log-record-token", "node-performance-fixture"));
     await context.route("**/api/v1/**", route => {
+      if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
       const request = route.request();
       const url = new URL(request.url());
       const path = url.pathname;

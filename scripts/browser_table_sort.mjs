@@ -11,6 +11,7 @@ const calls = { resources: [], tasks: [] };
 const resource = { id: "resource", name: "排序资源", kind: "HIKVISION_NETWORK", ip: "192.0.2.10", version: 1, createdAt: "2026-09-10T00:00:00Z", taskCount: 0, activeTaskCount: 0 };
 const task = { id: "task", name: "排序任务", protocol: "SSH", ip: "192.0.2.10", port: 22, status: "STOPPED", desiredState: "STOPPED", resourceId: "resource", initialCommands: [], scheduledCommands: [] };
 await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request(); const url = new URL(request.url());
   if (request.method() !== "GET") return route.fulfill({ status: 204 });
   if (url.pathname === "/api/v1/auth/me") return route.fulfill({ json: { user: { id: "admin", username: "admin", displayName: "管理员", isAdmin: true, enabled: true, mustChangePassword: false, scopes: ["*"] } } });

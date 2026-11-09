@@ -262,6 +262,7 @@ export interface NodeHistoryPoint {
   cpuPercent: number | null; memoryPercent: number | null; diskPercent: number | null; storage: NodeStoragePoint[];
 }
 export interface NodeHistoryResponse { nodeId: string; start: string; end: string; intervalMinutes: number; points: NodeHistoryPoint[]; }
+export interface NodeHistoryDates { days: string[]; }
 /** 写入准入区分节点整体背压与少数慢会话；延迟值始终是最慢会话的实际值。 */
 export interface WriteAdmission {
   blocked: boolean;
@@ -423,11 +424,13 @@ export interface CoredumpExport {
   status: string;
   kind?: "COREDUMP_EXPORT" | string;
   createdAt?: string;
-  expiresAt?: string;
   filename?: string;
   bytes?: number;
-  etag?: string;
   error?: string;
+  partialExport?: boolean;
+  unavailableSources?: UnavailableSource[];
+  expiresAt?: string;
+  etag?: string;
 }
 /** 实际写入下载制品的单个日志分卷，不将不连续片段伪装为连续时间覆盖。 */
 export interface DownloadArtifactLogSegment {
@@ -441,6 +444,8 @@ export interface DownloadHistoryItem {
   id: string;
   taskId: string;
   status: string;
+  partialExport?: boolean;
+  unavailableSources?: UnavailableSource[];
   createdAt?: string;
   expiresAt?: string;
   filename?: string;
@@ -456,6 +461,15 @@ export interface DownloadHistoryItem {
   artifactLogSegmentCount?: number;
   /** 服务端在保留期和清理状态边界统一计算，前端不可自行推断。 */
   downloadAvailable: boolean;
+}
+
+/** 下载预检或执行期排除项；不包含节点地址、路径、凭据或远端响应。 */
+export interface UnavailableSource {
+  nodeId?: string | null;
+  hour?: string | null;
+  fileId?: string | null;
+  reason: string;
+  message: string;
 }
 /** 搜索索引覆盖度只描述候选加速能力；未覆盖范围仍由原文扫描保证结果正确性。 */
 export interface SearchIndexStatus {
@@ -482,6 +496,8 @@ export interface CommandExecution {
   output?: string;
   commandSource?: "SNAPSHOT" | "CURRENT_CONFIGURATION" | "UNAVAILABLE" | string;
   runId?: string | null;
+  /** 该定时执行在本次运行、该配置 ID 下原子预留的序号；旧记录缺失时不可推断。 */
+  attempt?: number;
   totalExecutions?: number;
   intervalSeconds?: number;
   [key: string]: unknown;

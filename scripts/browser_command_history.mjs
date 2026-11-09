@@ -26,6 +26,7 @@ try {
   await context.routeWebSocket("**/api/v1/tasks/*/logs**", socket => socket.close());
   await context.addInitScript(() => sessionStorage.setItem("camera-log-record-token", "history"));
   await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
     const request = route.request();
     const url = new URL(request.url());
     const path = url.pathname;
@@ -61,8 +62,8 @@ try {
       const items = id === "task-2"
         ? [{ id: "old", kind: "SCHEDULED", commandId: "gone", commandSource: "UNAVAILABLE", status: "UNKNOWN" }]
         : commandId === "same-b"
-          ? [{ id: "b", kind: "SCHEDULED", commandId: "same-b", command: "logread", commandSource: "SNAPSHOT", attempts: 6, totalExecutions: 8, intervalSeconds: 30, status: "SUCCEEDED" }]
-          : [{ id: "a", kind: "SCHEDULED", commandId: "same-a", command: "logread", commandSource: "SNAPSHOT", attempts: 2, totalExecutions: 5, intervalSeconds: 60, status: "SUCCEEDED" }];
+          ? [{ id: "b", kind: "SCHEDULED", commandId: "same-b", command: "logread", commandSource: "SNAPSHOT", attempt: 6, totalExecutions: 8, intervalSeconds: 30, status: "SUCCEEDED" }]
+          : [{ id: "a", kind: "SCHEDULED", commandId: "same-a", command: "logread", commandSource: "SNAPSHOT", attempt: 2, totalExecutions: 5, intervalSeconds: 60, status: "SUCCEEDED" }];
       return json({
         items,
         total: items.length,
@@ -91,6 +92,7 @@ try {
 
   await page.locator(".command-progress-item").filter({ hasText: "定时命令 2 · logread" }).click();
   await page.getByText("配置 ID: same-b", { exact: true }).waitFor();
+  await page.getByText("第 6 / 8 次；间隔 30 秒", { exact: true }).waitFor();
   assert.deepEqual(filters.at(-1), { id: "task-1", commandId: "same-b", kind: "SCHEDULED" });
 
   for (const width of [1440, 390]) {
@@ -104,6 +106,7 @@ try {
   await page.getByRole("button", { name: "确认切换", exact: true }).click();
   await page.getByRole("tab", { name: "命令记录", exact: true }).click();
   await page.getByText("历史记录未保存命令内容", { exact: true }).waitFor();
+  assert.match(await page.locator(".el-table__body-wrapper").innerText(), /\n-\n/);
   assert.equal(await page.getByText("配置 ID: same-b", { exact: true }).count(), 0);
   assert.deepEqual(errors, []);
   await context.close();

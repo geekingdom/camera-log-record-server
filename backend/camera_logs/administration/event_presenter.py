@@ -9,11 +9,14 @@ from camera_logs.common.observability import redact, redact_text
 from camera_logs.common.request_targets import request_target
 
 ACTION_SUMMARIES = {
+    "create_announcement": "创建公告", "edit_announcement": "编辑公告",
+    "upload_announcement_image": "上传公告图片",
     "control:RUNNING": "请求启动任务", "control:STOPPED": "请求停止任务",
     "control:PAUSED": "请求暂停任务", "create_task": "创建任务",
     "edit_task": "修改任务", "delete_task": "删除任务",
     "create_resource": "创建设备资源", "edit_resource": "修改设备资源",
     "delete_resource": "删除设备资源", "create_template": "创建命令模板",
+    "system_resource_expired_delete": "系统按资源到期策略自动删除设备资源",
     "edit_template": "修改命令模板", "delete_template": "删除命令模板",
     "create_common_command": "创建常用命令", "update_common_command": "修改常用命令",
     "delete_common_command": "删除常用命令", "batch_enable_common_commands": "批量启用常用命令",
@@ -41,6 +44,7 @@ ACTION_SUMMARIES = {
     "coredump_export_succeeded": "核心转储导出完成",
     "coredump_export_failed": "核心转储导出失败",
     "coredump_export_cancelled": "核心转储导出已取消",
+    "reroute_export_coordinator": "系统重选导出协调节点", "fail_export_coordinator": "系统终止无协调节点的导出", "expire_export_coordinator": "系统终止已过期的排队导出",
     "download_coredump": "下载核心转储文件",
     "download_coredump_export": "下载核心转储导出产物",
     "list_coredumps": "查询核心转储文件",

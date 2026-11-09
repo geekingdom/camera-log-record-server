@@ -14,6 +14,7 @@ try {
     const quietRequest = new Promise(resolve => { quietStarted = resolve; });
     const context = await browser.newContext({ viewport: { width, height: 900 } });
     await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
       const request = route.request(), url = new URL(request.url()), path = url.pathname;
       const json = body => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
       if (path === "/api/v1/auth/me") return json({ user });

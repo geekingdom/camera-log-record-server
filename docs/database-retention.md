@@ -19,6 +19,7 @@
 | 层级 | 集合或记录 | 当前治理 | 查询与容量边界 |
 | --- | --- | --- | --- |
 | 配置与当前状态 | `resources`、`tasks`、`nodes`、`node_configs`、模板和用户 | 永久保存；软删除记录保留删除时间与创建人 | 以稳定 `id`、资源关联和状态索引读取；不保存每次状态轮询的副本 |
+| 公告、配图与已知状态 | announcements、announcement_images、announcement_reads | 公告和已知状态永久保存；图片仅在没有任何公告引用时设置24小时 TTL | 正文仅保存 Markdown 图片 URL，不内联 Base64；图片二进制最大1MiB，保存 MIME、大小和 refIds，不是设备原始正文。公告创建/编辑事务中增删 refIds 并相应移除/恢复 expiresAt，防止草稿、定时或已发布公告的图片被 TTL 误删。图片按 id 唯一读取，读取端再以图片维护的受限 refIds 和已发布公告可见性授权，故不为低选择性的 refIds 数组额外建立写放大索引。 |
 | 可压缩历史 | `authentication_records`、未来的周期性健康汇总 | 全部周期认证结果按资源、UTC 日和身份连续区间聚合，90 天 TTL | API与认证页面使用 `createdAt,id` 游标；一次认证区间存首末时间与次数，不逐次展开 |
 | 有恢复依赖的事件 | `commands`、`operations`、`budgets`、`runs`、任务运行事件 | 已结束运行按配置分段归档；运行、未知命令、有效幂等映射和活动引用受保护 | `UNKNOWN` 命令、隔离、预算和接管判断完成前不得按终态 TTL；归档摘要与本批明细删除必须同一事务提交 |
 | 审计与排障事件 | `audit`、`events`、`request_events` | `audit`、`events`按后台策略限量维护；请求事件固定30天 TTL | 审计删除前写入固定字段 gzip 摘要；管理页必须限定时间范围、稳定排序和最大返回量；事件正文不得保存密码、令牌、命令密文或日志正文 |
@@ -226,6 +227,8 @@ python scripts/backfill_runtime_event_time.py --apply
 
 资源工作台默认“查看全部”，“仅查看自己”不保存派生可见名单：每次列表请求只以当前身份在 `createdBy` 和 `sharedUserIds` 两个分支匹配，`includeDeleted` 仍独立控制软删除范围。部分索引 `resources_visible_created(createdAt,id)`、`resources_creator_visible_created(createdBy,createdAt,id)` 和多键 `resources_shared_visible_created(sharedUserIds,createdAt,id)` 只收录 `deletedAt:null` 的当前资源；`resources_created(createdAt,id)`、`resources_creator_created(createdBy,createdAt,id)`、`resources_shared_created(sharedUserIds,createdAt,id)` 覆盖包含软删除的历史范围。它们只增加资源创建、编辑共享名单和软删除时的索引维护，不新建集合、TTL或持续历史记录。真实副本集的 `scripts/verify_resource_sharing_transactions.py` 对默认与“仅查看自己”的四种软删除范围和默认排序执行 Explain，要求相应分支命中索引、分页不阻塞排序，并在结束后删除随机测试库。
 
+后台资源到期删除复用 `resources`、`tasks`、`operations` 和既有审计集合，不新增 TTL 或原始日志删除路径。默认关闭；启用时只有调度租约持有者每60秒最多扫描一次，以 `resources_expiry_candidates(deletedAt,createdAt,id)` 按 `createdAt,id` 读取最多100个候选。每项在事务内重新读取开关和天数、重新核验资源版本与未删除状态，再复用资源软删除和任务受控停止收尾；配置关闭、人工修改、未知连接或事务结果不能确定时保留资源。成功项仅写一条 `system_resource_expired_delete` 审计，原始日志、归档、下载制品和失联连接隔离均不由此维护器处理。真实 Mongo 部署前须对该查询执行 `explain("executionStats")`，确认IXSCAN、无阻塞排序且100条批次扫描键/文档有界；MongoMock 不能证明索引或事务结论。
+
 归档交互阅读新增纯内存有界尾部：每个空闲归档句柄最多512KiB，128句柄最多64MiB，另有4个在用读取线程；空闲30秒回收，节点退出关闭。浏览器最多8个256KiB正文响应（Base64约2.67MiB），关闭/切换清空，不写Mongo或本地持久缓存，不影响权威归档与既有保留期。
 
 
@@ -237,7 +240,7 @@ python scripts/backfill_runtime_event_time.py --apply
 
 ### 注册审批（2026-11-03）
 
-`registration_requests` 每次公开注册申请新增一条小型身份与审批状态记录，不保存明文密码；`passwordHash` 仅在 `PENDING` 期间用于批准时创建账户，批准或拒绝在同一事务清除。请求量按公开入口流量线性增长，每来源IP每五分钟最多10次提交尝试；当前没有自动删除审批历史，以保留管理员安全审计关联；容量与保留期调整前必须先确认是否仍需支持拒绝原因、申请人争议和用户名重申追溯，不能对状态字段直接加 TTL。默认管理员列表以 `status,createdAt,id` 倒序分页，全部状态列表以 `createdAt,id` 倒序分页，对应索引 `registration_requests_status_created`、`registration_requests_created`；用户名和显示名称的子串检索不能由普通 B-tree 消除扫描，接口限制 pageSize 至 100。
+`registration_requests` 每次公开注册申请新增一条小型身份与审批状态记录，不保存明文密码；`passwordHash` 在 `PENDING` 期间用于批准时创建账户，批准在同一事务清除，拒绝记录保留不可逆哈希，以便只在最新申请的密码验证成功时由登录页提示拒绝原因。登录先按用户名取得全状态最新申请，最新为 `APPROVED` 等非提示状态时不得回退到旧拒绝；无哈希旧拒绝记录仅在没有同名软删账户时按既有兼容规则提示，存在软删历史时不显示其状态或原因。同名软删账户不阻止最新有哈希申请按自身密码匹配。请求量按公开入口流量线性增长，每来源IP每五分钟最多10次提交尝试；当前没有自动删除审批历史，以保留管理员安全审计关联；容量与保留期调整前必须先确认是否仍需支持拒绝原因、申请人争议和用户名重申追溯，不能对状态字段直接加 TTL。默认管理员列表以 `status,createdAt,id` 倒序分页，全部状态列表以 `createdAt,id` 倒序分页，对应索引 `registration_requests_status_created`、`registration_requests_created`；旧筛选查询保留 `registration_requests_login_lookup`，登录全状态最新查询使用 `registration_requests_latest_login(username,createdAt,id)`；用户名和显示名称的子串检索不能由普通 B-tree 消除扫描，接口限制 pageSize 至 100。
 
 `username_claims` 每个新建未软删账户或待审批申请至多一条，用 `_id=username` 唯一键在申请、批准、管理员创建和软删释放之间建立事务围栏，防止跨集合写偏差。它不是历史表，无 TTL：账户软删除或申请拒绝才删除本对象 claim；批准将 claim 原子转移至新账户。已批准申请由 `registration_requests_active_username` 部分唯一索引及事务内查询继续阻止公开重申，账号软删除后仍允许管理员直接同名重建。`registration_limits` 是来源地址哈希的五分钟限流桶，只含次数和 `expiresAt`，TTL 十分钟自动删除，不存用户名、密码或请求正文。`scripts/verify_registration_transactions.py` 必须用真实副本集随机库验证八路同名 claim 仅一方提交、异常事务回滚不残留 claim、默认待审批列表 Explain 命中 `registration_requests_status_created`；脚本 finally 删除随机库，不触及业务库。
 
@@ -245,14 +248,13 @@ python scripts/backfill_runtime_event_time.py --apply
 
 `node_runtime_history` 由 API 独立后台循环按分钟采样已登记节点，唯一键为
 `nodeId,bucket`，多 API 实例对同一分钟幂等更新。每节点每天最多 1440 条，七天约
-10080 条；100 节点约 100.8 万条。`expiresAt` 七天 TTL 仅影响运维图表，不是任务、
-会话、写入或恢复的事实来源；Mongo TTL 异步清理，查询仍明确限定最近七天。
+10080 条；100 节点约 100.8 万条。`expiresAt` 固定为分钟桶加七天；已迁移旧TTL为普通到期索引，由上海零点后的有界租约任务每日清理，每批1000，积压逐分钟续批。正常无积压时物理保留小于8天，查询严格限定最近七天；历史仅用于运维图表，不作为任务、会话、写入或恢复事实来源。
 保存容量、状态、CPU/内存/磁盘和写入延迟，不保存设备日志、密码或绝对工作目录。
 离线样本保留离线状态，动态测量缺失保持 null；平台停止采样的间隔不能补造为零。
 查询使用 `node_runtime_history_node_bucket_unique` 的节点及时间范围，固定一分钟
 聚合，七天最多 10080 个真实桶。采样一直按分钟写入，缺失分钟、零值或离线状态均不补造；
 查询窗口始终带 `nodeId,bucket` 的 `$gte/$lt` 上界，聚合末端再限
-10080 条，避免 TTL 异步回收期间读取到窗口外或异常无界数据。
+10080 条，避免日清理窗口与积压回收期间读取到窗口外或异常无界数据。
 
 `coredump_snapshot_claims` 和 `coredump_export_reservation_claims` 不设置 TTL。
 RELEASED 声明在释放至少一天后进入有界维护候选，每节点每轮最多 100 条；一天只是

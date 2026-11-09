@@ -21,7 +21,8 @@ const context = await browser.newContext({ viewport: { width: 1440, height: 1000
 // 下拉层采用 Teleport 渲染，截图前必须等待其关闭，避免旧视口坐标参与全页尺寸计算。
 async function closeSelectAndAssertLayout(page, dialog) {
   await page.keyboard.press("Escape");
-  await page.locator(".el-select__popper").waitFor({ state: "hidden" });
+  await page.waitForFunction(() => [...document.querySelectorAll(".el-select__popper")]
+    .every(element => element.getBoundingClientRect().height === 0 || getComputedStyle(element).visibility === "hidden" || getComputedStyle(element).display === "none"));
   await page.waitForTimeout(300);
   const layout = await page.evaluate(() => ({
     viewport: window.innerWidth,
@@ -45,6 +46,8 @@ async function json(route, body, status = 200) {
 }
 
 await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/users/registration-requests") return route.fulfill({ json: { items: [], total: 0, page: 1, pageSize: 1 } });
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request();
   const url = new URL(request.url());
   const { pathname } = url;

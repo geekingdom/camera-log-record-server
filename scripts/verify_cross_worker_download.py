@@ -252,10 +252,34 @@ async def main() -> None:
                 path = Path(source["path"])
                 if (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_size) != (digest, size):
                     raise AssertionError("下载改写了远端源归档")
+            # 停止第二个隔离 Worker 后，协调节点仍真实执行作业：验证执行期竞态不能
+            # 伪装完整成功，且用户明确 allowPartial 后只保留可读小时。
+            await stop(processes[1])
+            async def enqueue_fault(identifier: str, selected: list[dict], allow_partial: bool) -> dict:
+                await database.jobs.insert_one({"id": identifier, "kind": "DOWNLOAD", "status": "QUEUED", "progress": 0,
+                                                "nodeId": "download-a", "taskId": task_id, "taskName": task_name,
+                                                "taskIp": task_ip, "actor": "verification", "files": selected,
+                                                "allowPartial": allow_partial, "createdAt": datetime.now(UTC),
+                                                "executionExpiresAt": datetime.now(UTC) + timedelta(hours=1),
+                                                "expiresAt": datetime.now(UTC) + timedelta(hours=1)})
+                return await wait_job(database, identifier)
+            failed = await enqueue_fault("cross-download-unreachable-full", files, False)
+            if failed["status"] != "FAILED" or failed.get("unavailableSources", [{}])[0].get("nodeId") != "download-b":
+                raise AssertionError(f"不可达节点的完整下载未保留安全失败明细: {failed}")
+            partial = await enqueue_fault("cross-download-unreachable-partial", files, True)
+            if partial["status"] != "SUCCEEDED" or not partial.get("partialExport"):
+                raise AssertionError(f"明确部分下载未产生标记制品: {partial}")
+            partial_output = Path(partial["resultPath"])
+            verify_output(partial_output, {hour_export_name({"taskName": task_name, "taskIp": task_ip}, files[0]["hour"]):
+                                            payloads[files[0]["archiveName"]]}, base / "verified" / "partial")
+            all_unavailable = await enqueue_fault("cross-download-unreachable-all", [files[1]], True)
+            if all_unavailable["status"] != "FAILED" or Path(external_output / all_unavailable["id"]).exists():
+                raise AssertionError(f"全不可用请求不应发布空制品: {all_unavailable}")
             print(json.dumps({"passed": True, "realWorkers": 2, "remoteHours": 1, "localHours": 1,
                               "legacySamePathReadError": True, "singleHourPassed": True, "multiHourPassed": True,
                               "externalTemp": True, "externalOutput": True,
-                              "sourceArchivesUnchanged": True, "jobs": completed}, ensure_ascii=False, sort_keys=True))
+                              "sourceArchivesUnchanged": True, "unreachableFullFailed": True,
+                              "unreachablePartialSucceeded": True, "allUnavailableFailed": True, "jobs": completed}, ensure_ascii=False, sort_keys=True))
         finally:
             await asyncio.gather(*(stop(process) for process in reversed(processes)), return_exceptions=True)
             primary_failed = sys.exc_info()[0] is not None

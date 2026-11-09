@@ -3,7 +3,7 @@
 import { onBeforeUnmount, ref, watch } from "vue";
 import { Copy, Download, RefreshCw, X } from "lucide-vue-next";
 import { ElMessage } from "element-plus";
-import { api } from "../../shared/api";
+import { ApiError, api } from "../../shared/api";
 import { confirmAction } from "../../shared/confirm";
 import type { CoredumpFile, Resource } from "../../shared/types";
 import { coredumpFileStatus } from "./coredumpStatus";
@@ -54,6 +54,15 @@ async function copyLink(file: CoredumpFile) {
   }
 }
 function fail(error: unknown) { ElMessage.error(error instanceof Error ? error.message : "操作失败"); }
+function unavailableText(error: unknown) {
+  const details = error instanceof ApiError ? error.details as { unavailable?: { nodeId?: string; fileId?: string; message: string }[] } : undefined;
+  return details?.unavailable?.map(item => [item.nodeId && `节点 ${item.nodeId}`, item.fileId && `文件 ${item.fileId}`, item.message].filter(Boolean).join("，")).join("\n") ?? "";
+}
+class CoredumpUnavailableError extends Error {
+  constructor(readonly unavailable: { nodeId?: string | null; fileId?: string | null; message: string }[]) {
+    super("Coredump 导出期间部分来源不可用");
+  }
+}
 function currentLifecycle(generation: number, resourceId: string) {
   return generation === lifecycleGeneration && open.value && props.resource?.id === resourceId;
 }
@@ -92,6 +101,10 @@ async function pollExport(id: string, lifecycle: number, resourceId: string) {
     if (!currentLifecycle(lifecycle, resourceId)) throw new Error("页面已关闭");
     exportStatus.value = statusLabel(job.status);
     if (["SUCCEEDED", "CANCELLED"].includes(job.status)) return job;
+    if (job.status === "FAILED" && job.unavailableSources?.length) {
+      exportProgress.value = job.unavailableSources.map(item => [item.nodeId && `节点 ${item.nodeId}`, item.fileId && `文件 ${item.fileId}`, item.message].filter(Boolean).join("，")).join("；");
+      throw new CoredumpUnavailableError(job.unavailableSources);
+    }
     if (["FAILED", "EXPIRED"].includes(job.status)) throw new Error(job.error || `导出状态：${statusLabel(job.status)}`);
     await new Promise(resolve => window.setTimeout(resolve, 1000));
   }
@@ -104,15 +117,30 @@ async function exportFiles() {
   if (!currentLifecycle(lifecycle, resourceId)) return;
   exporting.value = true; exportStatus.value = "等待导出"; exportProgress.value = "";
   try {
-    const job = await api.createCoredumpExport(fileIds);
+    let job, partialChosen = false;
+    try { job = await api.createCoredumpExport(fileIds); }
+    catch (error) {
+      const detail = unavailableText(error);
+      if (!detail || !(await confirmAction(`${detail}\n仅导出其余可用 Coredump？`, "存在不可用 Coredump"))) throw error;
+      job = await api.createCoredumpExport(fileIds, true); partialChosen = true;
+    }
     if (!currentLifecycle(lifecycle, resourceId)) return;
     activeExport = job.id;
-    const finished = await pollExport(job.id, lifecycle, resourceId);
+    let finished;
+    try { finished = await pollExport(job.id, lifecycle, resourceId); }
+    catch (error) {
+      if (!(error instanceof CoredumpUnavailableError) || partialChosen || !currentLifecycle(lifecycle, resourceId) ||
+          !(await confirmAction(error.unavailable.map(item => [item.nodeId && `节点 ${item.nodeId}`, item.fileId && `文件 ${item.fileId}`, item.message].filter(Boolean).join("，")).join("\n") + "\n仅导出其余可用 Coredump？", "执行期发现不可用 Coredump"))) throw error;
+      partialChosen = true;
+      job = await api.createCoredumpExport(fileIds, true);
+      activeExport = job.id;
+      finished = await pollExport(job.id, lifecycle, resourceId);
+    }
     if (!currentLifecycle(lifecycle, resourceId) || finished.status !== "SUCCEEDED") return;
     const filename = finished.filename || `${job.id}.zip`;
     if (!currentLifecycle(lifecycle, resourceId)) return;
     navigateDownload(api.coredumpDownloadUrl(job.id, true), filename);
-    exportProgress.value = finished.bytes === undefined ? "" : `${finished.bytes.toLocaleString("zh-CN")} 字节`;
+    exportProgress.value = `${finished.partialExport ? "部分制品，" : ""}${finished.bytes === undefined ? "" : `${finished.bytes.toLocaleString("zh-CN")} 字节`}`;
   } catch (error) { if (currentLifecycle(lifecycle, resourceId)) fail(error); }
   finally { if (currentLifecycle(lifecycle, resourceId)) { exporting.value = false; activeExport = undefined; } }
 }

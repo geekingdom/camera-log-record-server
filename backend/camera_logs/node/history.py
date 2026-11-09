@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
+
 from camera_logs.common.database import now
+from camera_logs.common.presentation_time import SHANGHAI
 from camera_logs.node.health import measurements, node_health
 
 RETENTION = timedelta(days=7)
 BUCKET_SECONDS = 60
 MAX_POINTS = 7 * 24 * 60
+HISTORY_CLEANUP_LEASE_SECONDS = 15 * 60
+HISTORY_CLEANUP_BATCH_SIZE = 1000
+HISTORY_CLEANUP_KEY = "node-runtime-history"
 logger = logging.getLogger(__name__)
 
 
@@ -26,8 +33,11 @@ def snapshot(node: dict[str, Any], stamp) -> dict[str, Any]:
     health = node_health(node, stamp)
     telemetry = measurements(node, stamp)
     online = health["status"] != "OFFLINE"
+    bucket = _bucket(stamp)
     return {
-        "nodeId": node["id"], "bucket": _bucket(stamp), "expiresAt": stamp + RETENTION,
+        # 到期点必须由稳定分钟桶决定。同一分钟内任意实例的迟到重试不能延长保留期，
+        # 否则持续覆盖会让历史记录永久不满足清理条件。
+        "nodeId": node["id"], "bucket": bucket, "expiresAt": bucket + RETENTION,
         "online": online, "health": health["status"],
         "accepting": bool(node.get("accepting")) if online else False,
         # 离线只保留配置容量与明确状态，不能把最后心跳的动态运行数/资源值伪装成
@@ -52,11 +62,93 @@ async def sample_once(repo) -> None:
             {"nodeId": item["nodeId"], "bucket": item["bucket"]}, {"$set": item}, upsert=True)
 
 
+def cleanup_cutoff(stamp: datetime) -> datetime:
+    """返回本次应物理删除的到期点；expiresAt 已经等于分钟桶起点加七天。"""
+    return stamp.astimezone(UTC)
+
+
+def cleanup_day(stamp: datetime) -> str:
+    """维护完成标记按上海自然日归档，和运维值班的零点口径保持一致。"""
+    return stamp.astimezone(SHANGHAI).date().isoformat()
+
+
+async def cleanup_expired(repo, *, reference: datetime | None = None) -> dict[str, Any]:
+    """每日一次清理到期快照，以租约协调多 API 实例且中断后允许安全接管。
+
+    清理只删除已经超过固定 ``expiresAt`` 的独立运维副本，不涉及任务、会话、日志或
+    恢复引用。每轮最多删除 1000 条；积压时下一分钟重新领取租约继续，只有确认没有
+    到期候选后才记录自然日，异常不会伪造已完成状态。
+    """
+    stamp = (reference or now()).astimezone(UTC)
+    day = cleanup_day(stamp)
+    lease_until = stamp + timedelta(seconds=HISTORY_CLEANUP_LEASE_SECONDS)
+    maintenance = repo.db.node_runtime_history_maintenance
+    query = {
+        "_id": HISTORY_CLEANUP_KEY,
+        "completedShanghaiDay": {"$ne": day},
+        "$or": [{"leaseUntil": {"$lte": stamp}}, {"leaseUntil": None}, {"leaseUntil": {"$exists": False}}],
+    }
+    document = await maintenance.find_one_and_update(
+        query,
+        {"$set": {"leaseUntil": lease_until, "owner": getattr(repo.settings, "node_id", "api-history")}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if document is None:
+        try:
+            await maintenance.insert_one({
+                "_id": HISTORY_CLEANUP_KEY,
+                "completedShanghaiDay": None,
+                "leaseUntil": lease_until,
+                "owner": getattr(repo.settings, "node_id", "api-history"),
+            })
+            document = await maintenance.find_one({"_id": HISTORY_CLEANUP_KEY, "leaseUntil": lease_until})
+        except DuplicateKeyError:
+            return {"leased": False, "removed": 0, "completed": False}
+    if not document or document.get("completedShanghaiDay") == day:
+        return {"leased": False, "removed": 0, "completed": False}
+
+    cutoff = cleanup_cutoff(stamp)
+    try:
+        rows = await repo.db.node_runtime_history.find(
+            {"expiresAt": {"$lte": cutoff}}, {"_id": 1}
+        ).sort([("expiresAt", 1), ("_id", 1)]).limit(HISTORY_CLEANUP_BATCH_SIZE).to_list(HISTORY_CLEANUP_BATCH_SIZE)
+        removed = await repo.db.node_runtime_history.delete_many(
+            {"_id": {"$in": [row["_id"] for row in rows]}, "expiresAt": {"$lte": cutoff}}
+        ) if rows else None
+        more = len(rows) == HISTORY_CLEANUP_BATCH_SIZE and await repo.db.node_runtime_history.find_one(
+            {"expiresAt": {"$lte": cutoff}}, {"_id": 1}
+        ) is not None
+        changes = {"lastBatchAt": stamp, "removed": removed.deleted_count if removed else 0, "leaseUntil": stamp}
+        if not more:
+            changes |= {"completedShanghaiDay": day, "completedAt": stamp}
+        completed = await maintenance.update_one(
+            {"_id": HISTORY_CLEANUP_KEY, "leaseUntil": lease_until},
+            {"$set": changes},
+        )
+        if completed.matched_count != 1:
+            # 旧持有者失去租约时绝不能把自己的结果伪装成当前日已经完成。
+            return {"leased": True, "removed": removed.deleted_count if removed else 0, "completed": False}
+        return {"leased": True, "removed": removed.deleted_count if removed else 0, "completed": not more}
+    except Exception:
+        # 释放本实例仍持有的租约，让下一分钟或其它 API 实例重新读取真实候选。
+        await maintenance.update_one({"_id": HISTORY_CLEANUP_KEY, "leaseUntil": lease_until},
+                                     {"$set": {"leaseUntil": stamp}})
+        raise
+
+
 async def history_loop(repo) -> None:
-    """独立于 Worker tick 的一分钟平台采样，异常退避但不影响调度和采集。"""
+    """独立于 Worker tick 的一分钟采样；每日零点后低频清理不影响调度和采集。"""
+    attempted_day: str | None = None
     while True:
         try:
+            stamp = now()
             await sample_once(repo)
+            day = cleanup_day(stamp)
+            # 每个进程每天至多尝试一次；失败不记入 attempted_day，下一分钟仍可接管。
+            if day != attempted_day:
+                result = await cleanup_expired(repo, reference=stamp)
+                if result["completed"]:
+                    attempted_day = day
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 - 单次遥测存档不能终止平台后台任务。

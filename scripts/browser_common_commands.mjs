@@ -22,6 +22,7 @@ const delayedUpdates = [];
 const delayedCommonPages = [];
 const batchRequests = [];
 await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method();
   if (path === "/api/v1/auth/me") return json(route, { user: { id: "admin", username: "admin", displayName: "管理员", isAdmin: true, enabled: true, mustChangePassword: false, scopes: ["*"] } });
   if (path === "/api/v1/platform-settings" && method === "GET") return json(route, platform);

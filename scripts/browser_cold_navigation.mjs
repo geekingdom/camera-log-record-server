@@ -19,6 +19,7 @@ try {
   const context = await browser.newContext();
   await context.addInitScript(() => sessionStorage.setItem("camera-log-record-token", "synthetic-token"));
   await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
     const path = new URL(route.request().url()).pathname;
     const allowed = ["tasks", "resources", "command-templates", "nodes", "admin/nodes", "service-tokens", "audit-events", "runtime-events"];
     let body;

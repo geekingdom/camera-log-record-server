@@ -11,6 +11,7 @@ const task = { id: "task-a", name: "模拟采集任务", resourceId: "camera-a",
 const mutations = [];
 async function json(route, body, status = 200) { await route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) }); }
 await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method();
   if (path === "/api/v1/auth/me") return json(route, { user: { id: "admin", username: "admin", displayName: "验收管理员", isAdmin: true, enabled: true, mustChangePassword: false, scopes: ["*"] } });
   if (method === "GET" && path === "/api/v1/resources") return json(route, { items: resources, total: 1, page: 1, pageSize: 20 });

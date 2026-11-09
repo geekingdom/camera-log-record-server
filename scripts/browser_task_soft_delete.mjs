@@ -14,6 +14,7 @@ try {
       version: 7, protocol: "SSH", ip: "192.0.2.1", port: 22, status: "COLLECTING", desiredState: "RUNNING",
       resourceId: "resource", initialCommands: [], scheduledCommands: [] };
     await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
       const request = route.request(), url = new URL(request.url());
       if (url.pathname === "/api/v1/auth/me") return route.fulfill({ json: { user: {
         id: "admin", isAdmin: true, scopes: ["*"], username: "admin", displayName: "采集管理员", mustChangePassword: false,

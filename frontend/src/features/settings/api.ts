@@ -36,6 +36,12 @@ export interface RecordRetentionConfig {
   runDays: number;
 }
 
+/** 设备资源的创建时间保留策略；关闭时不会触发后台资源扫描。 */
+export interface ResourceExpiryConfig {
+  enabled: boolean;
+  days: number;
+}
+
 export interface PlatformSettings {
   retentionDays: number;
   clusterCapacity?: number;
@@ -46,6 +52,7 @@ export interface PlatformSettings {
   updatedAt: string;
   resourceMonitor?: ResourceMonitorConfig;
   recordRetention?: RecordRetentionConfig;
+  resourceExpiry: ResourceExpiryConfig;
 }
 
 /** 已登录用户可读取的实时页面显示约束，不包含管理员平台配置。 */
@@ -129,7 +136,7 @@ export interface NodeRegistration {
 export const settingsApi = {
   platform: () => request<PlatformSettings>("/platform-settings"),
   display: () => request<DisplaySettings>("/display-settings"),
-  updatePlatform: (body: Pick<PlatformSettings, "retentionDays" | "version"> & { clusterCapacity?: number; liveLogBufferMiB?: number; serviceLogRetentionDays?: number; logSegmentMiB?: number; resourceMonitor?: ResourceMonitorConfig; recordRetention?: RecordRetentionConfig }) =>
+  updatePlatform: (body: Pick<PlatformSettings, "retentionDays" | "version"> & { clusterCapacity?: number; liveLogBufferMiB?: number; serviceLogRetentionDays?: number; logSegmentMiB?: number; resourceMonitor?: ResourceMonitorConfig; recordRetention?: RecordRetentionConfig; resourceExpiry?: ResourceExpiryConfig }) =>
     request<PlatformSettings>("/platform-settings", {
       method: "PATCH",
       headers: { "Idempotency-Key": idempotencyKey() },

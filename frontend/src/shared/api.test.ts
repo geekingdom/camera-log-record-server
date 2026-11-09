@@ -1,9 +1,63 @@
 // API 边界必须保留服务端的隔离错误码，并按专用路径提交管理员确认。
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { api, usersApi } from "./api";
+import { api, authApi, usersApi } from "./api";
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("当前会话恢复 API", () => {
+  it("仅当前会话读取在十秒无响应后取消请求并返回可重试提示", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("sessionStorage", { getItem: () => "kept-token" });
+      const fetch = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      }));
+      vi.stubGlobal("fetch", fetch);
+
+      const recovering = authApi.me();
+      const timedOut = expect(recovering).rejects.toThrow("恢复登录会话超时，请重试");
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      await timedOut;
+      expect(fetch).toHaveBeenCalledWith("/api/v1/auth/me", expect.objectContaining({
+        credentials: "same-origin",
+        signal: expect.any(AbortSignal),
+      }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("常用命令补全 API", () => {
+  it("以字面输入构造启用命令查询，并保留请求的取消信号", async () => {
+    vi.stubGlobal("sessionStorage", { getItem: () => null });
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      items: [], total: 0, page: 1, pageSize: 20,
+    })));
+    vi.stubGlobal("fetch", fetch);
+    const controller = new AbortController();
+
+    await api.commonCommands("  show [status]  ", controller.signal);
+
+    const [url, init] = fetch.mock.calls[0];
+    expect(url).toBe("/api/v1/common-commands?page=1&pageSize=20&query=show+%5Bstatus%5D");
+    expect(init.signal).toBe(controller.signal);
+  });
+
+  it("空输入不提交 query 参数", async () => {
+    vi.stubGlobal("sessionStorage", { getItem: () => null });
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      items: [], total: 0, page: 1, pageSize: 20,
+    })));
+    vi.stubGlobal("fetch", fetch);
+
+    await api.commonCommands("   ");
+
+    expect(fetch.mock.calls[0][0]).toBe("/api/v1/common-commands?page=1&pageSize=20");
+  });
+});
 
 describe("用户角色与权限有效期 API 合同", () => {
   it("创建用户提交配置角色和额外权限的截止日", async () => {

@@ -11,6 +11,7 @@ import type {
   InitialCommand,
   LogHour,
   Node,
+  NodeHistoryDates,
   NodeHistoryResponse,
   Page,
   Resource,
@@ -43,11 +44,13 @@ export const idempotencyKey = (): string => {
 };
 export type UserRole = "SUPER_ADMIN" | "ADMIN" | "USER";
 /** 会话与用户目录共用的账号快照；role 为配置角色，effectiveRole 为截至当前上海自然日的生效角色。 */
-export interface SessionUser { id: string; username: string; displayName: string; isAdmin: boolean; scopes: string[]; enabled: boolean; mustChangePassword: boolean; role?: UserRole; effectiveRole?: UserRole; permissionsExpiresOn?: string | null; permissionsExpired?: boolean; /** 仅登录、当前身份和改密响应提供；用户目录中的其它用户没有该请求专属状态。 */ hasActiveServiceToken?: boolean; version?: number; builtin?: boolean; deletedAt?: string | null; }
+export interface SessionUser { id: string; username: string; displayName: string; isAdmin: boolean; scopes: string[]; enabled: boolean; mustChangePassword: boolean; role?: UserRole; effectiveRole?: UserRole; permissionsExpiresOn?: string | null; permissionsExpired?: boolean; /** 仅登录、当前身份和改密响应提供；用户目录中的其它用户没有该请求专属状态。 */ hasActiveServiceToken?: boolean; version?: number; builtin?: boolean; createdAt?: string; deletedAt?: string | null; }
 export interface UserPage { items: SessionUser[]; total: number; page: number; pageSize: number; }
 export interface IpPolicy { version: number; enabled: boolean; clientIp: string; rules: { label: string; network: string; scopes: string[] }[]; }
 export interface LogGapFragment { fileId: string; sessionId?: string; start: number; end: number; }
 export interface LogGapCatalog { items: LogGapFragment[]; nextCursor: string | null; unrecoverable: { reason: string; message: string }[]; }
+/** 编辑器补全只消费全局命令的公开文本与说明，不耦合管理员配置的版本字段。 */
+export interface CommonCommandSuggestion { id: string; command: string; description: string; }
 
 export class ApiError extends Error {
   constructor(
@@ -106,12 +109,26 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
 }
 export const authApi = {
   login: async (username: string, password: string) => { clearToken(); return request<{ user: SessionUser }>("/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }); },
-  me: () => request<{ user: SessionUser }>("/auth/me"),
+  /** 仅恢复已有会话时设定边界，避免本机服务未就绪导致登录页永久停在恢复态。 */
+  me: async () => {
+    const controller = new AbortController();
+    const timeout = globalThis.setTimeout(() => controller.abort(), 10_000);
+    try {
+      return await request<{ user: SessionUser }>("/auth/me", { signal: controller.signal });
+    } catch (value) {
+      if (controller.signal.aborted) throw new Error("恢复登录会话超时，请重试");
+      throw value;
+    } finally {
+      globalThis.clearTimeout(timeout);
+    }
+  },
   logout: () => request<void>("/auth/logout", { method: "POST" }),
   password: (currentPassword: string, newPassword: string) => request<{ user: SessionUser }>("/auth/password", { method: "POST", body: JSON.stringify({ currentPassword, newPassword }) }),
 };
+export interface UserFilters { [key: string]: string | undefined; search?: string; role?: UserRole; enabled?: "true" | "false"; }
+export interface BatchUserResult { id: string; status: "SUCCEEDED" | "FAILED"; code?: string; message?: string; user?: SessionUser; }
 export const usersApi = {
-  list: (page = 1, pageSize = 20) => request<UserPage>(`/users?page=${page}&pageSize=${pageSize}`),
+  list: (page = 1, pageSize = 20, filters: UserFilters = {}) => request<UserPage>(`/users${query(page, pageSize, filters)}`),
   permissions: () => request<{ scopes: { value: string; label: string; fixed?: boolean }[] }>("/users/permissions"),
   shareTargets: (page = 1, pageSize = 100) => request<Page<Pick<SessionUser, "id" | "username" | "displayName">>>(`/users/share-targets${query(page, pageSize)}`),
   create: (body: Pick<SessionUser, "username" | "displayName" | "scopes" | "enabled" | "role" | "permissionsExpiresOn"> & { password: string }) => request<SessionUser>("/users", { method: "POST", body: JSON.stringify(body) }),
@@ -123,6 +140,7 @@ export const usersApi = {
     if (targetUserId) params.set("targetUserId", targetUserId);
     return request<void>(`/users/${encodeURIComponent(id)}?${params}`, { method: "DELETE" });
   },
+  batch: (body: { action: "RESET_PASSWORD"; items: { id: string; version: number }[]; password: string } | { action: "UPDATE_STATUS"; items: { id: string; version: number }[]; enabled: boolean } | { action: "UPDATE_PERMISSIONS"; items: { id: string; version: number }[]; scopes: string[]; permissionsExpiresOn: string | null }) => request<{ items: BatchUserResult[] }>("/users/batch", { method: "POST", body: JSON.stringify(body) }),
 };
 export const ipPolicyApi = { get: () => request<IpPolicy>("/admin/ip-policy"), update: (body: IpPolicy) => request<IpPolicy>("/admin/ip-policy", { method: "PATCH", body: JSON.stringify(body) }) };
 const query = (
@@ -177,6 +195,12 @@ function pick(source: object, fields: string[]) {
   );
 }
 export const api = {
+  /** 任务与模板编辑器按当前输入查询启用的全局常用命令，供用户选择或继续自定义。 */
+  commonCommands: (queryText: string, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ page: "1", pageSize: "20" });
+    if (queryText.trim()) params.set("query", queryText.trim());
+    return request<Page<CommonCommandSuggestion>>(`/common-commands?${params}`, { signal });
+  },
   /** 资源看板只接受受限自然日与窗口长度，后端按当前用户读取权限过滤汇总。 */
   dashboard: (days: 7 | 14 | 30, date: string) => request<DashboardSnapshot>(
     `/dashboard?${new URLSearchParams({ days: String(days), date })}`,
@@ -258,8 +282,8 @@ export const api = {
   coredumpMonitor: (resourceId: string) => request<CoredumpMonitorStatus>(
     `/resources/${encodeURIComponent(resourceId)}/coredump-monitor`,
   ),
-  createCoredumpExport: (fileIds: string[]) => request<CoredumpExport>("/coredump-exports", {
-    method: "POST", headers: { "Idempotency-Key": idempotencyKey() }, body: JSON.stringify({ fileIds }),
+  createCoredumpExport: (fileIds: string[], allowPartial = false) => request<CoredumpExport>("/coredump-exports", {
+    method: "POST", headers: { "Idempotency-Key": idempotencyKey() }, body: JSON.stringify({ fileIds, allowPartial }),
   }),
   coredumpExport: (id: string) => request<CoredumpExport>(`/coredump-exports/${encodeURIComponent(id)}`),
   cancelCoredumpExport: (id: string) => request<void>(`/coredump-exports/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -378,6 +402,8 @@ export const api = {
     request<Page<Node>>(`/nodes${query(page, pageSize)}`),
   nodeHistory: (id: string, range: { days: number } | { start: string; end: string } = { days: 7 }, signal?: AbortSignal) =>
     request<NodeHistoryResponse>(`/nodes/${encodeURIComponent(id)}/history?${new URLSearchParams("days" in range ? { days: String(range.days) } : range)}`, { signal }),
+  nodeHistoryDates: (id: string, month: string, signal?: AbortSignal) =>
+    request<NodeHistoryDates>(`/nodes/${encodeURIComponent(id)}/history-dates?${new URLSearchParams({ month })}`, { signal }),
   download: (taskId: string, hourIds: string[], allowPartial: boolean) =>
     request<{ id: string }>("/downloads", {
       method: "POST",
@@ -391,6 +417,8 @@ export const api = {
       filename?: string;
       progress?: number;
       error?: string;
+      partialExport?: boolean;
+      unavailableSources?: import("./types").UnavailableSource[];
       /** 单作业详情保留完整分卷数组，供列表摘要按需展开。 */
       artifactLogSegments?: DownloadHistoryItem["artifactLogSegments"];
       artifactLogSegmentCount?: number;

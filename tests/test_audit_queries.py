@@ -159,6 +159,61 @@ def test_audit_events_filter_by_chinese_summary_and_action_compatibility(client)
     assert [item["id"] for item in legacy.json()["items"]] == ["unknown"]
 
 
+def test_audit_events_filter_by_displayed_object_deleted_entity_and_literal_snapshot(client):
+    """对象筛选涵盖软删目录、关联任务和审计行保存的历史展示快照。"""
+    repo = client.app.state.repo
+    stamp = datetime(2026, 9, 8, 8, tzinfo=UTC)
+    client.portal.call(repo.db.resources.insert_one, {
+        "id": "deleted-resource", "name": "历史东门摄像机", "ip": "192.0.2.211", "deletedAt": stamp,
+    })
+    client.portal.call(repo.db.tasks.insert_one, {
+        "id": "deleted-task", "name": "历史东门采集", "resourceId": "deleted-resource", "ip": "192.0.2.211",
+        "deletedAt": stamp,
+    })
+    client.portal.call(repo.db.audit.insert_many, [
+        {"id": "resource", "actor": "operator", "action": "delete_resource", "targetId": "deleted-resource", "createdAt": stamp},
+        {"id": "task", "actor": "operator", "action": "control:PAUSED", "targetId": "deleted-task", "createdAt": stamp - timedelta(seconds=1)},
+        {"id": "snapshot", "actor": "operator", "action": "edit_task", "targetId": "gone-forever",
+         "targetName": "历史快照设备.*", "deviceIp": "198.51.100.211", "createdAt": stamp - timedelta(seconds=2)},
+        {"id": "other", "actor": "operator", "action": "edit_task", "targetId": "other", "targetName": "历史快照设备-A",
+         "createdAt": stamp - timedelta(seconds=3)},
+    ])
+
+    by_name = client.get("/api/v1/audit-events", params={"object": "历史东门摄像机"})
+    by_ip = client.get("/api/v1/audit-events", params={"object": "192.0.2.211"})
+    literal = client.get("/api/v1/audit-events", params={"object": ".*"})
+
+    assert by_name.status_code == by_ip.status_code == literal.status_code == 200
+    assert {item["id"] for item in by_name.json()["items"]} == {"resource", "task"}
+    assert {item["id"] for item in by_ip.json()["items"]} == {"resource", "task"}
+    assert [item["id"] for item in literal.json()["items"]] == ["snapshot"]
+
+
+def test_audit_object_filter_combines_summary_actor_time_and_cursor(client):
+    """对象条件必须同其它筛选共同进入游标哈希，续页不会混入相邻对象。"""
+    repo = client.app.state.repo
+    stamp = datetime(2026, 9, 8, 8, tzinfo=UTC)
+    client.portal.call(repo.db.resources.insert_one, {"id": "resource-a", "name": "游标对象", "ip": "192.0.2.212"})
+    client.portal.call(repo.db.users.insert_one, {"id": "cursor-user", "displayName": "游标操作者", "deletedAt": stamp})
+    client.portal.call(repo.db.audit.insert_many, [
+        {"id": "matched-new", "actor": "cursor-user", "action": "control:PAUSED", "targetId": "resource-a", "createdAt": stamp},
+        {"id": "matched-old", "actor": "cursor-user", "action": "control:PAUSED", "targetId": "resource-a", "createdAt": stamp - timedelta(seconds=1)},
+        {"id": "wrong-actor", "actor": "other", "action": "control:PAUSED", "targetId": "resource-a", "createdAt": stamp - timedelta(seconds=2)},
+        {"id": "wrong-summary", "actor": "cursor-user", "action": "edit_task", "targetId": "resource-a", "createdAt": stamp - timedelta(seconds=3)},
+    ])
+    params = {"object": "游标对象", "actorOrIp": "游标操作者", "summary": "暂停任务", "pageSize": 1,
+              "start": "2026-09-08T00:00:00+00:00", "end": "2026-09-09T00:00:00+00:00", "cursor": ""}
+    first = client.get("/api/v1/audit-events", params=params)
+
+    assert first.status_code == 200, first.text
+    assert [item["id"] for item in first.json()["items"]] == ["matched-new"]
+    second = client.get("/api/v1/audit-events", params={**params, "cursor": first.json()["nextCursor"]})
+    assert second.status_code == 200, second.text
+    assert [item["id"] for item in second.json()["items"]] == ["matched-old"]
+    rejected = client.get("/api/v1/audit-events", params={**params, "object": "其他对象", "cursor": first.json()["nextCursor"]})
+    assert rejected.status_code == 422
+
+
 @pytest.mark.usefixtures("awaitable_mongomock_event_aggregate")
 def test_login_failed_audit_derives_failed_error_and_supports_filters(client):
     """认证失败审计必须展示为失败错误，并与 Mongo 派生筛选保持一致。"""

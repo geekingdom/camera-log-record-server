@@ -97,3 +97,37 @@ class PasswordChange(Input):
 class PasswordReset(Input):
     version: int = Field(ge=1, description='当前配置版本号，用于乐观锁并发修改校验。')
     password: str = Field(min_length=8, max_length=128, description='管理员为目标平台账号设置的新密码；成功后该用户必须修改密码，已有会话失效。')
+
+
+class BatchUserTarget(Input):
+    """批量操作的一项乐观锁目标，服务端仍逐项重新鉴权。"""
+
+    id: str = Field(min_length=1, max_length=128, description='要操作的平台用户 ID。')
+    version: int = Field(ge=1, description='该用户当前配置版本号；不匹配时仅此项失败。')
+
+
+class BatchUserMutation(PermissionExpiry):
+    """批量账户操作只接收一个明确动作，避免不相关配置被隐式覆盖。"""
+
+    action: Literal['RESET_PASSWORD', 'UPDATE_STATUS', 'UPDATE_PERMISSIONS'] = Field(description='批量动作：RESET_PASSWORD 重置密码，UPDATE_STATUS 修改登录状态，UPDATE_PERMISSIONS 统一额外权限和有效期。')
+    items: list[BatchUserTarget] = Field(min_length=1, max_length=100, description='最多 100 个带版本号的账户目标；每项独立返回结果。')
+    password: str | None = Field(default=None, min_length=8, max_length=128, description='RESET_PASSWORD 使用的新平台密码；仅请求处理期间使用，响应绝不返回。')
+    enabled: bool | None = Field(default=None, description='UPDATE_STATUS 设定的登录状态；false 会使会话和服务令牌在下一次校验时失效。')
+    scopes: list[str] | None = Field(default=None, max_length=32, description='UPDATE_PERMISSIONS 统一授予的额外权限列表；固定基础权限不在此列表中。')
+
+    @model_validator(mode='after')
+    def validate_action_payload(self):
+        """拒绝动作无关字段，防止客户端把批量请求误作为全量覆盖。"""
+        if len({item.id for item in self.items}) != len(self.items):
+            raise ValueError('批量目标不能重复')
+        if self.action == 'RESET_PASSWORD' and self.password is None:
+            raise ValueError('批量重置密码必须提供 password')
+        if self.action == 'UPDATE_STATUS' and self.enabled is None:
+            raise ValueError('批量修改状态必须提供 enabled')
+        if self.action == 'UPDATE_PERMISSIONS' and self.scopes is None:
+            raise ValueError('批量修改权限必须提供 scopes')
+        if self.scopes is not None:
+            if set(self.scopes) - PERMISSIONS.keys():
+                raise ValueError('权限包含不支持的项目')
+            self.scopes = list(dict.fromkeys(self.scopes))
+        return self

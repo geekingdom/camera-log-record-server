@@ -23,6 +23,7 @@ async function json(route, body, status = 200) {
 }
 
 await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request();
   const path = new URL(request.url()).pathname;
   if (request.method() === "GET" && path === "/api/v1/auth/me") {

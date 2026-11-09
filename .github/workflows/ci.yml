@@ -82,6 +82,12 @@ jobs:
         run: python scripts/verify_optimization_bounds.py --mongo-uri "$MONGO_URI"
       - name: 验证节点七天历史真实HTTP合同与索引
         run: python scripts/verify_node_history_mongo.py --uri "$MONGO_URI"
+      - name: 验证资源到期删除与节点历史分批清理
+        run: python scripts/verify_nov09_management_mongo.py --mongo-uri "${MONGO_URI}&directConnection=true"
+      - name: 验证公告摘要索引与首次已知记录
+        run: python scripts/verify_announcements_mongo.py --mongo-uri "${MONGO_URI}&directConnection=true"
+      - name: 验证导出队列协调竞争与旧索引升级
+        run: python scripts/verify_export_coordination.py
       - name: 验证大目录小时分页只读取当前页实体
         run: python scripts/verify_log_hours_paging.py --uri "$MONGO_URI" --database verify_hour_paging
       - name: 回收临时数据库容器

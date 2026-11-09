@@ -1,7 +1,7 @@
 """管理员节点历史查询接口及运行时响应模型。"""
 
 import inspect
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Query
@@ -51,9 +51,51 @@ class NodeHistoryResponse(BaseModel):
     points: list[NodeHistoryPoint] = Field(description="实际存在的历史桶，缺失桶不补造离线或零值。")
 
 
+class NodeHistoryDates(BaseModel):
+    """节点历史日历仅公开有样本的日期，不传输指标正文。"""
+
+    days: list[str] = Field(description="指定上海自然月内至少有一个最近七天真实节点历史桶的日期，格式 YYYY-MM-DD，按升序去重；无样本返回空列表。")
+
+
+def _month_bounds(month: str) -> tuple[datetime, datetime]:
+    """把上海自然月转换为 UTC 半开区间，日历跨时区不会错标当天。"""
+    try:
+        start = datetime.strptime(month, "%Y-%m").replace(tzinfo=SHANGHAI)
+        end = start.replace(year=start.year + (start.month == 12), month=1 if start.month == 12 else start.month + 1)
+    except (OverflowError, ValueError) as error:
+        raise HTTPException(422, "month必须是有效的 YYYY-MM 月份") from error
+    return start.astimezone(UTC), end.astimezone(UTC)
+
+
 def install_node_history_routes(app) -> None:
     """挂载管理员只读历史接口，限制最长七天和最大返回点数。"""
     User = Annotated[dict, Depends(actor)]
+
+    @app.get("/api/v1/nodes/{node_id}/history-dates", response_model=NodeHistoryDates,
+             description="管理员查询指定上海自然月内有最近七天节点运维历史的日期，用于日历标记。")
+    async def node_history_dates(
+        node_id: Annotated[str, ApiPath(description="要查询运维历史日期的 Worker 稳定节点标识。")],
+        user: User,
+        month: Annotated[str, Query(pattern=r"^\d{4}-\d{2}$", description="上海时区月份，格式 YYYY-MM。")],
+    ):
+        """只读取可见七天窗口内的日期，TTL 或低频物理清理的残留不能显示为可用历史。"""
+        authorize(user, "admin")
+        repo = app.state.repo
+        if await repo.db.nodes.find_one({"id": node_id}) is None:
+            raise HTTPException(404, "节点不存在")
+        lower, upper = _month_bounds(month)
+        current = utc_instant(now())
+        lower = max(lower, current - timedelta(days=7))
+        if lower >= upper:
+            return {"days": []}
+        cursor = repo.db.node_runtime_history.aggregate([
+            {"$match": {"nodeId": node_id, "bucket": {"$gte": lower, "$lt": upper}}},
+            {"$group": {"_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$bucket", "timezone": "Asia/Shanghai"}}}},
+            {"$sort": {"_id": 1}}, {"$project": {"_id": 0, "day": "$_id"}},
+        ])
+        if inspect.isawaitable(cursor):
+            cursor = await cursor
+        return {"days": [row["day"] async for row in cursor]}
 
     @app.get("/api/v1/nodes/{node_id}/history", response_model=NodeHistoryResponse,
              description="管理员查询节点近七天运维趋势。days 为 1 至 7，固定按一分钟真实桶返回；最多 10080 点。缺失分钟保持稀疏，不补离线或零值。")

@@ -105,6 +105,8 @@ async def test_self_fenced_task_returns_to_original_node_only_after_stable_healt
     waiting = await repo.db.tasks.find_one({"id": task["id"]})
     assert waiting["nodeId"] is None
     assert waiting.get("failoverOriginalHealthySince") is not None
+    assert waiting["status"] == "PENDING"
+    assert waiting["error"] == "故障转移已确认旧连接关闭，暂未找到可接收任务的健康节点，将自动重试"
     assert await claim_task(repo, waiting, "old-node") is None
 
     await repo.db.tasks.update_one(

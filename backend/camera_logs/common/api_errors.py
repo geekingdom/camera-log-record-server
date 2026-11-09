@@ -3,9 +3,10 @@
 from collections.abc import Mapping
 from typing import Any
 
+from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
-from camera_logs.common.api_contracts.response_schema import error_schema
+from camera_logs.common.api_contracts.response_schema import error_schema, unavailable_sources_error_schema
 from camera_logs.common.response_models import response_model_from_schema
 
 
@@ -28,3 +29,18 @@ def api_error_response_for_schema(status_code: int, code: str, message: str, req
     content = response_model_from_schema("ApiError", schema).model_validate({"error": error})
     return JSONResponse(status_code=status_code, headers=headers,
                         content=content.model_dump(mode="json", exclude_unset=True))
+
+
+class UnavailableSourcesError(HTTPException):
+    """只允许经过字段白名单的下载来源明细通过全局异常处理器。"""
+
+    def __init__(self, message: str, unavailable: list[dict[str, Any]]) -> None:
+        super().__init__(409, message)
+        self.unavailable = unavailable
+
+
+def unavailable_sources_response(error: UnavailableSourcesError, request_id: str | None):
+    """使用专用响应模型生成预检错误，拒绝任意 HTTPException 的附带对象。"""
+    return api_error_response_for_schema(409, "UNAVAILABLE_SOURCES", error.detail, request_id,
+                                         unavailable_sources_error_schema(), details={"unavailable": error.unavailable},
+                                         headers=error.headers)

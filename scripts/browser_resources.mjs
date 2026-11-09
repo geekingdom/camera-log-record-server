@@ -30,6 +30,7 @@ async function json(route, body, status = 200) {
   await route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
 }
 await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request(); const url = new URL(request.url()); const path = url.pathname; const method = request.method();
   const payload = request.postDataJSON?.() ?? {};
   if (method === "GET" && path === "/api/v1/auth/me") return json(route, { user: {
@@ -40,6 +41,7 @@ await context.route("**/api/v1/**", async route => {
   if (method === "GET" && path === "/api/v1/resources") return json(route, { items: resources, total: resources.length, page: 1, pageSize: 20 });
   if (method === "GET" && path === "/api/v1/tasks") return json(route, { items: taskRows, total: taskRows.length, page: 1, pageSize: 20 });
   if (method === "GET" && path === "/api/v1/users/share-targets") return json(route, { items: [], total: 0, page: 1, pageSize: 100 });
+  if (method === "POST" && path === "/api/v1/resources/network-fixture/credential") return json(route, { username: "http-user", password: "http-password" });
   if (method === "GET" && path === "/api/v1/command-templates") return json(route, { items: [], total: 0, page: 1, pageSize: 20 });
   if (method === "GET" && path === "/api/v1/nodes") return json(route, { items: [], total: 0, page: 1, pageSize: 20 });
   if (method === "POST" && path === "/api/v1/resources/authenticate") {
@@ -172,6 +174,9 @@ try {
   await page.getByRole("heading", { name: "网络设备 B · 采集任务", exact: true }).waitFor();
   await page.getByRole("button", { name: "新建任务", exact: true }).click();
   await page.getByLabel("任务名称", { exact: true }).fill("资源绑定 SSH 任务");
+  // 任务模块新建不再继承资源页筛选，需显式选择且允许切换。
+  await page.locator(".el-form-item").filter({ hasText: "设备资源" }).locator(".el-select").first().click();
+  await page.getByRole("option", { name: /网络设备 B/ }).last().click();
   await page.getByLabel("用户名", { exact: true }).fill("ssh-user");
   await page.getByLabel("密码", { exact: true }).fill("ssh-password");
   await assertTaskRemarkFollowsPassword();
@@ -196,9 +201,7 @@ try {
   await page.getByRole("button", { name: "关闭", exact: true }).click();
   await page.getByRole("tab", { name: "设备资源", exact: true }).click();
   const serialRow = page.getByRole("row").filter({ hasText: "串口服务器 A" });
-  await serialRow.getByRole("button", { name: "查看任务", exact: true }).click();
-  await page.getByRole("heading", { name: "串口服务器 A · 采集任务", exact: true }).waitFor();
-  await page.getByRole("button", { name: "新建任务", exact: true }).click();
+  await serialRow.getByRole("button", { name: "新建采集任务", exact: true }).click();
   await page.getByLabel("任务名称", { exact: true }).fill("串口资源任务");
   assert.equal(await page.getByLabel("串口服务器 IP", { exact: true }).inputValue(), "192.0.2.40");
   assert.equal(await page.getByLabel("串口服务器 IP", { exact: true }).evaluate(input => input.hasAttribute("disabled")), true);

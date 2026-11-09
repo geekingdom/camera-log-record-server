@@ -96,6 +96,13 @@ JOB = obj("异步下载或检索作业公开投影。", {
     "artifactLogSegments": array("实际写入下载制品的离散日志分卷及各自接收时间；未成功生成制品或旧作业时为空或省略，不能把数组首尾解释为连续覆盖范围。", ARTIFACT_LOG_SEGMENT, nullable=True),
     "outputLockProtocol": field("integer", "输出制品写入与清理锁协议版本；Worker 已领取输出时出现，旧作业可省略。"),
     "missing": array("成功的部分下载中未能读取的冻结文件标识；非部分下载或尚未完成时省略。", field("string", "未能读取的文件标识。")),
+    "partialExport": field("boolean", "SUCCEEDED 时是否仅包含可读取的部分日志来源。", nullable=True),
+    "unavailableSources": array("预检或执行期不可用的日志来源；不含路径、节点地址或凭据。", obj("不可用日志来源。", {
+        "nodeId": field("string", "Worker 标识；未知小时为 null。", nullable=True),
+        "hour": field("string", "受影响小时；无法归属时为 null。", nullable=True),
+        "fileId": field("string", "公开日志文件标识；未知小时为 null。", nullable=True),
+        "reason": field("string", "安全失败原因码。"), "message": field("string", "已脱敏说明。"),
+    }, ("nodeId", "hour", "fileId", "reason", "message")), nullable=True),
     "error": field("string", "失败或取消错误码。", nullable=True), "errorMessage": field("string", "失败说明。", nullable=True),
 }, ("id", "kind", "status", "taskId"))
 
@@ -110,6 +117,12 @@ DOWNLOAD_HISTORY = obj("下载历史行，不含冻结文件目录。", {
     "artifactCreatedAt": field("string", "产物创建时间。", nullable=True), "artifactRetentionDays": field("integer", "产物保留天数。", nullable=True),
     "filename": field("string", "产物文件名。", nullable=True), "bytes": field("integer", "产物字节数。", nullable=True),
     "progress": field("integer", "执行进度。"), "error": field("string", "失败或取消错误码。", nullable=True),
+    "partialExport": field("boolean", "制品是否仅包含可读取的部分日志来源。", nullable=True),
+    "unavailableSources": array("执行期排除的安全日志来源。", obj("不可用日志来源。", {
+        "nodeId": field("string", "Worker 标识。", nullable=True), "hour": field("string", "受影响小时。", nullable=True),
+        "fileId": field("string", "公开日志文件标识。", nullable=True), "reason": field("string", "安全失败原因码。"),
+        "message": field("string", "已脱敏说明。"),
+    }, ("nodeId", "hour", "fileId", "reason", "message")), nullable=True),
     "artifactLogSegmentCount": field("integer", "实际写入下载制品的日志分卷总数；旧作业没有此快照时省略。", minimum=0),
     "artifactLogSegments": array("实际写入制品的前8个日志分卷预览；总数由artifactLogSegmentCount给出，完整数组通过GET /api/v1/downloads/{id}按需读取。每项独立时间不能合并解释为连续覆盖；旧作业或尚未成功时为null或省略。", ARTIFACT_LOG_SEGMENT, nullable=True),
     "downloadAvailable": field("boolean", "产物当前是否可下载。"),

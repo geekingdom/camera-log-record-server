@@ -15,6 +15,8 @@ def client_fixture(tmp_path):
 def test_log_hour_hides_deployment_recovery_marker(client):
     """部署预备期间的路径和令牌只能供 Worker 收尾，不能进入 files[]。"""
     repo = client.app.state.repo
+    client.portal.call(repo.db.nodes.insert_one, {"id": "test", "heartbeat": datetime.now(UTC),
+        "accepting": False, "storageAdmission": {"downloadBlocked": False}})
     stamp = datetime(2026, 10, 21, tzinfo=UTC)
     task = {
         "id": "runtime-contract-log", "name": "运行态合同日志", "ip": "127.0.0.1",

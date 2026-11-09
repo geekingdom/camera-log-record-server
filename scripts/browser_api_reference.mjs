@@ -31,6 +31,7 @@ try {
       });
     });
     await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
       const path = new URL(route.request().url()).pathname;
       if (path === "/api/v1/auth/me") {
         await route.fulfill({ contentType: "application/json", body: JSON.stringify({

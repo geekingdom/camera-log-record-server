@@ -83,6 +83,7 @@ try {
       window.__terminalExecuted = false;
     }, token);
     await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
       const request = route.request(), path = new URL(request.url()).pathname;
       if (path === "/api/v1/auth/me") return json(route, { user: { id: admin ? "terminal-user" : "viewer", username: "fixture", displayName: "终端验收", isAdmin: admin, enabled: true, mustChangePassword: false, scopes: admin ? ["*"] : ["logs:read"] } });
       if (request.method() === "GET" && path === "/api/v1/tasks") return json(route, pageOf([task, otherTask]));
@@ -245,6 +246,7 @@ try {
   admin = false;
   await context.addInitScript(currentToken => sessionStorage.setItem("camera-log-record-token", currentToken), token);
   await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
     const request = route.request(), path = new URL(request.url()).pathname;
     if (path === "/api/v1/auth/me") return json(route, { user: { id: "viewer", username: "viewer", displayName: "只读验收", scopes: ["logs:read", "tasks:read"], isAdmin: false, mustChangePassword: false } });
     if (request.method() === "GET" && path === "/api/v1/tasks") return json(route, pageOf([task]));

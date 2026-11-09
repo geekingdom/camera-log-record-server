@@ -31,6 +31,7 @@ const browser = await chromium.launch({ headless: true, channel: "chrome" });
 const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
 await context.addInitScript(() => sessionStorage.setItem("camera-log-record-token", "synthetic-ui-token"));
 await context.route("**/api/v1/**", async (route) => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request();
   const url = new URL(request.url());
   if (request.method() !== "GET") throw new Error(`不应发出写请求：${request.method()} ${url.pathname}`);

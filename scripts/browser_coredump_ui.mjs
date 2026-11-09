@@ -22,7 +22,7 @@ const files = {
     receivedAt: "2026-09-10T02:00:00+00:00", status: "FROZEN", version: 1 }],
 };
 let exportNumber = 0;
-const calls = { list: [], cancel: [], content: [] };
+const calls = { list: [], cancel: [], content: [], export: [] };
 const cancelledExports = new Set();
 let exportThreeStarted, releaseExportThree;
 const exportThreePending = new Promise(resolve => { exportThreeStarted = resolve; });
@@ -59,6 +59,7 @@ async function waitForStableStatusTags(drawer, expected) {
   throw new Error(`coredump 状态标签未稳定渲染：${JSON.stringify({ first, second })}`);
 }
 await page.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request(), url = new URL(request.url()), { pathname, searchParams } = url;
   if (pathname === "/api/v1/auth/me") return json(route, { user: { id: "reviewer", username: "reviewer", displayName: "验收用户", isAdmin: false,
     enabled: true, mustChangePassword: false, scopes: ["tasks:read", "resources:write", "resources:create", "logs:read", "logs:download"] } });
@@ -70,6 +71,7 @@ await page.route("**/api/v1/**", async route => {
   }
   if (pathname === "/api/v1/coredump-exports" && request.method() === "POST") {
     exportNumber += 1;
+    calls.export.push(request.postDataJSON());
     return json(route, { id: `export-${exportNumber}`, status: "QUEUED", kind: "COREDUMP_EXPORT" }, 202);
   }
   if (pathname.includes("/content")) {
@@ -88,6 +90,8 @@ await page.route("**/api/v1/**", async route => {
       exportThreeStarted(); await exportThreeRelease;
       return json(route, { id, status: "SUCCEEDED", filename: "late.zip", bytes: 1 });
     }
+    if (id === "export-4") return json(route, { id, status: "FAILED", error: "ConnectError", unavailableSources: [{ nodeId: "node-b", fileId: "core-frozen", reason: "NODE_UNAVAILABLE", message: "Coredump 节点当前不可用。" }] });
+    if (id === "export-6") return json(route, { id, status: "FAILED", error: "ConnectError", unavailableSources: [{ nodeId: "node-b", fileId: "core-b", reason: "NODE_UNAVAILABLE", message: "Coredump 节点当前不可用。" }] });
     return json(route, { id, status: "SUCCEEDED", filename: "coredumps.zip", bytes: 8192 });
   }
   return json(route, {});
@@ -169,5 +173,26 @@ releaseExportThree();
 await page.waitForTimeout(500);
 if (downloads.length !== downloadsBeforeSwitch) throw new Error(`切换资源后旧导出仍触发原生下载：${downloads.join(", ")}`);
 if (!calls.list.some(call => call.resourceId === "camera-b")) throw new Error("切换资源未读取新 coredump 目录");
+// 执行期节点不可达时，先显示来源明细；只有再次明确确认才用 allowPartial 重建一次。
+const secondDrawer = page.getByRole("dialog", { name: /验收网络设备 B.*Coredump 文件/ });
+await secondDrawer.getByRole("row").filter({ hasText: "core-b.bin" }).locator(".el-checkbox").first().click();
+const partialDownload = page.waitForEvent("download", { timeout: 15_000 });
+await secondDrawer.getByRole("button", { name: "导出所选", exact: true }).click();
+await page.getByRole("dialog", { name: "确认导出 coredump", exact: true }).getByRole("button", { name: "确认", exact: true }).click();
+const partialConfirm = page.getByRole("dialog", { name: "执行期发现不可用 Coredump", exact: true });
+await partialConfirm.waitFor();
+await partialConfirm.getByRole("button", { name: "确认", exact: true }).click();
+const partialDownloaded = await partialDownload;
+if (!partialDownloaded.url().includes("/api/v1/coredump-exports/export-5/content") || calls.export.at(-2)?.allowPartial || !calls.export.at(-1)?.allowPartial) {
+  throw new Error(`执行期部分导出未经过一次显式确认：${JSON.stringify(calls.export)}`);
+}
+// 用户在执行期失败明细中选择取消，不能创建 allowPartial 重试。
+await secondDrawer.getByRole("button", { name: "导出所选", exact: true }).click();
+await page.getByRole("dialog", { name: "确认导出 coredump", exact: true }).getByRole("button", { name: "确认", exact: true }).click();
+const cancelPartial = page.getByRole("dialog", { name: "执行期发现不可用 Coredump", exact: true });
+await cancelPartial.waitFor();
+await cancelPartial.getByRole("button", { name: "取消", exact: true }).click();
+await page.waitForTimeout(150);
+if (calls.export.length !== 6 || calls.export.at(-1)?.allowPartial) throw new Error(`取消执行期部分导出仍发生重试：${JSON.stringify(calls.export)}`);
 await browser.close();
 console.log(`coredump UI 验收通过，截图：${screenshots}/coredump-desktop.png 与 ${screenshots}/coredump-mobile.png`);

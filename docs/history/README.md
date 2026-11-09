@@ -1,5 +1,14 @@
 # 历史记录入口
 
+- [2026-11-09 全部需求逐项验收](2026-11-09-requirements-acceptance.md)：23项需求、最终回归及现场边界。
+- [2026-11-09 核心采集验证](2026-11-09-core-validation.md)：真实Worker、WebSocket、下载、故障转移和SIGTERM收尾。
+- [2026-11-09 导出协调与索引升级](2026-11-09-export-coordination.md)：旧索引兼容、有界队列和CAS审计。
+- [2026-11-09 多节点异常复核](2026-11-09-multiworker-resilience-audit.md)：连接围栏、候选不足和NFS现场边界。
+- [2026-11-09 管理真实Mongo验证](2026-11-09-management-mongo-validation.md)：资源到期、每日清理租约及Explain。
+- [2026-11-09 公告图片设计](2026-11-09-announcement-images-design.md)：1MiB独立存储、引用鉴权和未绑定TTL。
+
+- [2026-11-09 公告模块验收](2026-11-09-announcements.md)：公告摘要、已知状态、Markdown/Mermaid安全、浏览器和真实Mongo边界。
+
 - [2026-10-29 下载记录、账户角色和权限有效期](2026-10-29-roles-expiry-download-history.md)：三级角色、原基础权限加手工命令、权限截止日与本人编辑删除例外及API合同。
 - [2026-10-29 账户角色真实事务](2026-10-29-account-role-transactions.md)：管理员降级竞争、审计回滚及手工命令幂等。
 

@@ -47,6 +47,7 @@ try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   await context.addInitScript(() => sessionStorage.setItem("camera-log-record-token", "node-dashboard"));
   await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
     const request = route.request();
     const path = new URL(request.url()).pathname;
     const json = body => route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });

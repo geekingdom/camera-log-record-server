@@ -24,6 +24,9 @@ import { visibleWorkspaceNavigation } from "./workspaceNavigation";
 
 const loadTaskOverview = () => import("../features/tasks/TaskOverview.vue");
 const loadTaskList = () => import("../features/tasks/TaskList.vue");
+const loadAnnouncementCenter = () => import("../features/announcements/AnnouncementCenter.vue");
+const announcementsOpen = ref(false);
+const lockTaskResource = ref(false);
 const loadTaskEditor = () => import("../features/tasks/TaskEditor.vue");
 const loadTemplateList = () => import("../features/templates/TemplateList.vue");
 const loadTemplateEditor = () => import("../features/templates/TemplateEditor.vue");
@@ -170,6 +173,8 @@ async function refresh(quiet = false) {
   }
 }
 function createTask(resource?: Resource) {
+  lockTaskResource.value = Boolean(resource);
+  selectedResource.value = resource;
   if (!hasScope("tasks:create")) return;
   if (resource) {
     if (resource.deletedAt) return;
@@ -292,6 +297,7 @@ onBeforeUnmount(() => {
         :sidebar-collapsed="sidebarCollapsed"
         :display-name="user?.displayName"
         :last-updated="lastUpdated"
+        @open-announcements="announcementsOpen = true"
         @navigate="navigate"
         @toggle-sidebar="toggleSidebar"
         @open-password="passwordOpen = true"
@@ -508,6 +514,9 @@ onBeforeUnmount(() => {
         </footer>
       </AppNavigation>
     </main>
+      <AsyncView v-if="authenticated && user" :loader="loadAnnouncementCenter"
+        :component-props="{ modelValue: announcementsOpen, userId: user.id, admin: user.isAdmin, ready: !user.mustChangePassword }"
+        :listeners="{ 'update:modelValue': (value: boolean) => (announcementsOpen = value) }" />
     <AsyncView
       v-if="taskEditorOpen"
       overlay
@@ -517,6 +526,7 @@ onBeforeUnmount(() => {
         task: selectedTask,
         initialWorkspace: selectedWorkspace,
         initialResource: selectedResource,
+        lockInitialResource: lockTaskResource,
         templates,
         canEdit: !selectedTask || owns(selectedTask),
         permissionsExpired: user?.permissionsExpired,

@@ -21,6 +21,7 @@ try {
     const context = await browser.newContext({ viewport: { width, height: 900 } });
     const taskQueries = [];
     await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
       const url = new URL(route.request().url());
       const path = url.pathname;
       let body = pageOf([]);

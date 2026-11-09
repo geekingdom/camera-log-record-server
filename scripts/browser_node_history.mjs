@@ -1,4 +1,4 @@
-// 节点近七天历史弹窗验收：完全 mock 平台 API，覆盖桌面/移动、空历史和关闭后的迟到响应。
+// 节点历史弹窗验收：完全 mock 平台 API，覆盖时间范围、日历、桌面/移动、空历史和关闭后的迟到响应。
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 
@@ -8,6 +8,7 @@ const baseUrl = process.env.BASE_URL || process.env.BROWSER_BASE_URL || "http://
 const screenshots = process.env.BROWSER_SCREENSHOTS || "output/playwright";
 const viewportWidths = (process.env.BROWSER_NODE_HISTORY_WIDTHS || "1440,390,320").split(",").map(Number);
 const stamp = new Date().toISOString();
+const historyDay = "2026-11-02";
 const pageOf = items => ({ items, total: items.length, page: 1, pageSize: 100 });
 const nodes = [{ id: "node-trend", name: "趋势节点", url: "http://node.test", heartbeat: stamp, assessedAt: stamp,
   accepting: true, capacity: 20, activeTasks: 3, diskPercent: 42, writeLatencyMs: 12,
@@ -15,8 +16,8 @@ const nodes = [{ id: "node-trend", name: "趋势节点", url: "http://node.test"
   health: { status: "HEALTHY", reasons: [] }, storage: [{ filesystemId: "a", roles: ["log", "archiveScratch"], status: "OK", percent: 42 }], storageAdmission: { collectingBlocked: false, downloadBlocked: false } },
   { id: "node-empty", name: "空历史节点", url: "http://empty.test", heartbeat: stamp, assessedAt: stamp,
     accepting: true, capacity: 4, activeTasks: 0, diskPercent: 10, health: { status: "HEALTHY", reasons: [] } }];
-const historyStart = Date.parse("2026-10-27T00:00:00Z");
-const history = { nodeId: "node-trend", start: "2026-10-27T00:00:00Z", end: "2026-11-03T00:00:00Z", intervalMinutes: 1,
+const historyStart = Date.parse("2026-11-02T00:00:00Z");
+const history = { nodeId: "node-trend", start: "2026-11-02T00:00:00Z", end: "2026-11-09T00:00:00Z", intervalMinutes: 1,
   // 密集七天分钟样本验证 10080 点图表；缺口仍由生产接口返回的真实稀疏桶表达。
   points: Array.from({ length: 7 * 24 * 60 }, (_, index) => ({ bucket: new Date(historyStart + index * 60_000).toISOString(), online: true, health: index % 31 ? "HEALTHY" : "WARNING", accepting: index % 17 !== 0, activeTasks: index % 8, capacity: 20, writeLatencyMs: 11 + index % 9, cpuPercent: 21 + index % 50, memoryPercent: 32 + index % 40, diskPercent: 41 + index % 30, storage: [] })),
 };
@@ -28,10 +29,16 @@ try {
     await context.addInitScript(() => sessionStorage.setItem("camera-log-record-token", "node-history-browser"));
     let delayedHistory = false;
     const historyQueries = [];
+    const historyDateQueries = [];
     await context.route("**/api/v1/**", async route => {
+      if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
       const request = route.request(); const path = new URL(request.url()).pathname;
       const json = body => route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
       if (path === "/api/v1/auth/me") return json({ user: { id: "admin", username: "admin", displayName: "管理员", isAdmin: true, enabled: true, mustChangePassword: false, scopes: ["*"] } });
+      if (path.endsWith("/history-dates")) {
+        historyDateQueries.push(new URL(request.url()).searchParams.get("month"));
+        return json({ days: [historyDay] });
+      }
       if (path === "/api/v1/nodes") return json(pageOf(nodes));
       if (path === "/api/v1/nodes/node-trend/history") {
         historyQueries.push(Object.fromEntries(new URL(request.url()).searchParams));
@@ -48,11 +55,14 @@ try {
     await page.getByRole("tab", { name: "服务节点", exact: true }).click();
     const card = page.locator(".node-card").filter({ hasText: "趋势节点" });
     await card.getByRole("button", { name: "查看详细状态" }).click();
-    await page.getByRole("dialog").getByText("近 7 天运维趋势", { exact: false }).waitFor();
-    const timeRange = page.getByLabel("节点趋势时间范围（北京时间）", { exact: true });
-    await timeRange.first().waitFor();
-    assert.deepEqual(historyQueries[0], { days: "7" }, "默认近七天范围必须由服务端时钟确定");
-    await page.getByText("2026/10/27 08:00:00", { exact: false }).waitFor();
+    await page.getByRole("dialog").getByText("趋势节点 运维趋势", { exact: true }).waitFor();
+    assert.equal(Date.parse(historyQueries[0].end) - Date.parse(historyQueries[0].start), 3600000, "默认近一小时");
+    const [sevenDayRequest] = await Promise.all([
+      page.waitForRequest(request => new URL(request.url()).pathname === "/api/v1/nodes/node-trend/history"),
+      page.locator(".history-range-tools .el-radio-button").filter({ hasText: "近 7 天" }).click(),
+    ]);
+    const sevenDayQuery = Object.fromEntries(new URL(sevenDayRequest.url()).searchParams);
+    assert.equal(Date.parse(sevenDayQuery.end) - Date.parse(sevenDayQuery.start), 168 * 3600000, "近 7 天必须使用对应时间窗口");
     await page.locator(".history-chart-canvas canvas").first().waitFor();
     await page.getByText("空缺表示未采到可信历史", { exact: false }).waitFor();
     const canvas = page.locator(".history-chart-canvas canvas");
@@ -80,7 +90,22 @@ try {
       assert.ok(bounds.scroll <= bounds.width + 1, `${width}px 弹窗内部横向溢出`);
       await page.screenshot({ path: `${screenshots}/node-history-${width}-${group}.png`, animations: "disabled" });
     }
+    for (const [label, duration] of [["近 1 天", 24], ["近 3 天", 72]]) {
+      const [request] = await Promise.all([
+        page.waitForRequest(request => new URL(request.url()).pathname === "/api/v1/nodes/node-trend/history"),
+        page.locator(".history-range-tools .el-radio-button").filter({ hasText: label }).click(),
+      ]);
+      const query = Object.fromEntries(new URL(request.url()).searchParams);
+      assert.equal(Date.parse(query.end) - Date.parse(query.start), duration * 3600000, `${label} 必须使用对应时间窗口`);
+    }
     const selectedCanvasId = await page.locator(".history-chart-canvas").getAttribute("_echarts_instance_");
+    await page.locator(".history-range-tools .el-radio-button").filter({ hasText: "自定义" }).click();
+    const timeRange = page.getByLabel("节点趋势自定义时间范围（北京时间）", { exact: true });
+    await timeRange.first().waitFor();
+    await timeRange.first().click();
+    await page.getByLabel("有节点历史").first().waitFor();
+    assert.equal(await page.getByLabel("有节点历史").count() > 0, true, "日历必须标记有历史数据的日期");
+    assert.ok(historyDateQueries.includes(new Date().toISOString().slice(0, 7)), "打开日历必须请求当前可见月份的日期标记");
     await timeRange.first().fill("2026-11-02 08:00:00");
     await timeRange.nth(1).fill("2026-11-02 08:30:00");
     await timeRange.nth(1).press("Tab");
@@ -91,9 +116,13 @@ try {
     }, selectedCanvasId, { timeout: 5_000 });
     assert.deepEqual(historyQueries.at(-1), { start: "2026-11-02T08:00:00", end: "2026-11-02T08:30:00" }, "北京时间时间框必须发成对 start/end");
     assert.notEqual(await page.locator(".history-chart-canvas").getAttribute("_echarts_instance_"), selectedCanvasId, "改时间后必须创建新图表实例");
-    await page.getByRole("button", { name: "近 7 天", exact: true }).click();
+    const [resetRequest] = await Promise.all([
+      page.waitForRequest(request => new URL(request.url()).pathname === "/api/v1/nodes/node-trend/history"),
+      page.locator(".history-range-tools .el-radio-button").filter({ hasText: "近 1 小时" }).click(),
+    ]);
     await page.locator(".history-chart-canvas canvas").first().waitFor();
-    assert.deepEqual(historyQueries.at(-1), { days: "7" }, "重置必须回到服务端 days=7 边界");
+    const resetQuery = Object.fromEntries(new URL(resetRequest.url()).searchParams);
+    assert.equal(Date.parse(resetQuery.end) - Date.parse(resetQuery.start), 3600000, "快捷范围必须回到近一小时");
     await page.getByRole("button", { name: "关闭" }).click();
     await card.getByRole("button", { name: "查看详细状态" }).click();
     await page.locator(".history-chart-canvas canvas").first().waitFor();
@@ -106,7 +135,7 @@ try {
     assert.equal(await page.getByRole("dialog").count(), 0, "关闭后的迟到响应重新打开了弹窗");
     const empty = page.locator(".node-card").filter({ hasText: "空历史节点" });
     await empty.getByRole("button", { name: "查看详细状态" }).click();
-    await page.getByText("所选近七天没有可信节点历史", { exact: true }).waitFor();
+    await page.getByText("所选时间范围没有可信节点历史", { exact: true }).waitFor();
     assert.equal(await page.locator(".history-chart-canvas").count(), 0, "空历史不应伪造图线");
     await page.getByRole("button", { name: "关闭" }).click();
     const layout = await page.evaluate(() => ({ scrollWidth: document.documentElement.scrollWidth, width: window.innerWidth }));

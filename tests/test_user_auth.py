@@ -242,6 +242,161 @@ def test_rejected_registration_releases_username_but_pending_and_active_claims_c
     assert repeated.status_code == 201
 
 
+def test_login_identifies_matching_pending_or_rejected_registration_without_authenticating(client):
+    """只有最新申请的正确密码才显示审批状态，且绝不签发会话。"""
+    first = client.post("/api/v1/auth/registrations", json={
+        "displayName": "待审批申请人", "username": "reviewed.request", "password": "first-request-password",
+        "confirmPassword": "first-request-password",
+    }, headers=CSRF)
+    assert first.status_code == 201, first.text
+
+    pending = login(client, "reviewed.request", "first-request-password")
+    assert pending.status_code == 401
+    assert pending.json()["error"]["message"] == "账户注册申请待审批，请等待或联系管理员处理！"
+    assert "set-cookie" not in pending.headers
+    assert login(client, "reviewed.request", "incorrect-password").json()["error"]["message"] == "用户名或密码错误，或账号不可用"
+
+    change_initial_password(client)
+    request = client.get("/api/v1/users/registration-requests?status=PENDING").json()["items"][0]
+    rejected = client.post(f"/api/v1/users/registration-requests/{first.json()['id']}/review", json={
+        "version": request["version"], "decision": "REJECT", "reason": "请补充所属部门",
+    }, headers=CSRF)
+    assert rejected.status_code == 200, rejected.text
+    assert client.post("/api/v1/auth/logout", headers=CSRF).status_code == 204
+
+    refused = login(client, "reviewed.request", "first-request-password")
+    assert refused.status_code == 401
+    assert refused.json()["error"]["message"] == "账户注册申请已被拒绝，原因：请补充所属部门。您可重新注册或联系管理员。"
+    assert "set-cookie" not in refused.headers
+
+    # 无密码哈希的旧拒绝记录没有同名软删账户时，沿用既有兼容提示。
+    client.portal.call(client.app.state.repo.db.registration_requests.update_one,
+                       {"id": first.json()["id"]}, {"$set": {"passwordHash": None}})
+    legacy_refused = login(client, "reviewed.request", "incorrect-password")
+    assert legacy_refused.status_code == 401
+    assert legacy_refused.json()["error"]["message"] == "账户注册申请已被拒绝，原因：请补充所属部门。您可重新注册或联系管理员。"
+
+    repeated = client.post("/api/v1/auth/registrations", json={
+        "displayName": "重新申请人", "username": "reviewed.request", "password": "new-request-password",
+        "confirmPassword": "new-request-password",
+    }, headers=CSRF)
+    assert repeated.status_code == 201, repeated.text
+    # 同名重提后只检查最新申请，旧申请密码不能获得其拒绝原因。
+    assert login(client, "reviewed.request", "first-request-password").json()["error"]["message"] == "用户名或密码错误，或账号不可用"
+    latest = login(client, "reviewed.request", "new-request-password")
+    assert latest.status_code == 401
+    assert latest.json()["error"]["message"] == "账户注册申请待审批，请等待或联系管理员处理！"
+
+    # 新一次拒绝的原因也覆盖旧记录，旧密码不能倒查最早拒绝原因。
+    assert login(client, "root.admin", "changed-admin-password").status_code == 200
+    newest_request = client.get("/api/v1/users/registration-requests?status=PENDING").json()["items"][0]
+    newest_rejected = client.post(f"/api/v1/users/registration-requests/{repeated.json()['id']}/review", json={
+        "version": newest_request["version"], "decision": "REJECT", "reason": "最新版材料仍不完整",
+    }, headers=CSRF)
+    assert newest_rejected.status_code == 200, newest_rejected.text
+    assert client.post("/api/v1/auth/logout", headers=CSRF).status_code == 204
+    assert login(client, "reviewed.request", "first-request-password").json()["error"]["message"] == "用户名或密码错误，或账号不可用"
+    newest_refused = login(client, "reviewed.request", "new-request-password")
+    assert newest_refused.status_code == 401
+    assert newest_refused.json()["error"]["message"] == "账户注册申请已被拒绝，原因：最新版材料仍不完整。您可重新注册或联系管理员。"
+
+    # 有效账户永远优先于同名历史申请状态，避免历史记录覆盖当前认证结果。
+    client.headers["Authorization"] = "Bearer test-bootstrap"
+    created = client.post("/api/v1/users", json={
+        "displayName": "现有用户", "username": "active.request", "password": "active-user-password",
+    })
+    del client.headers["Authorization"]
+    assert created.status_code == 201, created.text
+    client.portal.call(client.app.state.repo.db.registration_requests.insert_one, {
+        "id": "historical-active-request", "username": "active.request", "status": "REJECTED",
+        "reason": "历史原因不得覆盖账户", "passwordHash": None, "createdAt": now(),
+    })
+    assert login(client, "active.request", "active-user-password").status_code == 200
+
+
+def test_login_shows_latest_registration_only_after_matching_password_despite_soft_deleted_account(client):
+    """同名软删账户不阻止新申请；只有新申请密码才能看到最新审批状态。"""
+    change_initial_password(client)
+    deleted = create_operator(client, username="deleted-registration")
+    removed = client.delete(f"/api/v1/users/{deleted['id']}?version={deleted['version']}", headers=CSRF)
+    assert removed.status_code == 204, removed.text
+    assert client.post("/api/v1/auth/logout", headers=CSRF).status_code == 204
+
+    submitted = client.post("/api/v1/auth/registrations", json={
+        "displayName": "同名重新申请", "username": "deleted-registration", "password": "pending-registration-password",
+        "confirmPassword": "pending-registration-password",
+    }, headers=CSRF)
+    assert submitted.status_code == 201, submitted.text
+    pending = login(client, "deleted-registration", "pending-registration-password")
+    assert pending.status_code == 401
+    assert pending.json()["error"]["message"] == "账户注册申请待审批，请等待或联系管理员处理！"
+    assert "set-cookie" not in pending.headers
+    for password in ("operator-password", "incorrect-password"):
+        concealed = login(client, "deleted-registration", password)
+        assert concealed.status_code == 401
+        assert concealed.json()["error"]["message"] == "用户名或密码错误，或账号不可用"
+
+    assert login(client, "root.admin", "changed-admin-password").status_code == 200
+    request = client.get("/api/v1/users/registration-requests?status=PENDING").json()["items"][0]
+    rejected = client.post(f"/api/v1/users/registration-requests/{submitted.json()['id']}/review", json={
+        "version": request["version"], "decision": "REJECT", "reason": "重新申请材料不完整",
+    }, headers=CSRF)
+    assert rejected.status_code == 200, rejected.text
+    assert client.post("/api/v1/auth/logout", headers=CSRF).status_code == 204
+
+    refused = login(client, "deleted-registration", "pending-registration-password")
+    assert refused.status_code == 401
+    assert refused.json()["error"]["message"] == "账户注册申请已被拒绝，原因：重新申请材料不完整。您可重新注册或联系管理员。"
+    for password in ("operator-password", "incorrect-password"):
+        concealed = login(client, "deleted-registration", password)
+        assert concealed.status_code == 401
+        assert concealed.json()["error"]["message"] == "用户名或密码错误，或账号不可用"
+
+    # 无哈希旧拒绝记录叠加同名软删账户时，不能按用户名回显身份信息。
+    client.portal.call(client.app.state.repo.db.registration_requests.update_one,
+                       {"id": submitted.json()["id"]}, {"$set": {"passwordHash": None}})
+    concealed = login(client, "deleted-registration", "pending-registration-password")
+    assert concealed.status_code == 401
+    assert concealed.json()["error"]["message"] == "用户名或密码错误，或账号不可用"
+
+
+def test_login_does_not_fall_back_to_old_rejection_after_soft_deleted_approved_registration(client):
+    """最新申请已批准但账户软删时，不能回退暴露早期拒绝原因。"""
+    change_initial_password(client)
+    first_password = "first-rejected-password"
+    latest_password = "latest-approved-password"
+    first = client.post("/api/v1/auth/registrations", json={
+        "displayName": "早期申请", "username": "latest-approved", "password": first_password,
+        "confirmPassword": first_password,
+    }, headers=CSRF)
+    assert first.status_code == 201, first.text
+    first_pending = client.get("/api/v1/users/registration-requests?status=PENDING").json()["items"][0]
+    first_rejected = client.post(f"/api/v1/users/registration-requests/{first.json()['id']}/review", json={
+        "version": first_pending["version"], "decision": "REJECT", "reason": "早期拒绝原因",
+    }, headers=CSRF)
+    assert first_rejected.status_code == 200, first_rejected.text
+
+    latest = client.post("/api/v1/auth/registrations", json={
+        "displayName": "最新申请", "username": "latest-approved", "password": latest_password,
+        "confirmPassword": latest_password,
+    }, headers=CSRF)
+    assert latest.status_code == 201, latest.text
+    latest_pending = client.get("/api/v1/users/registration-requests?status=PENDING").json()["items"][0]
+    latest_approved = client.post(f"/api/v1/users/registration-requests/{latest.json()['id']}/review", json={
+        "version": latest_pending["version"], "decision": "APPROVE",
+    }, headers=CSRF)
+    assert latest_approved.status_code == 200, latest_approved.text
+    account = client.portal.call(client.app.state.repo.db.users.find_one, {"username": "latest-approved", "deletedAt": None})
+    removed = client.delete(f"/api/v1/users/{account['id']}?version={account['version']}", headers=CSRF)
+    assert removed.status_code == 204, removed.text
+    assert client.post("/api/v1/auth/logout", headers=CSRF).status_code == 204
+
+    for password in (first_password, latest_password, "incorrect-password"):
+        response = login(client, "latest-approved", password)
+        assert response.status_code == 401
+        assert response.json()["error"]["message"] == "用户名或密码错误，或账号不可用"
+
+
 def test_registration_claim_blocks_direct_administrator_create_and_rejects_stale_review(client):
     """申请占用的用户名必须同时阻断管理员建号；审批 CAS 不能重复创建账户。"""
     payload = {"displayName": "围栏申请", "username": "claimed.request", "password": "pending-password", "confirmPassword": "pending-password"}
@@ -459,3 +614,34 @@ def test_share_targets_returns_only_active_users_for_cookie_and_service_token(cl
     returned_ids = {item["id"] for item in bearer_page.json()["items"]}
     assert returned_ids <= {reader["id"], visible["id"]}
     assert disabled["id"] not in returned_ids and deleted["id"] not in returned_ids
+
+
+def test_user_listing_filters_before_pagination_and_batch_reports_each_target(client):
+    """账号目录按服务端筛选分页；批量操作不能让一个受保护目标中断其余目标。"""
+    change_initial_password(client)
+    first = create_operator(client, username="batch-match-first")
+    create_operator(client, username="batch-other")
+    second = create_operator(client, username="batch-match-second")
+
+    filtered = client.get("/api/v1/users", params={"search": "batch-match", "pageSize": 1})
+    assert filtered.status_code == 200, filtered.text
+    assert filtered.json()["total"] == 2
+    assert len(filtered.json()["items"]) == 1
+
+    result = client.post("/api/v1/users/batch", headers=CSRF, json={
+        "action": "UPDATE_STATUS",
+        "items": [
+            {"id": first["id"], "version": first["version"]},
+            {"id": "builtin-admin", "version": 1},
+            {"id": second["id"], "version": second["version"]},
+        ],
+        "enabled": False,
+    })
+    assert result.status_code == 200, result.text
+    outcomes = {item["id"]: item for item in result.json()["items"]}
+    assert outcomes[first["id"]]["status"] == "SUCCEEDED"
+    assert outcomes[second["id"]]["status"] == "SUCCEEDED"
+    assert outcomes["builtin-admin"]["status"] == "FAILED"
+    assert outcomes["builtin-admin"]["code"] == "FORBIDDEN"
+    users = {item["id"]: item for item in client.get("/api/v1/users", params={"pageSize": 100}).json()["items"]}
+    assert not users[first["id"]]["enabled"] and not users[second["id"]]["enabled"]

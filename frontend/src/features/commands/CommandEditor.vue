@@ -4,6 +4,7 @@ import { ref } from "vue";
 import { ElMessage } from "element-plus";
 import { Plus, Trash2, ArrowUp, ArrowDown } from "lucide-vue-next";
 import type { InitialCommand, ScheduledCommand } from "../../shared/types";
+import CommonCommandInput from "../../shared/CommonCommandInput.vue";
 import { confirmAndRemoveItem } from "./removeCommand";
 const initial = defineModel<InitialCommand[]>("initialCommands", {
   required: true,
@@ -56,6 +57,10 @@ function removeScheduled(item: ScheduledCommand) {
   );
 }
 function validate() {
+  if (scheduled.value.some(item => /outputopen|outputclose/i.test(item.command))) {
+    ElMessage.warning("定时命令禁止包含outputOpen或outputClose（含分号组合命令）");
+    return false;
+  }
   if (draft.value.trim()) {
     ElMessage.warning("初始化命令输入框还有未添加的内容，请回车添加或清空");
     return false;
@@ -88,9 +93,9 @@ defineExpose({ validate });
   <h3>初始化命令</h3>
   <div v-for="(item, index) in initial" :key="index" class="initial-row">
     <span class="command-number">{{ index + 1 }}</span>
-    <el-input
+    <CommonCommandInput
       v-model="item.command"
-      :aria-label="'初始化命令 ' + (index + 1)"
+      :ariaLabel="'初始化命令 ' + (index + 1)"
     />
     <el-tooltip content="上移"
       ><el-button
@@ -114,13 +119,11 @@ defineExpose({ validate });
     /></el-tooltip>
   </div>
   <div class="command-entry">
-    <el-input
+    <CommonCommandInput
       v-model="draft"
-      aria-label="新增初始化命令"
+      ariaLabel="新增初始化命令"
       placeholder="初始化命令"
-      @compositionstart="composing = true"
-      @compositionend="composing = false"
-      @keydown.enter="addInitial"
+      @submit="addInitial"
     />
     <el-button :icon="Plus" aria-label="添加初始化命令" @click="addInitial()" />
   </div>
@@ -153,7 +156,7 @@ defineExpose({ validate });
     class="schedule-edit-row"
   >
     <el-form-item label="命令"
-      ><el-input v-model="item.command"
+      ><CommonCommandInput v-model="item.command" :ariaLabel="`定时命令 ${index + 1}`"
     /></el-form-item>
     <el-form-item label="执行总次数"
       ><el-input-number
@@ -201,7 +204,9 @@ defineExpose({ validate });
 .advanced-field .el-input-number { width: 100%; min-width: 0; }
 .advanced-number { align-self: center; font-size: 12px; color: #526367; }
 .initial-row .el-input,
-.command-entry .el-input {
+.command-entry .el-input,
+.initial-row :deep(.el-autocomplete),
+.command-entry :deep(.el-autocomplete) {
   flex: 1;
   min-width: 0;
 }

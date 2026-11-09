@@ -40,6 +40,7 @@ async function json(route, body, status = 200) {
 }
 function page(items, current = 1, total = items.length) { return { items, total, page: current, pageSize: 20 }; }
 await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request(); const url = new URL(request.url()); const path = url.pathname; const method = request.method();
   if (method === "GET" && path === "/api/v1/auth/me") return json(route, { user: { id: "reader", username: "reader", displayName: "下载验收", scopes: ["tasks:read", "logs:read", "logs:download"], isAdmin: false, enabled: true, mustChangePassword: false } });
   if (method === "GET" && path === "/api/v1/tasks") return json(route, page(tasks));

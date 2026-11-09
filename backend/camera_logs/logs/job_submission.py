@@ -7,10 +7,12 @@ from fastapi import HTTPException
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from camera_logs.common import audited_mutations
+from camera_logs.common.api_errors import UnavailableSourcesError
 from camera_logs.common.api_time import parse_api_datetime
 from camera_logs.common.database import now
 from camera_logs.common.models import new_id
 from camera_logs.common.presentation_time import SHANGHAI, utc_iso
+from camera_logs.logs.export_coordination import choose_coordinator
 from camera_logs.logs.order import ordered_files
 from camera_logs.logs.public import public_log_file
 
@@ -89,16 +91,31 @@ def _file_query(body, kind, timestamp):
     return query, {"start": start.isoformat(), "end": end.isoformat()}
 
 
+def unavailable_sources(files, body):
+    """生成不含节点路径、地址和正文的下载预检失败明细。"""
+    available_hours = {file.get("hour") for file in files if file.get("status") in ("OPEN", "READY")}
+    unavailable = [{"nodeId": file.get("nodeId"), "hour": file.get("hour"), "fileId": file.get("id"),
+                    "reason": "CATALOG_UNAVAILABLE", "message": "日志片段当前不可用。"}
+                   for file in files if file.get("status") not in ("OPEN", "READY")]
+    unavailable.extend({"nodeId": None, "hour": hour, "fileId": None, "reason": "HOUR_MISSING",
+                        "message": "该小时没有可用日志片段。"}
+                       for hour in body.hourIds if hour not in available_hours and hour not in {item["hour"] for item in unavailable})
+    return unavailable
+
+
 def _validate_files(files, body, kind):
     """所有范围和大小校验在保护文件前完成，避免无效请求无谓延长保留期。"""
     if not files:
         raise HTTPException(404, "所选范围没有日志")
-    if any(file["status"] not in ("OPEN", "READY") for file in files) and (kind != "DOWNLOAD" or not body.allowPartial):
-        raise HTTPException(409, "所选范围包含暂不可用片段，请刷新或明确允许部分导出")
-    if kind == "DOWNLOAD" and not body.allowPartial and set(body.hourIds) - {file["hour"] for file in files}:
-        raise HTTPException(409, "部分小时没有可用片段")
+    unavailable = unavailable_sources(files, body) if kind == "DOWNLOAD" else []
+    if unavailable and (kind != "DOWNLOAD" or not body.allowPartial):
+        raise UnavailableSourcesError("所选范围包含不可用日志，请选择停止或明确仅下载可用日志。", unavailable)
+    if kind == "DOWNLOAD" and body.allowPartial and not any(file["status"] in ("OPEN", "READY") for file in files):
+        raise UnavailableSourcesError("所选小时均无可用日志，未创建部分下载。", unavailable)
     archive_sizes = {}
-    for file in files:
+    # 已明确排除的目录来源不应阻断部分导出的提交估算；执行期仍受快照和输出硬上限约束。
+    estimated_files = [file for file in files if file["status"] in ("OPEN", "READY")] if kind == "DOWNLOAD" and body.allowPartial else files
+    for file in estimated_files:
         group = (file["nodeId"], file.get("archiveGroupId") or file["id"])
         archive_sizes[group] = max(archive_sizes.get(group, 0), file.get("archiveBytes") or file.get("bytes", 0))
     if kind == "DOWNLOAD" and sum(archive_sizes.values()) > 20_000_000_000:
@@ -130,11 +147,6 @@ async def submit_job(repo, actor, key, body, kind):
     if previous is not None:
         return previous
     task = await repo.get("tasks", body.taskId)
-    if kind == "DOWNLOAD":
-        target = await repo.db.nodes.find_one({"id": task.get("nodeId")}, {"storageAdmission": 1}) if task.get("nodeId") else None
-        if (target or {}).get("storageAdmission", {}).get("downloadBlocked"):
-            # 下载盘压力不能借用节点采集 accepting；只拒绝此时新建的下载作业。
-            raise HTTPException(503, "节点下载存储空间不足，暂不能创建新下载")
     identifier, timestamp = new_id(), now()
     query, bounds = _file_query(body, kind, timestamp)
     execution_expires = timestamp + timedelta(hours=24)
@@ -145,11 +157,12 @@ async def submit_job(repo, actor, key, body, kind):
             return previous
         files = ordered_files([public_log_file(file) async for file in repo.db.files.find(query, session=session)])
         _validate_files(files, body, kind)
+        # 允许部分导出时也要冻结预检缺口；执行期只会遍历已有 file，不能自行
+        # 重建“某小时完全没有目录记录”这一事实。
+        preflight_unavailable = unavailable_sources(files, body) if kind == "DOWNLOAD" else []
+        coordinator = task.get("nodeId") or files[0].get("nodeId")
         if kind == "DOWNLOAD":
-            target_node = task.get("nodeId") or files[0].get("nodeId")
-            target = await repo.db.nodes.find_one({"id": target_node}, {"storageAdmission": 1}, session=session)
-            if (target or {}).get("storageAdmission", {}).get("downloadBlocked"):
-                raise HTTPException(503, "节点下载存储空间不足，暂不能创建新下载")
+            coordinator = await choose_coordinator(repo, [task.get("nodeId"), *(file.get("nodeId") for file in files)])
         for file in files:
             if file["status"] not in ("OPEN", "READY"):
                 continue
@@ -162,8 +175,9 @@ async def submit_job(repo, actor, key, body, kind):
         document = body.model_dump() | bounds | {
             "id": identifier, "kind": kind, "status": "QUEUED", "progress": 0,
             "actor": actor_id, **(creator if kind == "DOWNLOAD" else {}), "files": files,
-            "nodeId": task.get("nodeId") or files[0]["nodeId"],
+            "nodeId": coordinator,
             "taskName": task["name"], "taskIp": task["ip"], "createdAt": timestamp,
+            **({"unavailableSources": preflight_unavailable} if preflight_unavailable else {}),
             # 排队和执行沿用 24 小时上限；成功后覆盖 expiresAt，使下载保留期从
             # 制品真实创建完成而非提交排队时刻开始计算。
             "executionExpiresAt": execution_expires, "expiresAt": execution_expires,

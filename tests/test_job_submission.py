@@ -2,6 +2,7 @@
 # ruff: noqa: F811
 import pytest
 from camera_logs.common import audited_mutations
+from camera_logs.common.database import now
 from camera_logs.common.models import DownloadCreate, SearchCreate
 from test_api import client  # noqa: F401
 
@@ -19,6 +20,8 @@ SHANGHAI_RANGE_PRESENTATION = [
 def seed(client):
     """仅在内存数据库构造目录，无真实日志正文或设备连接。"""
     db = client.app.state.repo.db
+    client.portal.call(db.nodes.insert_one, {"id": "node", "heartbeat": now(), "accepting": False,
+                                            "storageAdmission": {"downloadBlocked": False}})
     client.portal.call(db.tasks.insert_one, {"id": "task", "name": "模拟任务", "ip": "192.0.2.1"})
     client.portal.call(db.files.insert_one, {"id": "file", "taskId": "task", "nodeId": "node",
                                            "hour": HOUR, "status": "READY", "bytes": 20})

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 用户账号管理：固定基础权限由目录标识，额外权限与管理员角色可按上海自然日到期收回。
 import { computed, onMounted, ref } from "vue";
-import { Edit3, KeyRound, Plus, RefreshCw, Trash2 } from "lucide-vue-next";
+import { Edit3, KeyRound, Plus, RefreshCw, Search, Trash2 } from "lucide-vue-next";
 import { ElMessage } from "element-plus";
 import { ApiError, usersApi, type SessionUser, type UserRole } from "../../shared/api";
 import { userSaveFailureMessage } from "./userManagerMessages";
@@ -43,6 +43,18 @@ const expirationMode = ref<"permanent" | "date">("permanent");
 const resetPassword = ref("");
 const pageNumber = ref(1);
 const total = ref(0);
+const selected = ref<SessionUser[]>([]);
+const filters = ref({ search: "", role: undefined as UserRole | undefined, enabled: undefined as "true" | "false" | undefined });
+const batchOpen = ref(false);
+const batchAction = ref<"RESET_PASSWORD" | "UPDATE_STATUS" | "UPDATE_PERMISSIONS" | "DELETE">("UPDATE_STATUS");
+const batchPassword = ref("");
+const batchEnabled = ref(true);
+const batchScopes = ref<string[]>([]);
+const batchExpiryMode = ref<"permanent" | "date">("permanent");
+const batchExpiresOn = ref<string | null>(null);
+const batchResourceAction = ref<"DELETE" | "TRANSFER">("DELETE");
+const batching = ref(false);
+const batchResults = ref<{ id: string; label: string; success: boolean; message: string }[]>([]);
 
 // 加载列表及可授权项，失败时保留重试入口，避免将空列表误展示为无用户。
 async function load() {
@@ -50,7 +62,7 @@ async function load() {
   loadError.value = "";
   try {
     const [page, permissions] = await Promise.all([
-      usersApi.list(pageNumber.value, 20),
+      usersApi.list(pageNumber.value, 20, filters.value),
       usersApi.permissions(),
     ]);
     users.value = page.items;
@@ -62,6 +74,44 @@ async function load() {
   } finally {
     loading.value = false;
   }
+}
+function applyFilters() { pageNumber.value = 1; selected.value = []; void load(); }
+function openBatch(action: typeof batchAction.value) {
+  const targets = selected.value.filter(canManage);
+  if (!targets.length) return ElMessage.warning("请选择可管理的用户");
+  batchAction.value = action;
+  batchPassword.value = "";
+  batchScopes.value = [];
+  batchExpiryMode.value = "permanent";
+  batchExpiresOn.value = null;
+  batchResults.value = [];
+  batchOpen.value = true;
+}
+async function runBatch() {
+  const targets = selected.value.filter(canManage).map(item => ({ id: item.id, version: item.version ?? 1 }));
+  if (!targets.length) return;
+  if (batchAction.value === "RESET_PASSWORD" && (batchPassword.value.length < 8 || batchPassword.value.length > 128)) return ElMessage.warning("新密码需为 8 至 128 位");
+  if (batchAction.value === "UPDATE_PERMISSIONS" && batchExpiryMode.value === "date" && !batchExpiresOn.value) return ElMessage.warning("请选择额外权限截止日期");
+  batching.value = true;
+  try {
+    if (batchAction.value === "DELETE") {
+      const settled = await Promise.all(targets.map(async target => {
+        try { await usersApi.disable(target.id, target.version, batchResourceAction.value); return { id: target.id, status: "SUCCEEDED" as const }; }
+        catch (error) { return { id: target.id, status: "FAILED" as const, message: error instanceof Error ? error.message : "删除失败" }; }
+      }));
+      batchResults.value = settled.map(result => ({ id: result.id, label: users.value.find(item => item.id === result.id)?.displayName ?? result.id, success: result.status === "SUCCEEDED", message: result.message ?? "已删除" }));
+    } else {
+      const result = await usersApi.batch(batchAction.value === "RESET_PASSWORD"
+        ? { action: batchAction.value, items: targets, password: batchPassword.value }
+        : batchAction.value === "UPDATE_STATUS"
+          ? { action: batchAction.value, items: targets, enabled: batchEnabled.value }
+          : { action: batchAction.value, items: targets, scopes: batchScopes.value, permissionsExpiresOn: batchExpiryMode.value === "date" ? batchExpiresOn.value : null });
+      batchResults.value = result.items.map(item => ({ id: item.id, label: users.value.find(user => user.id === item.id)?.displayName ?? item.id, success: item.status === "SUCCEEDED", message: item.message ?? "已完成" }));
+    }
+    const failed = batchResults.value.filter(item => !item.success).length;
+    ElMessage[failed ? "warning" : "success"](failed ? `已完成，${failed} 项需核对` : "批量操作已完成");
+    await load();
+  } finally { batchPassword.value = ""; batching.value = false; }
 }
 
 function resetForm() {
@@ -286,7 +336,36 @@ onMounted(() => void load());
         ><el-button text type="primary" @click="load">重试</el-button></template
       ></el-alert
     >
-    <el-table v-loading="loading" :data="users" class="data-table">
+    <el-form class="access-filter-grid" @submit.prevent="applyFilters">
+      <el-form-item label="用户名/显示名称">
+        <el-input v-model="filters.search" clearable aria-label="按用户名或显示名称筛选" />
+      </el-form-item>
+      <el-form-item label="角色">
+        <el-select v-model="filters.role" clearable placeholder="全部" aria-label="按角色筛选">
+          <el-option label="超级管理员" value="SUPER_ADMIN" />
+          <el-option label="管理员" value="ADMIN" />
+          <el-option label="普通用户" value="USER" />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="状态">
+        <el-select v-model="filters.enabled" clearable placeholder="全部" aria-label="按状态筛选">
+          <el-option label="启用" value="true" />
+          <el-option label="停用" value="false" />
+        </el-select>
+      </el-form-item>
+      <div class="filter-actions">
+        <el-button type="primary" native-type="submit" :icon="Search">查询</el-button>
+      </div>
+    </el-form>
+    <div class="batch-actions" aria-label="用户批量操作">
+      <span class="selection-summary">已选 {{ selected.length }} 名用户</span>
+      <el-button :disabled="!selected.length || loading" @click="openBatch('RESET_PASSWORD')">批量重置密码</el-button>
+      <el-button :disabled="!selected.length || loading" @click="openBatch('UPDATE_STATUS')">批量修改状态</el-button>
+      <el-button :disabled="!selected.length || loading" @click="openBatch('UPDATE_PERMISSIONS')">统一权限及有效期</el-button>
+      <el-button type="danger" :disabled="!selected.length || loading" @click="openBatch('DELETE')">批量删除</el-button>
+    </div>
+    <el-table v-loading="loading" :data="users" row-key="id" class="data-table" @selection-change="(items: SessionUser[]) => selected = items">
+      <el-table-column type="selection" width="48" :selectable="(row: SessionUser) => canManage(row)" />
       <el-table-column label="用户" min-width="170"
         ><template #default="{ row }"
           ><strong>{{ row.displayName }}</strong
@@ -318,6 +397,7 @@ onMounted(() => void load());
           }}</el-tag></template
         ></el-table-column
       >
+      <el-table-column label="添加时间" min-width="170"><template #default="{ row }">{{ row.createdAt || "-" }}</template></el-table-column>
       <el-table-column label="操作" width="140" fixed="right"
         ><template #default="{ row }"
           ><el-button
@@ -437,6 +517,12 @@ onMounted(() => void load());
         ></template
       ></el-dialog
     >
+    <el-dialog v-model="batchOpen" :title="batchAction === 'RESET_PASSWORD' ? '批量重置密码' : batchAction === 'UPDATE_STATUS' ? '批量修改状态' : batchAction === 'UPDATE_PERMISSIONS' ? '统一权限及有效期' : '批量删除用户'" width="min(520px, 94vw)" :close-on-click-modal="!batching">
+      <p>将逐项处理 {{ selected.filter(canManage).length }} 个当前页已选用户；受保护、版本变化或资源处置失败的项目会保留为失败结果。</p>
+      <el-form label-position="top"><el-form-item v-if="batchAction === 'RESET_PASSWORD'" label="新密码"><el-input v-model="batchPassword" type="password" show-password :disabled="batching" /></el-form-item><el-form-item v-if="batchAction === 'UPDATE_STATUS'" label="登录状态"><el-switch v-model="batchEnabled" :disabled="batching" active-text="启用" inactive-text="停用" /></el-form-item><template v-if="batchAction === 'UPDATE_PERMISSIONS'"><el-form-item label="额外功能权限"><el-select v-model="batchScopes" multiple filterable :disabled="batching" style="width: 100%"><el-option v-for="scope in additionalScopes" :key="scope.value" :label="scope.label" :value="scope.value" /></el-select></el-form-item><el-form-item label="额外权限有效期"><el-radio-group v-model="batchExpiryMode" :disabled="batching"><el-radio value="permanent">长期</el-radio><el-radio value="date">指定截止日</el-radio></el-radio-group><el-date-picker v-if="batchExpiryMode === 'date'" v-model="batchExpiresOn" type="date" value-format="YYYY-MM-DD" :disabled="batching" /></el-form-item></template><el-form-item v-if="batchAction === 'DELETE'" label="关联资源处置"><el-radio-group v-model="batchResourceAction" :disabled="batching"><el-radio value="DELETE">删除资源并停止关联采集任务</el-radio><el-radio value="TRANSFER" disabled>批量删除不支持转移到单一用户</el-radio></el-radio-group></el-form-item></el-form>
+      <el-alert v-if="batchResults.length" type="info" :closable="false" title="最近一批处理结果"><ul><li v-for="item in batchResults" :key="item.id">{{ item.label }}：{{ item.success ? '已完成' : item.message }}</li></ul></el-alert>
+      <template #footer><el-button :disabled="batching" @click="batchOpen = false">关闭</el-button><el-button type="primary" :loading="batching" @click="runBatch">确认执行</el-button></template>
+    </el-dialog>
     <el-dialog
       v-model="deleteOpen"
       title="删除用户"
@@ -499,10 +585,61 @@ onMounted(() => void load());
   width: 100%;
   margin-top: 8px;
 }
+.access-filter-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 2fr) repeat(2, minmax(140px, 1fr)) auto;
+  align-items: end;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.access-filter-grid :deep(.el-form-item) {
+  margin: 0;
+  min-width: 0;
+}
+.access-filter-grid :deep(.el-input),
+.access-filter-grid :deep(.el-select) {
+  width: 100%;
+}
+.filter-actions {
+  display: flex;
+  align-items: end;
+  min-height: 32px;
+}
+.filter-actions :deep(.el-button) {
+  margin-left: 0;
+  min-width: 88px;
+}
+.batch-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.selection-summary {
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+  white-space: nowrap;
+}
 @media (max-width: 540px) {
   .access-toolbar {
     align-items: flex-start;
     flex-direction: column;
+  }
+  .toolbar-actions,
+  .access-filter-grid,
+  .batch-actions {
+    width: 100%;
+  }
+  .access-filter-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .filter-actions :deep(.el-button) {
+    flex: 1;
+  }
+  .batch-actions :deep(.el-button) {
+    flex: 1 1 100%;
+    margin-left: 0;
   }
 }
 </style>

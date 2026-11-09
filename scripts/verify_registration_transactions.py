@@ -62,7 +62,14 @@ async def main():
             log_root=Path(temporary),
             start_background=False,
         )
-        app = create_app(settings, mongo[database_name])
+        database = mongo[database_name]
+        # 模拟已部署环境已存在的旧调试索引；启动和重复初始化必须保留它，并能
+        # 增加全状态最新查询索引，而不是用相同名称强行改键。
+        await database.registration_requests.create_index(
+            [("username", 1), ("status", 1), ("createdAt", -1), ("id", -1)],
+            name="registration_requests_login_lookup",
+        )
+        app = create_app(settings, database)
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
         # 三个不同 ASGI 客户端地址将后续公开申请与首轮八次竞争的限流桶隔离。
         registration_race_transport = httpx.ASGITransport(
@@ -83,6 +90,14 @@ async def main():
                 httpx.AsyncClient(transport=approval_rollback_transport, base_url="http://verify") as approval_rollback_client,
             ):
                 database = app.state.repo.db
+                await app.state.repo.initialize()
+                login_indexes = await database.registration_requests.index_information()
+                check(login_indexes["registration_requests_login_lookup"]["key"] == [
+                    ("username", 1), ("status", 1), ("createdAt", -1), ("id", -1),
+                ], "重复初始化改变了既有登录调试索引")
+                check(login_indexes["registration_requests_latest_login"]["key"] == [
+                    ("username", 1), ("createdAt", -1), ("id", -1),
+                ], "未创建全状态最新登录查询索引")
                 payload = {
                     "displayName": "并发申请",
                     "username": "race.registration",
@@ -240,6 +255,18 @@ async def main():
                     "find": "registration_requests", "filter": {},
                     "sort": {"createdAt": -1, "id": -1}, "limit": 20,
                 }, "registration_requests_created")
+                latest_login_username = "latest-login-index"
+                await database.registration_requests.insert_many([{
+                    "id": f"verify-latest-login-{number:02d}", "status": "REJECTED",
+                    "displayName": f"最新登录索引 {number}", "username": latest_login_username,
+                    "passwordHash": "unused", "version": 1, "createdAt": timestamp,
+                    "updatedAt": timestamp, "reviewedAt": timestamp, "reviewedBy": "verify",
+                    "reason": "索引验证", "permissionsExpiresOn": None, "scopes": [],
+                } for number in range(32)])
+                latest_login_stats = await explain_index(database, {
+                    "find": "registration_requests", "filter": {"username": latest_login_username},
+                    "sort": {"createdAt": -1, "id": -1}, "limit": 1,
+                }, "registration_requests_latest_login")
                 check(approved.json()["status"] == "APPROVED", "首次审批未返回 APPROVED")
                 print(json.dumps({
                     "passed": True,
@@ -253,6 +280,7 @@ async def main():
                     "approvalAuditRollback": failed_approval.status_code,
                     "pendingExplain": pending_stats,
                     "allExplain": all_stats,
+                    "latestLoginExplain": latest_login_stats,
                 }, ensure_ascii=False))
         finally:
             await mongo.drop_database(database_name)

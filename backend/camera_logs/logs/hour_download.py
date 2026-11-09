@@ -32,6 +32,32 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 Source = tuple[dict[str, Any], dict[str, Any], Path, bool]
 
 
+class SourceReadError(Exception):
+    """仅代表已定位到单个归档来源的成员或索引读取失败。"""
+
+    def __init__(self, file_id: str, cause: BaseException) -> None:
+        super().__init__(f"source read failed fileId={file_id}: {type(cause).__name__}")
+        self.file_id, self.cause = file_id, cause
+
+
+class _SourceLimitedReader(LimitedReader):
+    """只给输入流异常附加来源；写入 tar 的异常仍由调用方整体失败。"""
+
+    def __init__(self, source: BinaryIO, size: int, file_id: str) -> None:
+        super().__init__(source, size)
+        self.file_id = file_id
+
+    def read(self, size: int = -1) -> bytes:
+        try:
+            remaining = self.remaining
+            data = super().read(size)
+            if remaining and not data:
+                raise EOFError("日志归档成员在冻结水位前结束")
+            return data
+        except Exception as error:
+            raise SourceReadError(self.file_id, error) from error
+
+
 @contextmanager
 def _source_index(path: Path, file: dict[str, Any]) -> Iterator[BinaryIO | None]:
     """打开已随导出源固定的索引；没有可靠副本时明确返回空。"""
@@ -146,50 +172,53 @@ def pin_hour_sources(sources: list[Source], directory: Path, *, max_source_bytes
     directory.mkdir(parents=True, exist_ok=True)
     for frozen, original_file, path, temporary in sources:
         file = original_file.copy()
-        if not temporary:
-            if path not in pinned:
-                folder = directory / str(len(result))
-                folder.mkdir()
-                target = folder / path.name
-                try:
-                    os.link(path, target)
-                except OSError:
-                    # 跨挂载点只复制所选成员，不能为小水位复制整个大型小时包。
-                    snapshot(path, target, int(frozen.get("bytes", file.get("bytes", 0))),
-                             file_id=file.get("id"), archive_member=file.get("archiveMember"),
-                             index_path=Path(str(file["indexPath"])) if file.get("indexPath") else None,
-                             include_index=True,
-                             max_output_bytes=None if max_source_bytes is None else max_source_bytes - used)
-                    used += target.stat().st_size
-                    result.append((frozen, file, target, True))
-                    continue
-                # 硬链接不复制正文，但仍按固定后的 inode 大小保守计入源集合预算。
-                used += target.stat().st_size
-                if max_source_bytes is not None and used > max_source_bytes:
-                    target.unlink()
-                    raise ValueError("export source storage limit exceeded")
-                pinned[path] = target
-            path = pinned[path]
-            # READY 包本体和旁路索引都必须指向固定版本。索引不可用不阻断正文导出，
-            # 由重组阶段生成 unknown-time 名，绝不改读可能被发布替换的原路径。
-            file["_downloadIndexPinned"] = True
-            source_index = Path(str(file.get("indexPath") or ""))
-            if source_index.is_file():
-                target_index = path.parent / source_index.name
-                if not target_index.exists():
+        try:
+            if not temporary:
+                if path not in pinned:
+                    folder = directory / str(len(result))
+                    folder.mkdir()
+                    target = folder / path.name
                     try:
-                        os.link(source_index, target_index)
+                        os.link(path, target)
                     except OSError:
-                        size = source_index.stat().st_size
-                        if max_source_bytes is not None and used + size > max_source_bytes:
-                            raise ValueError("export source storage limit exceeded")
-                        copy_limited(source_index, target_index,
-                                     max_output_bytes=None if max_source_bytes is None else max_source_bytes - used)
-                    used += target_index.stat().st_size
+                        # 跨挂载点只复制所选成员，不能为小水位复制整个大型小时包。
+                        snapshot(path, target, int(frozen.get("bytes", file.get("bytes", 0))),
+                                 file_id=file.get("id"), archive_member=file.get("archiveMember"),
+                                 index_path=Path(str(file["indexPath"])) if file.get("indexPath") else None,
+                                 include_index=True,
+                                 max_output_bytes=None if max_source_bytes is None else max_source_bytes - used)
+                        used += target.stat().st_size
+                        result.append((frozen, file, target, True))
+                        continue
+                    # 硬链接不复制正文，但仍按固定后的 inode 大小保守计入源集合预算。
+                    used += target.stat().st_size
                     if max_source_bytes is not None and used > max_source_bytes:
-                        target_index.unlink(missing_ok=True)
+                        target.unlink()
                         raise ValueError("export source storage limit exceeded")
-                file["_downloadIndexPath"] = str(target_index)
+                    pinned[path] = target
+                path = pinned[path]
+                # READY 包本体和旁路索引都必须指向固定版本。索引不可用不阻断正文导出，
+                # 由重组阶段生成 unknown-time 名，绝不改读可能被发布替换的原路径。
+                file["_downloadIndexPinned"] = True
+                source_index = Path(str(file.get("indexPath") or ""))
+                if source_index.is_file():
+                    target_index = path.parent / source_index.name
+                    if not target_index.exists():
+                        try:
+                            os.link(source_index, target_index)
+                        except OSError:
+                            size = source_index.stat().st_size
+                            if max_source_bytes is not None and used + size > max_source_bytes:
+                                raise ValueError("export source storage limit exceeded")
+                            copy_limited(source_index, target_index,
+                                         max_output_bytes=None if max_source_bytes is None else max_source_bytes - used)
+                        used += target_index.stat().st_size
+                        if max_source_bytes is not None and used > max_source_bytes:
+                            target_index.unlink(missing_ok=True)
+                            raise ValueError("export source storage limit exceeded")
+                    file["_downloadIndexPath"] = str(target_index)
+        except FileNotFoundError as error:
+            raise SourceReadError(str(frozen["id"]), error) from error
         result.append((frozen, file, path, temporary))
     return result
 
@@ -248,28 +277,36 @@ def write_hour_archive(destination: Path, sources: list[Source], *, task_name: o
     ) as output:
         for document in ordered:
             frozen, file, path, _temporary = by_id[document["id"]]
-            with source_member(path, file.get("archiveMember")) as (member, stream):
-                frozen_bytes = int(frozen.get("bytes", member.size))
-                if frozen_bytes < 0 or member.size < frozen_bytes:
-                    raise OSError("日志字节数小于冻结水位")
-                identity_task = task_name if task_name is not None else file.get("taskName") or file.get("taskId") or "task"
-                identity_ip = device_ip if device_ip is not None else file.get("ip") or file.get("deviceIp") or "unknown-ip"
-                remaining, offset = frozen_bytes, 0
-                with _receipt_cursor(path, file, frozen_bytes) as receipts:
-                    while remaining:
-                        size = min(remaining, max_member_bytes)
-                        first, last = receipts.range(offset, offset + size) if receipts is not None else (None, None)
-                        info = tarfile.TarInfo(segment_filename(identity_task, identity_ip, first, last, number))
-                        info.size = size
-                        output.addfile(info, LimitedReader(stream, size))
-                        remaining -= size
-                        offset += size
-                        number += 1
+            try:
+                with source_member(path, file.get("archiveMember")) as (member, stream):
+                    frozen_bytes = int(frozen.get("bytes", member.size))
+                    if frozen_bytes < 0 or member.size < frozen_bytes:
+                        raise SourceReadError(str(frozen["id"]), OSError("日志字节数小于冻结水位"))
+                    identity_task = task_name if task_name is not None else file.get("taskName") or file.get("taskId") or "task"
+                    identity_ip = device_ip if device_ip is not None else file.get("ip") or file.get("deviceIp") or "unknown-ip"
+                    remaining, offset = frozen_bytes, 0
+                    with _receipt_cursor(path, file, frozen_bytes) as receipts:
+                        while remaining:
+                            size = min(remaining, max_member_bytes)
+                            try:
+                                first, last = receipts.range(offset, offset + size) if receipts is not None else (None, None)
+                            except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+                                raise SourceReadError(str(frozen["id"]), error) from error
+                            info = tarfile.TarInfo(segment_filename(identity_task, identity_ip, first, last, number))
+                            info.size = size
+                            output.addfile(info, _SourceLimitedReader(stream, size, str(frozen["id"])))
+                            remaining -= size
+                            offset += size
+                            number += 1
                     if frozen_bytes == 0:
                         info = tarfile.TarInfo(segment_filename(identity_task, identity_ip, None, None, number))
                         info.size = 0
                         output.addfile(info)
                         number += 1
+            except SourceReadError:
+                raise
+            except (tarfile.TarError, FileNotFoundError) as error:
+                raise SourceReadError(str(frozen["id"]), error) from error
     return destination.stat().st_size
 
 

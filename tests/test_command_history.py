@@ -16,7 +16,7 @@ def test_command_history_filters_and_preserves_execution_snapshot(client):
         {"_id": "current:a", "attempts": 2}, {"_id": "current:b", "attempts": 1}, {"_id": "old:a", "attempts": 5},
     ])
     client.portal.call(repo.db.commands.insert_many, [
-        {"id": "snapshot", "taskId": task["id"], "commandId": "a", "command": "ps", "kind": "SCHEDULED", "createdAt": now()},
+        {"id": "snapshot", "taskId": task["id"], "commandId": "a", "command": "ps", "kind": "SCHEDULED", "attempt": 2, "totalExecutions": 5, "intervalSeconds": 60, "createdAt": now()},
         {"id": "legacy", "taskId": task["id"], "commandId": "b", "kind": "SCHEDULED", "createdAt": now()},
         {"id": "unknown", "taskId": task["id"], "commandId": "removed", "kind": "SCHEDULED", "createdAt": now()},
         {"id": "manual", "taskId": task["id"], "command": "mount", "kind": "MANUAL",
@@ -31,7 +31,9 @@ def test_command_history_filters_and_preserves_execution_snapshot(client):
     records = {item["id"]: item for item in result["items"]}
     assert result["total"] == 5 and result["runId"] == "current"
     assert records["snapshot"]["command"] == "ps" and records["snapshot"]["commandSource"] == "SNAPSHOT"
+    assert (records["snapshot"]["attempt"], records["snapshot"]["totalExecutions"], records["snapshot"]["intervalSeconds"]) == (2, 5, 60)
     assert records["legacy"]["command"] == "ls" and records["legacy"]["commandSource"] == "CURRENT_CONFIGURATION"
+    assert "attempt" not in records["legacy"] and "totalExecutions" not in records["legacy"]
     assert records["unknown"].get("command") is None and records["unknown"]["commandSource"] == "UNAVAILABLE"
     assert records["snapshot"]["senderUsername"] == "系统（定时命令）"
     assert records["manual"]["senderUsername"] == "archived-operator"

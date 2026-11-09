@@ -1,5 +1,6 @@
 // 会话竞态测试：退出后的旧请求绝不能恢复身份、修改口令或重新刷新领域数据。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ElMessage } from "element-plus";
 
 vi.mock("element-plus", () => ({
   ElMessage: { error: vi.fn(), warning: vi.fn() },
@@ -84,6 +85,17 @@ describe("usePlatformSession", () => {
 
     await expect(session.changePassword("current", "eight888")).resolves.toBe(true);
     expect(authApi.password).toHaveBeenCalledWith("current", "eight888");
+  });
+
+  it("登录申请仍在审批时展示服务端的明确提示而不建立本地会话", async () => {
+    const { session, clearWorkspace } = createSession();
+    vi.mocked(authApi.login).mockRejectedValue(new Error("账户注册申请待审批，请等待或联系管理员处理！"));
+
+    await expect(session.login("pending.account", "correct-password")).resolves.toBe(false);
+
+    expect(ElMessage.error).toHaveBeenCalledWith("账户注册申请待审批，请等待或联系管理员处理！");
+    expect(session.authenticated.value).toBe(false);
+    expect(clearWorkspace).toHaveBeenCalledOnce();
   });
 
   it("退出后忽略恢复流程中迟到的初始加载", async () => {

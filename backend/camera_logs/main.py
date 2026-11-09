@@ -99,6 +99,10 @@ def create_app(settings=None, db=None):
     @app.exception_handler(HTTPException)
     async def http_error(request, exc):
         """将业务 HTTP 异常包装为包含 requestId 的稳定 API 错误结构。"""
+        from camera_logs.common.api_errors import UnavailableSourcesError, unavailable_sources_response
+        if isinstance(exc, UnavailableSourcesError):
+            request.state.safe_error = redact_text(str(exc.detail))
+            return unavailable_sources_response(exc, request.state.request_id)
         request.state.safe_error = redact_text(str(exc.detail))
         return api_error_response(exc.status_code, getattr(exc, "code", str(exc.status_code)),
                                   request.state.safe_error, request.state.request_id, headers=exc.headers)
@@ -137,6 +141,8 @@ def create_app(settings=None, db=None):
     from camera_logs.tasks.api import install_task_routes
     from camera_logs.users.api import install_user_routes
     install_user_routes(app)
+    from camera_logs.announcements.api import install_announcement_routes
+    install_announcement_routes(app)
     from camera_logs.access_policy.api import install_ip_policy_routes
     install_ip_policy_routes(app)
     install_task_routes(app, repo, listing)

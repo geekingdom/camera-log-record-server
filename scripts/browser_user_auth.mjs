@@ -80,6 +80,8 @@ async function json(route, body, status = 200, headers = {}) {
   });
 }
 await context.route("**/api/v1/**", async (route) => {
+    if (new URL(route.request().url()).pathname === "/api/v1/users/registration-requests") return route.fulfill({ json: { items: [], total: 0, page: 1, pageSize: 1 } });
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request(),
     url = new URL(request.url()),
     path = url.pathname,
@@ -237,8 +239,8 @@ try {
   await page.getByRole("tab", { name: "账号管理", exact: true }).click();
   await page.getByRole("tab", { name: "用户账号", exact: true }).click();
   await page.getByText("全部权限", { exact: true }).waitFor();
-  await page.getByText("超级管理员", { exact: true }).waitFor();
-  await page.getByText("管理员", { exact: true }).waitFor();
+  await page.locator(".el-table .el-tag").getByText("超级管理员", { exact: true }).waitFor();
+  await page.locator(".el-table .el-tag").getByText("管理员", { exact: true }).waitFor();
   await page.getByText("当前：普通用户", { exact: true }).waitFor();
   await page.getByText("已到期", { exact: true }).waitFor();
   await waitForUserTags();

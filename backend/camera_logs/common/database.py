@@ -166,11 +166,40 @@ class Repository:
                     name=f"claim_cleanup_{suffix}",
                 )
         # 每节点每分钟一条运维快照，唯一桶让多API采样幂等；7天到期不涉及日志/恢复引用。
+        await self.db.announcements.create_index("id", unique=True)
+        await self.db.announcements.create_index(
+            [("publishAt", -1), ("createdAt", -1), ("id", -1)],
+            name="announcements_publication_order",
+        )
+        await self.db.announcement_reads.create_index(
+            [("userId", 1), ("announcementId", 1)],
+            unique=True,
+            name="announcement_reads_user_announcement",
+        )
+        # 公告图片不含设备日志原文；仅未被任一公告引用的上传在24小时后由TTL回收。
+        await self.db.announcement_images.create_index("id", unique=True)
+        await self.db.announcement_images.create_index("expiresAt", expireAfterSeconds=0)
+        await self.db.resources.create_index(
+            [("deletedAt", 1), ("createdAt", 1), ("id", 1)],
+            name="resources_expiry_candidates",
+        )
         await self.db.node_runtime_history.create_index(
             [("nodeId", 1), ("bucket", 1)], unique=True, name="node_runtime_history_node_bucket_unique",
         )
+        # 仅升级工程原有的精确TTL定义，避免误删人工维护的不同索引。
+        history_indexes = await self.db.node_runtime_history.index_information()
+        old_ttl = history_indexes.get("node_runtime_history_expires_ttl")
+        if old_ttl is not None:
+            if list(old_ttl.get("key", [])) != [("expiresAt", 1)] or old_ttl.get("expireAfterSeconds") != 0:
+                raise RuntimeError("节点历史旧TTL索引定义不匹配，拒绝自动删除")
+            try:
+                await self.db.node_runtime_history.drop_index("node_runtime_history_expires_ttl")
+            except OperationFailure as error:
+                if error.code != 27:
+                    raise
         await self.db.node_runtime_history.create_index(
-            "expiresAt", expireAfterSeconds=0, name="node_runtime_history_expires_ttl",
+            [("expiresAt", 1), ("_id", 1)],
+            name="node_runtime_history_expires_cleanup",
         )
         await self.db.coredump_export_reservations.create_index("id", unique=True)
         await self.db.coredump_exports.create_index("expiresAt", expireAfterSeconds=0)
@@ -268,6 +297,13 @@ class Repository:
         await self.db.jobs.create_index([("nodeId", 1), ("status", 1), ("leaseUntil", 1)])
         await self.db.jobs.create_index([("status", 1), ("leaseUntil", 1)])
         await self.db.jobs.create_index([("nodeId", 1), ("status", 1), ("createdAt", 1), ("id", 1)])
+        # API 维护按ID轮转未领取导出；使用新名称避免与早期createdAt版本同名冲突。
+        await self.db.jobs.create_index(
+            [("status", 1), ("id", 1)], name="jobs_queued_export_cursor"
+        )
+        await self.db.coredump_exports.create_index(
+            [("status", 1), ("id", 1)], name="coredump_exports_queued_cursor"
+        )
         # 下载历史按任务和创建时刻稳定分页，kind 前缀排除同集合内的搜索作业。
         await self.db.jobs.create_index([("taskId", 1), ("kind", 1), ("createdAt", -1), ("id", -1)],
                                         name="jobs_task_download_history")
@@ -325,6 +361,17 @@ class Repository:
         )
         await self.db.registration_requests.create_index(
             [("createdAt", -1), ("id", -1)], name="registration_requests_created",
+        )
+        # 保留旧筛选索引供已部署调试查询使用；不能以同名改键，避免初始化冲突。
+        await self.db.registration_requests.create_index(
+            [("username", 1), ("status", 1), ("createdAt", -1), ("id", -1)],
+            name="registration_requests_login_lookup",
+        )
+        # 登录先取得指定用户名的全状态最新审批，再决定是否可提示，防止已批准记录
+        # 软删后错误回退到早期拒绝申请。
+        await self.db.registration_requests.create_index(
+            [("username", 1), ("createdAt", -1), ("id", -1)],
+            name="registration_requests_latest_login",
         )
         await self.db.registration_requests.create_index(
             "username", unique=True, name="registration_requests_active_username",

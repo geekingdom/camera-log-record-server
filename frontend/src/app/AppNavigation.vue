@@ -3,6 +3,7 @@
 import type { Component } from "vue";
 import {
   ChevronRight,
+  Bell,
   KeyRound,
   LogOut,
   PanelLeftClose,
@@ -22,6 +23,7 @@ const emit = defineEmits<{
   navigate: [key: string];
   toggleSidebar: [];
   openPassword: [];
+  openAnnouncements: [];
   logout: [];
 }>();
 </script>
@@ -70,6 +72,7 @@ const emit = defineEmits<{
         <Terminal :size="22" /><span>设备日志服务</span>
       </div>
       <div v-if="authenticated" class="topbar-actions">
+        <el-button text :icon="Bell" aria-label="历史公告" @click="emit('openAnnouncements')">公告</el-button>
         <span class="refresh-time">{{ displayName }}</span
         ><span v-if="lastUpdated" class="refresh-time"
           >任务更新 {{ lastUpdated }}</span

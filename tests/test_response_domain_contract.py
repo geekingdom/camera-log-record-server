@@ -125,6 +125,8 @@ def test_resource_list_redacts_internal_health_and_collection_coordination_field
 def test_log_hour_download_search_and_gap_responses_are_documented(client):
     """日志目录、作业和实时缺口均通过真实路由输出覆盖合同。"""
     repo = client.app.state.repo
+    client.portal.call(repo.db.nodes.insert_one, {"id": "test", "heartbeat": datetime.now(UTC),
+        "accepting": False, "storageAdmission": {"downloadBlocked": False}})
     stamp = datetime(2026, 10, 20, tzinfo=UTC)
     task = {"id": "contract-log", "name": "合同日志任务", "ip": "127.0.0.1", "createdBy": "bootstrap", "status": "STOPPED", "desiredState": "STOPPED"}
     client.portal.call(repo.db.tasks.insert_one, task)

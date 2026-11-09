@@ -5,6 +5,7 @@
 """
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 
 from pymongo import ReturnDocument
@@ -29,6 +30,7 @@ from camera_logs.tasks.claim import SchedulerLeaseLost, claim_task, requires_cor
 
 logger = logging.getLogger(__name__)
 SCHEDULER_BATCH_SIZE = 500
+RESOURCE_EXPIRY_INTERVAL_SECONDS = 60
 
 
 async def reconcile_stopped_tasks(db):
@@ -65,6 +67,13 @@ async def schedule_once(repo, lease=None):
     await consume_confirmed_failovers(repo)
     await reconcile_deleted_resources(repo)
     await reconcile_deleted_tasks(repo)
+    last_expiry = getattr(repo, "_resource_expiry_last_checked", float("-inf"))
+    if time.monotonic() - last_expiry >= RESOURCE_EXPIRY_INTERVAL_SECONDS:
+        # 调度租约确保全集群仅一个进程执行；维护函数仍逐项重读配置并有CAS围栏。
+        from camera_logs.resources.expiry import expire_resources_once
+
+        repo._resource_expiry_last_checked = time.monotonic()
+        await expire_resources_once(repo)
     await reconcile_authorized_recoveries(repo)
     cutoff = now() - timedelta(seconds=30)
     stale_nodes = [node async for node in db.nodes.find({"heartbeat": {"$lt": cutoff}})]
@@ -195,11 +204,17 @@ async def schedule_once(repo, lease=None):
         if not candidates:
             if task["status"] != "PAUSED":
                 # 候选查询期间用户可能已暂停或停止；旧快照只能回写同一排队意图。
+                # 已消费精确关闭收据时，不能让收尾清空的错误字段掩盖自动重试中的
+                # 故障转移。此处只说明尚未找到合格节点，不把未知连接或候选拒绝
+                # 误报成已迁移；实际领取成功仍由 claim_task 清空该提示。
+                waiting_update = {"status": "PENDING"}
+                if excluded_node_id:
+                    waiting_update["error"] = "故障转移已确认旧连接关闭，暂未找到可接收任务的健康节点，将自动重试"
                 await db.tasks.update_one(
                     {"id": task["id"], "nodeId": None, "desiredState": "RUNNING",
                      "status": task["status"], "runId": task.get("runId"),
                      "generation": task.get("generation"), "resourceDeleted": {"$ne": True}},
-                    {"$set": {"status": "PENDING"}},
+                    {"$set": waiting_update},
                 )
             continue
         node_id = candidates[0][1]

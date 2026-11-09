@@ -9,6 +9,7 @@ from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Gauge, generate_latest
 from pydantic import BaseModel, Field
 
+from camera_logs.administration.audit_object_filter import audit_event_object_clause
 from camera_logs.administration.event_actor_filter import actor_or_ip_clause
 from camera_logs.administration.event_presenter import audit_event_summary_clause
 from camera_logs.administration.event_queries import (
@@ -103,6 +104,7 @@ def install_admin_routes(app):
         summary: str | None = Query(default=None, max_length=128, description='按审计或运行事件的中文摘要字面子串筛选，也兼容输入内部操作或事件代码。'),
         outcome: Annotated[EventOutcome | None, Query(description='按处理结果筛选：PENDING 待处理、SUCCEEDED 成功、FAILED 失败、CANCELLED 取消、UNKNOWN 结果未知。')] = None, request_id: str | None = Query(default=None, alias="requestId", max_length=128, description='按平台分配的请求追踪编号筛选审计或请求记录。'),
         actor_or_ip: str | None = Query(default=None, alias="actorOrIp", max_length=128, description='按操作者显示名称、登录用户名、主体ID或来源IP的字面子串筛选，不区分英文大小写；包含已删除账号的历史记录，空文本不筛选。'),
+        object_value: str | None = Query(default=None, alias="object", max_length=128, description='按审计对象的资源、任务、节点、核心转储等名称、IP 或标识字面子串筛选；包含已删除实体和审计行保留的历史展示快照。'),
         actor_id: str | None = Query(default=None, alias="actor", max_length=128, description='按执行该审计操作的平台用户标识筛选。'),
         task_id: str | None = Query(default=None, alias="taskId", max_length=128, description='只查询关联此采集任务 ID 的事件，ID 由任务列表返回。'),
         start: str | None = Query(default=None, max_length=64, description='事件时间下界，包含该时刻；如 2026-10-19T12:00:00，无时区按北京时间解释。须与 end 同时提供，范围大于零且不超过 31 天。'),
@@ -116,6 +118,8 @@ def install_admin_routes(app):
         }.items() if value}
         if actor_or_ip and actor_or_ip.strip():
             query = {"$and": [query, await actor_or_ip_clause(db, actor_or_ip)]}
+        if object_value and object_value.strip():
+            query = {"$and": [query, await audit_event_object_clause(db, object_value)]}
         if summary:
             query = {"$and": [query, audit_event_summary_clause(summary)]}
         if stamp := _utc_range(start, end):

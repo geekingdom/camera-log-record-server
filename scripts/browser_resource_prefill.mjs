@@ -13,6 +13,7 @@ try {
   for (const width of [1440, 390]) {
     const context = await browser.newContext({ viewport: { width, height: 960 } });
     await context.route('**/api/v1/**', async route => {
+      if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
       const path = new URL(route.request().url()).pathname;
       assert.equal(route.request().method(), 'GET', '验收不得修改真实或模拟资源');
       let body;

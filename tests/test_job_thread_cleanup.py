@@ -76,6 +76,166 @@ async def test_partial_download_cannot_grow_past_shared_snapshot_budget(tmp_path
     assert not (tmp_path / "exports" / ".tmp" / "partial-budget").exists()
 
 
+async def test_same_hour_bad_source_is_excluded_only_after_explicit_partial_choice(tmp_path):
+    """同一小时坏来源不能污染健康成员；默认失败，部分导出仅写健康正文和来源明细。"""
+    repo, healthy = await repository(tmp_path)
+    healthy["hour"] = "2026-11-09T00:00:00+00:00"
+    broken = healthy | {"id": "broken", "path": str(tmp_path / "missing.log")}
+    broken.pop("_id", None)
+    await repo.db.files.insert_one(broken)
+    with pytest.raises(FileNotFoundError):
+        await jobs._download(repo, {"id": "same-hour-full", "files": [healthy, broken]})
+    result = await jobs._download(repo, {"id": "same-hour-partial", "files": [healthy, broken], "allowPartial": True})
+    assert result["partialExport"] is True
+    assert result["missing"] == ["broken"]
+    assert result["unavailableSources"][0]["reason"] == "SOURCE_NOT_FOUND"
+    with tarfile.open(result["resultPath"], "r:gz") as archive:
+        assert archive.extractfile("task-unknown-ip-unknown-time-part-000001.log").read() == b"needle\n"
+
+
+async def test_rebuild_all_bad_source_persists_unavailable_and_creates_no_artifact(tmp_path, monkeypatch):
+    """后段才暴露的唯一坏源不能留下空 tar/ZIP，也必须可向用户解释。"""
+    repo, file = await repository(tmp_path)
+    job = {"id": "rebuild-all-bad", "files": [file], "allowPartial": True}
+    await repo.db.jobs.insert_one(job)
+
+    def source_failure(*_args, **_kwargs):
+        raise jobs.SourceReadError("file", OSError("late source failure"))
+
+    monkeypatch.setattr(jobs, "write_hour_archive", source_failure)
+    with pytest.raises(FileNotFoundError, match="no selected archives"):
+        await jobs._download(repo, job)
+    stored = await repo.db.jobs.find_one({"id": job["id"]})
+    assert stored["unavailableSources"] == [{"nodeId": "node", "hour": None, "fileId": "file",
+                                              "reason": "SOURCE_READ_FAILED", "message": "归档源文件读取失败。"}]
+    assert not (tmp_path / "exports" / job["id"]).exists()
+
+
+async def test_rebuild_partial_uses_only_healthy_artifact_segments(tmp_path, monkeypatch):
+    """同小时后段失效时，重组制品和回执只能声明实际写入的健康成员。"""
+    repo, healthy = await repository(tmp_path)
+    healthy["hour"] = "2026-11-09T00:00:00+00:00"
+    broken_path = tmp_path / "broken.log"
+    broken_path.write_bytes(b"broken\n")
+    broken = healthy | {"id": "broken", "path": str(broken_path)}
+    broken.pop("_id", None)
+    await repo.db.files.insert_one(broken)
+    original = jobs.write_hour_archive
+
+    def source_failure(destination, sources, **kwargs):
+        if any(frozen["id"] == "broken" for frozen, _file, _path, _temporary in sources):
+            raise jobs.SourceReadError("broken", OSError("late source failure"))
+        return original(destination, sources, **kwargs)
+
+    monkeypatch.setattr(jobs, "write_hour_archive", source_failure)
+    result = await jobs._download(repo, {"id": "rebuild-partial", "files": [healthy, broken], "allowPartial": True})
+    assert result["partialExport"] is True
+    assert result["missing"] == ["broken"]
+    assert [segment["fileId"] for segment in result["artifactLogSegments"]] == ["file"]
+    assert result["artifactLogSegmentCount"] == 1
+    with tarfile.open(result["resultPath"], "r:gz") as archive:
+        assert [member.name for member in archive.getmembers()] == ["task-unknown-ip-unknown-time-part-000001.log"]
+        assert archive.extractfile(archive.getmembers()[0]).read() == b"needle\n"
+
+
+async def test_rebuild_output_limit_is_not_classified_as_source_or_retried(tmp_path, monkeypatch):
+    """容量/输出错误必须整体失败，不能隐式变成部分导出或再次重建。"""
+    repo, file = await repository(tmp_path)
+    calls = 0
+
+    def output_failure(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise ValueError("export output exceeds size limit")
+
+    monkeypatch.setattr(jobs, "write_hour_archive", output_failure)
+    with pytest.raises(ValueError, match="export output exceeds size limit"):
+        await jobs._download(repo, {"id": "rebuild-output-limit", "files": [file], "allowPartial": True})
+    assert calls == 1
+    assert not (tmp_path / "exports" / "rebuild-output-limit").exists()
+
+
+async def test_pin_stage_disappearance_is_attributed_and_partial_export_continues(tmp_path, monkeypatch):
+    """pin 与重组之间的竞态消失同样按具体来源归属，并只重新固定健康来源。"""
+    repo, healthy = await repository(tmp_path)
+    broken_path = tmp_path / "broken.log"
+    broken_path.write_bytes(b"broken\n")
+    broken = healthy | {"id": "broken", "path": str(broken_path)}
+    broken.pop("_id", None)
+    await repo.db.files.insert_one(broken)
+    original, calls = jobs.pin_hour_sources, 0
+
+    def disappears(sources, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise jobs.SourceReadError("broken", FileNotFoundError("late pin failure"))
+        return original(sources, *args, **kwargs)
+
+    monkeypatch.setattr(jobs, "pin_hour_sources", disappears)
+    result = await jobs._download(repo, {"id": "pin-race", "files": [healthy, broken], "allowPartial": True})
+    assert calls == 2
+    assert result["missing"] == ["broken"]
+    assert [segment["fileId"] for segment in result["artifactLogSegments"]] == ["file"]
+
+
+async def test_pin_retry_releases_each_failed_attempt_directory(tmp_path, monkeypatch):
+    """连续来源竞态不能把已失败的跨盘 pin 快照留到整个作业结束。"""
+    repo, healthy = await repository(tmp_path)
+    files = [healthy]
+    for identifier in ("broken-first", "broken-second"):
+        path = tmp_path / f"{identifier}.log"
+        path.write_bytes(b"broken\n")
+        broken = healthy | {"id": identifier, "path": str(path)}
+        broken.pop("_id", None)
+        await repo.db.files.insert_one(broken)
+        files.append(broken)
+    original, calls = jobs.pin_hour_sources, 0
+
+    def disappears_twice(sources, directory, **kwargs):
+        nonlocal calls
+        calls += 1
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "large-snapshot.tar.gz").write_bytes(b"reserved")
+        if calls == 1:
+            raise jobs.SourceReadError("broken-first", FileNotFoundError("first pin failure"))
+        if calls == 2:
+            assert not directory.with_name("pinned-0").exists()
+            raise jobs.SourceReadError("broken-second", FileNotFoundError("second pin failure"))
+        assert not directory.with_name("pinned-1").exists()
+        return original(sources, directory, **kwargs)
+
+    monkeypatch.setattr(jobs, "pin_hour_sources", disappears_twice)
+    result = await jobs._download(repo, {"id": "pin-retry-cleanup", "files": files, "allowPartial": True})
+    assert calls == 3
+    assert result["missing"] == ["broken-first", "broken-second"]
+    assert not (tmp_path / "exports" / ".tmp" / "pin-retry-cleanup").exists()
+
+
+async def test_pin_retry_stops_when_failed_attempt_cleanup_cannot_complete(tmp_path, monkeypatch):
+    """失败 pin 的临时副本无法删除时不能继续重试并继续占用共享预留。"""
+    repo, file = await repository(tmp_path)
+    original_pin, original_rmtree, calls = jobs.pin_hour_sources, jobs.shutil.rmtree, 0
+
+    def disappears(_sources, directory, **_kwargs):
+        nonlocal calls
+        calls += 1
+        directory.mkdir(parents=True, exist_ok=True)
+        raise jobs.SourceReadError("file", FileNotFoundError("pin failure"))
+
+    def cleanup(path, *args, **kwargs):
+        if path.name == "pinned-0":
+            raise OSError("cannot remove failed pin")
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(jobs, "pin_hour_sources", disappears)
+    monkeypatch.setattr(jobs.shutil, "rmtree", cleanup)
+    with pytest.raises(OSError, match="cannot remove failed pin"):
+        await jobs._download(repo, {"id": "pin-cleanup-failure", "files": [file], "allowPartial": True})
+    assert calls == 1
+    monkeypatch.setattr(jobs, "pin_hour_sources", original_pin)
+
+
 async def test_zip_overhead_failure_removes_output_and_releases_reservation(tmp_path, monkeypatch):
     """正文总量未超限但 ZIP 目录超限时，整个下载失败并回收所有作业产物。"""
     repo, _ = await repository(tmp_path)

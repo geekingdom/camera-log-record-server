@@ -263,6 +263,18 @@ def _member_name(file: dict[str, Any], index: int) -> str:
     return f"{safe_filename_component(file['nodeId'], fallback='node')}/{safe_filename_component(file['resourceId'], fallback='resource')}/{index + 1}-{file['id'][:12]}-{base}"
 
 
+def _unavailable_source(source: dict[str, Any], error: BaseException) -> dict[str, Any]:
+    """将冻结和跨节点读取故障压缩为安全、可恢复的来源提示。"""
+    if isinstance(error, httpx.TimeoutException): reason, message = "NODE_TIMEOUT", "Coredump 节点读取超时。"
+    elif isinstance(error, httpx.HTTPStatusError):
+        reason, message = (("NODE_UNAUTHORIZED", "Coredump 节点拒绝读取。") if error.response.status_code in (401, 403)
+                           else ("SOURCE_NOT_FOUND", "Coredump 源文件不存在。") if error.response.status_code == 404
+                           else ("NODE_UNAVAILABLE", "Coredump 节点当前不可用。"))
+    elif isinstance(error, FileNotFoundError): reason, message = "SOURCE_NOT_FOUND", "Coredump 源文件不存在或已清理。"
+    else: reason, message = "SOURCE_READ_FAILED", "Coredump 冻结或读取失败。"
+    return {"nodeId": source.get("nodeId"), "fileId": source.get("id"), "reason": reason, "message": message}
+
+
 async def run_export(repo: Any, job: dict[str, Any]) -> dict[str, Any]:
     """作业顺序冻结全部版本，再生成单副本或跨节点 ZIP；取消后删除未发布产物。"""
     root = Path(repo.settings.log_root).resolve() / "exports" / "coredumps"
@@ -270,6 +282,7 @@ async def run_export(repo: Any, job: dict[str, Any]) -> dict[str, Any]:
     limit = int(repo.settings.coredump_export_max_bytes)
     reserved = 0
     heartbeat = None
+    unavailable: list[dict[str, Any]] = list(job.get("unavailableSources") or [])
     if not await _begin_execution(repo, job):
         current = await repo.db.coredump_exports.find_one({"id": job["id"], "workerInstanceId": job.get("workerInstanceId")})
         if current and current.get("status") == "CANCELLED" and current.get("executionState") != "WRITING":
@@ -289,38 +302,53 @@ async def run_export(repo: Any, job: dict[str, Any]) -> dict[str, Any]:
             for source in job["sources"]:
                 if await _cancelled(repo, job):
                     raise asyncio.CancelledError()
-                file = await repo.get("coredump_files", source["id"])
-                if any(file.get(key) != source.get(key) for key in ("nodeId", "resourceId", "version", "source")):
-                    raise RuntimeError("coredump 目录版本已变化")
-                frozen_file = await _freeze(repo, file)
-                reader = await readers.enter_async_context(SnapshotReader(repo, frozen_file))
-                snapshot_readers[frozen_file["id"]] = reader
-                frozen.append(frozen_file)
+                try:
+                    file = await repo.get("coredump_files", source["id"])
+                    if any(file.get(key) != source.get(key) for key in ("nodeId", "resourceId", "version", "source")):
+                        raise RuntimeError("coredump 目录版本已变化")
+                    frozen_file = await _freeze(repo, file)
+                    reader = await readers.enter_async_context(SnapshotReader(repo, frozen_file))
+                    snapshot_readers[frozen_file["id"]] = reader
+                    frozen.append(frozen_file)
+                except Exception as error:
+                    unavailable.append(_unavailable_source(source, error))
+                    if not job.get("allowPartial"):
+                        raise
+            if not frozen:
+                raise FileNotFoundError("no selected coredumps are available")
             for index, file in enumerate(frozen):
                 if await _cancelled(repo, job):
                     raise asyncio.CancelledError()
-                staged.append((file["name"], await _fetch(
-                    repo, file, scratch / f"{index}.core", limit, snapshot_readers[file["id"]],
-                )))
+                try:
+                    staged.append((file, await _fetch(
+                        repo, file, scratch / f"{index}.core", limit, snapshot_readers[file["id"]],
+                    )))
+                except Exception as error:
+                    unavailable.append(_unavailable_source(file, error))
+                    if not job.get("allowPartial"):
+                        raise
+            if not staged:
+                raise FileNotFoundError("no selected coredumps are available")
         if await _cancelled(repo, job):
             raise asyncio.CancelledError()
         await job_thread(output.mkdir, parents=True, exist_ok=True)
         if len(staged) == 1:
-            _name, source = staged[0]; result = output / safe_filename_component(Path(frozen[0]["name"]).name, fallback=frozen[0]["id"])
+            file, source = staged[0]; result = output / safe_filename_component(Path(file["name"]).name, fallback=job["id"])
             await job_thread(copy_limited, source, result, max_output_bytes=limit)
         else:
             result = output / "coredumps.zip"
-            members = [(_member_name(file, index), path) for index, (file, (_name, path)) in enumerate(zip(frozen, staged))]
+            members = [(_member_name(file, index), path) for index, (file, path) in enumerate(staged)]
             await job_thread(write_zip, result, members, limit)
         if await _cancelled(repo, job):
             raise asyncio.CancelledError()
         etag = await job_thread(_digest, result)
         update = {"status": "SUCCEEDED", "resultPath": str(result), "filename": result.name, "reservedBytes": reserved,
-                  "bytes": result.stat().st_size, "etag": f'"{etag}"'}
+                  "bytes": result.stat().st_size, "etag": f'"{etag}"', "partialExport": bool(unavailable),
+                  "unavailableSources": unavailable or None}
     except asyncio.CancelledError:
         update = {"status": "CANCELLED"}
     except Exception as error:  # noqa: BLE001 - 文件、节点和压缩错误统一持久化为作业失败。
-        update = {"status": "FAILED", "error": type(error).__name__}
+        update = {"status": "FAILED", "error": type(error).__name__, "unavailableSources": unavailable or None}
     finally:
         try:
             await job_thread(_remove_directory, scratch)

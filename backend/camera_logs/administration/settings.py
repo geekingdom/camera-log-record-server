@@ -68,6 +68,13 @@ class SettingsModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ResourceExpiryConfig(SettingsModel):
+    """定义资源自动到期删除的显式开关和有限保留期。"""
+
+    enabled: bool = Field(default=False, description='是否启用设备资源自动到期软删除；默认 false，关闭时后台不扫描资源。')
+    days: int = Field(default=30, ge=1, le=365, strict=True, description='资源自创建时间起保留的天数，整数1至365；超过该期限后由低频维护任务软删除。')
+
+
 class PlatformSettingsPatch(SettingsModel):
     """平台保留期更新携带乐观锁版本，避免后写覆盖其他管理员修改。"""
 
@@ -83,6 +90,7 @@ class PlatformSettingsPatch(SettingsModel):
                                       description="单个原始日志分片最大大小，单位MiB；取值为10至510的5 MiB步长，或512。Worker每秒刷新，刷新成功后新分片生效；已打开分片按原上限收尾；下载作业启动时固定该值。")
     resourceMonitor: ResourceMonitorConfig | None = Field(default=None, description='管理员维护的设备 CPU 与内存采样配置，保存后下一轮采样生效。')
     recordRetention: RecordRetentionConfig | None = Field(default=None, description='审计、运行事件及已结束运行明细的保留天数；0禁用对应维护，活动及不确定引用继续保护。')
+    resourceExpiry: ResourceExpiryConfig | None = Field(default=None, description='设备资源按创建时间自动软删除配置；默认关闭，启用后仅标记超期资源并沿用任务停止和连接隔离收尾，不删除原始日志。')
     version: int = Field(ge=1, strict=True, description='当前配置版本号，用于乐观锁并发修改校验。')
 
     @field_validator("logSegmentMiB")
@@ -262,6 +270,7 @@ async def _platform_settings(repo, *, session=None) -> dict:
                            "logSegmentMiB": DEFAULT_LOG_SEGMENT_MIB,
                            "resourceMonitor": default_monitor_config(),
                            "recordRetention": retention_config(),
+                           "resourceExpiry": ResourceExpiryConfig().model_dump(),
                            "version": 1, "createdAt": timestamp, "updatedAt": timestamp}},
         upsert=True,
         return_document=ReturnDocument.AFTER,
@@ -273,13 +282,14 @@ def _public_platform_settings(document: dict, repo) -> dict:
     """投影管理员平台配置，历史记录缺少的新字段只在响应中使用兼容默认值。"""
     result = {key: document.get(key) for key in ("retentionDays", "clusterCapacity", "liveLogBufferMiB",
                                                   "serviceLogRetentionDays", "logSegmentMiB", "resourceMonitor",
-                                                  "version", "updatedAt")}
+                                                  "resourceExpiry", "version", "updatedAt")}
     result["resourceMonitor"] = parse_monitor_config(result.get("resourceMonitor"))
     result["recordRetention"] = retention_config(document.get("recordRetention"))
     result["clusterCapacity"] = result["clusterCapacity"] or repo.settings.cluster_capacity
     result["liveLogBufferMiB"] = result["liveLogBufferMiB"] or DEFAULT_LIVE_LOG_BUFFER_MIB
     result["serviceLogRetentionDays"] = result["serviceLogRetentionDays"] or DEFAULT_SERVICE_LOG_RETENTION_DAYS
     result["logSegmentMiB"] = normalize_log_segment_mib(result["logSegmentMiB"])
+    result["resourceExpiry"] = ResourceExpiryConfig.model_validate(result.get("resourceExpiry") or {}).model_dump()
     return result
 
 
@@ -322,6 +332,8 @@ def install_settings_routes(app):
                               if body.logSegmentMiB is not None else {}),
                            **({"recordRetention": body.recordRetention.model_dump()}
                               if body.recordRetention is not None else {}),
+                           **({"resourceExpiry": body.resourceExpiry.model_dump()}
+                              if body.resourceExpiry is not None else {}),
                            **({"resourceMonitor": parse_monitor_config(body.resourceMonitor.model_dump())}
                               if body.resourceMonitor is not None else {})},
                  "$inc": {"version": 1}},

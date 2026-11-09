@@ -127,4 +127,10 @@ EXPORT = obj("Coredump 导出异步作业公开状态。", {
     "startedAt": field("string", "开始冻结与压缩时间。", nullable=True), "completedAt": field("string", "终态完成时间。", nullable=True),
     "filename": field("string", "SUCCEEDED 时的 ZIP 文件名。", nullable=True), "bytes": field("integer", "SUCCEEDED 时的 ZIP 字节数。", nullable=True),
     "etag": field("string", "SUCCEEDED 时的产物版本标识。", nullable=True), "error": field("string", "FAILED 或 CANCELLED 时的错误说明。", nullable=True),
+    "allowPartial": field("boolean", "创建时是否明确允许排除不可用 Coredump。", nullable=True),
+    "partialExport": field("boolean", "SUCCEEDED 时是否仅包含可读的部分来源。", nullable=True),
+    "unavailableSources": array("预检或执行期排除的安全来源明细。", obj("不可用 Coredump 来源。", {
+        "nodeId": field("string", "Worker 标识。", nullable=True), "fileId": field("string", "Coredump 文件标识。", nullable=True),
+        "reason": field("string", "安全失败原因码。"), "message": field("string", "已脱敏说明。"),
+    }, ("nodeId", "fileId", "reason", "message")), nullable=True),
 }, ("id", "kind", "status", "createdAt", "expiresAt"))

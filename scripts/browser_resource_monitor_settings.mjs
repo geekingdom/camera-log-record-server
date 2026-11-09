@@ -22,6 +22,7 @@ try {
     const context = await browser.newContext({ viewport: { width, height: 900 } });
     await context.addInitScript(() => sessionStorage.setItem("camera-log-record-token", "monitor-settings-fixture"));
     await context.route("**/api/v1/**", route => {
+      if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
       const request = route.request(), path = new URL(request.url()).pathname;
       const json = body => route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
       if (path === "/api/v1/auth/me") return json({ user: { id: "admin", username: "admin", displayName: "监控验收", isAdmin: true, enabled: true, scopes: ["*"] } });

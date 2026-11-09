@@ -51,6 +51,10 @@ def test_service_token_uses_default_coredump_permissions_and_obeys_live_revocati
     with TestClient(app, client=(CLIENT_IP, 46000)) as client:
         client.headers["Authorization"] = "Bearer " + BOOTSTRAP
         repo = client.app.state.repo
+        client.portal.call(repo.db.nodes.insert_one, {
+            "id": "node-a", "heartbeat": now(), "accepting": False,
+            "storageAdmission": {"downloadBlocked": False},
+        })
         client.portal.call(repo.db.resources.insert_one, {
             "id": "shared-camera", "name": "他人设备", "kind": "HIKVISION_NETWORK",
             "ip": "192.0.2.41", "authenticatedAt": now(), "createdBy": "other-user",

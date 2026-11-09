@@ -103,6 +103,14 @@ class CommonCommandPatch(Model):
 
 class ScheduledCommand(InitialCommand):
     """在基础命令字段上增加计划任务标识、执行次数和间隔。"""
+    @field_validator("command")
+    @classmethod
+    def reject_output_control(cls, value):
+        """检查整条定时命令，包括分号组合；输出开关只允许在初始化中配置。"""
+        if any(command in value.casefold() for command in ("outputopen", "outputclose")):
+            raise ValueError("定时命令禁止包含outputOpen或outputClose（含分号组合命令）")
+        return value
+
     id: str = Field(default_factory=new_id, max_length=64, description='对象、命令配置或节点的稳定唯一标识。')
     totalExecutions: int = Field(default=1, gt=0, le=1_000_000, strict=True, description='该定时命令在一次任务运行中最多发起的发送次数。')
     intervalSeconds: int = Field(default=60, gt=0, le=31_536_000, strict=True, description='同一条定时命令两次发送之间等待的秒数。')

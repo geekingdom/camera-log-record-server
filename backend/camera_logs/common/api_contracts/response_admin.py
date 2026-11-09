@@ -68,6 +68,14 @@ PLATFORM_SETTINGS = obj(
             },
             ("auditDays", "eventDays", "runDays"),
         ),
+        "resourceExpiry": obj(
+            "设备资源创建时间保留策略；启用后仅软删除资源并走既有任务停止与连接回收。",
+            {
+                "enabled": field("boolean", "是否启用资源自动到期删除；默认关闭。"),
+                "days": field("integer", "资源创建后自动到期删除的天数，范围1至365。"),
+            },
+            ("enabled", "days"),
+        ),
         "version": field("integer", "乐观锁版本，更新时必须提交当前版本。"),
         "updatedAt": field("string", "最近配置更新时间。"),
     },
@@ -79,6 +87,7 @@ PLATFORM_SETTINGS = obj(
         "logSegmentMiB",
         "resourceMonitor",
         "recordRetention",
+        "resourceExpiry",
         "version",
         "updatedAt",
     ),

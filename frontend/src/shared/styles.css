@@ -222,6 +222,14 @@ code { font-size: 11px; white-space: normal; word-break: break-all; }
   .sidebar-collapsed .sidebar { display: none; }
   .main-column { min-height: calc(100vh - 120px); }
   .topbar { min-height: 48px; padding: 0 16px; }
+  /* 公告入口增加后，窄屏优先保留操作按钮，当前位置单行省略而不挤成竖排。 */
+  .topbar { gap: 4px; }
+  .breadcrumb { min-width: 0; gap: 4px; white-space: nowrap; }
+  .breadcrumb > span, .breadcrumb > svg { display: none; }
+  .breadcrumb strong { overflow: hidden; text-overflow: ellipsis; }
+  .breadcrumb > .el-button, .topbar-actions { flex-shrink: 0; }
+  .topbar-actions { gap: 4px; }
+  .topbar-actions .el-button + .el-button { margin-left: 0; }
   .refresh-time { display: none; }
   .workspace { padding: 0 16px 24px; }
   .page-head { padding: 24px 0 22px; gap: 10px; }

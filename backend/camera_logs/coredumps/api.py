@@ -6,6 +6,7 @@ from typing import Annotated, Any
 from fastapi import Depends, HTTPException, Query, Request, Response
 from fastapi import Path as ApiPath
 
+from camera_logs.common.api_errors import UnavailableSourcesError
 from camera_logs.common.api_time import parse_api_datetime
 from camera_logs.common.audited_mutations import audited_create, audited_mutation
 from camera_logs.common.database import now, public
@@ -14,6 +15,7 @@ from camera_logs.coredumps.models import CoredumpExportCreate
 from camera_logs.coredumps.presence import visible_coredump_query
 from camera_logs.logs.api import proxy_file
 from camera_logs.logs.download_sessions import issue_download_ticket
+from camera_logs.logs.export_coordination import choose_coordinator
 
 
 def _view(document: dict[str, Any]) -> dict[str, Any]:
@@ -21,7 +23,7 @@ def _view(document: dict[str, Any]) -> dict[str, Any]:
     allowed = {"id", "kind", "status", "resourceId", "nodeId", "name", "size", "receivedAt", "firstSeenAt",
                "sourceModifiedAt", "sourceState", "sourceStableAt", "sourceObservedAt", "sourceUnchangedSince",
                "updatedAt", "version", "createdAt", "expiresAt", "startedAt", "completedAt", "filename", "bytes",
-               "etag", "error"}
+               "etag", "error", "allowPartial", "partialExport", "unavailableSources"}
     return {key: value for key, value in public(document).items() if key in allowed}
 
 
@@ -39,6 +41,14 @@ def _direct_source_available(document: dict[str, Any]) -> bool:
         and document.get("sourcePresent") is True
         and bool(document.get("source"))
     )
+
+
+def _unavailable_source(document: dict[str, Any]) -> dict[str, Any] | None:
+    """预检仅报告目录事实，禁止把 NFS 路径和节点地址带给浏览器。"""
+    if _direct_source_available(document) or (document.get("status") == "FROZEN" and document.get("snapshot")):
+        return None
+    return {"nodeId": document.get("nodeId"), "fileId": document.get("id"),
+            "reason": "SOURCE_NOT_STABLE", "message": "Coredump 尚未稳定或当前不可读取。"}
 
 
 async def _resource(repo, user, identifier: str) -> dict[str, Any]:
@@ -87,16 +97,25 @@ def install_coredump_routes(app):
         files = [await repo().get("coredump_files", identifier) for identifier in body.fileIds]
         if len({item["id"] for item in files}) != len(files):
             raise HTTPException(422, "coredump 文件不能重复")
+        for item in files:
+            await _resource(repo(), user, item["resourceId"])
+        unavailable = [item for file in files if (item := _unavailable_source(file))]
+        if unavailable and not body.allowPartial:
+            raise UnavailableSourcesError("部分 Coredump 当前不可用，请停止或明确仅导出可用文件。", unavailable)
+        usable = [item for item in files if _unavailable_source(item) is None]
+        if not usable:
+            raise UnavailableSourcesError("所选 Coredump 均不可用，未创建部分导出。", unavailable)
+        if body.allowPartial:
+            files = usable
         estimate = sum(int(item.get("size", 0)) for item in files)
         if estimate > int(repo().settings.coredump_export_max_bytes):
             raise HTTPException(413, "coredump 导出超过产物上限")
-        for item in files:
-            await _resource(repo(), user, item["resourceId"])
-        coordinator = files[0]["nodeId"]
+        coordinator = await choose_coordinator(repo(), (item["nodeId"] for item in files))
         async def prepare(identifier):
             stamp = now()
             return {"id": identifier, "kind": "COREDUMP_EXPORT", "status": "QUEUED", "actor": user["id"],
-                    "fileIds": body.fileIds, "sources": [{"id": item["id"], "nodeId": item["nodeId"],
+                    "fileIds": [item["id"] for item in files], "allowPartial": body.allowPartial,
+                    "unavailableSources": unavailable or None, "sources": [{"id": item["id"], "nodeId": item["nodeId"],
                         "resourceId": item["resourceId"], "version": item["version"], "source": item["source"]} for item in files],
                     "coordinatorNodeId": coordinator, "estimatedBytes": estimate, "createdAt": stamp,
                     "expiresAt": stamp + timedelta(hours=repo().settings.coredump_retention_hours)}

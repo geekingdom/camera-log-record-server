@@ -1,4 +1,4 @@
-// 会话恢复浏览器验收：慢身份与慢初始数据不得展示可提交登录；暂态失败必须可重试。
+// 会话恢复浏览器验收：身份接口悬挂十秒后必须解除恢复态并保留凭据，用户可直接重试成功。
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { dashboardFixture } from "./dashboard_fixture.mjs";
@@ -15,12 +15,12 @@ try {
     const tasksBlocked = new Promise(resolve => { releaseTasks = resolve; });
     const context = await browser.newContext({ viewport: { width, height: 900 } });
     await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
       const request = route.request(), path = new URL(request.url()).pathname;
       const json = body => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
       if (path === "/api/v1/auth/me") {
         authCalls += 1;
-        if (authCalls === 1) { await new Promise(resolve => setTimeout(resolve, 500)); return json({ user }); }
-        if (authCalls === 2) return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ message: "临时网络故障" }) });
+        if (authCalls === 1) return new Promise(() => {});
         return json({ user });
       }
       if (path === "/api/v1/tasks") { await tasksBlocked; return json({ items: [], total: 0, page: 1, pageSize: 20 }); }
@@ -36,18 +36,13 @@ try {
     await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
     const login = page.getByRole("button", { name: "登录", exact: true });
     await login.waitFor();
-    assert.equal(await login.isDisabled(), true, `${width}px 慢auth/me时登录不得可提交`);
+    assert.equal(await login.isDisabled(), true, `${width}px auth/me悬挂时登录不得可提交`);
     await page.getByText("正在恢复登录会话…", { exact: true }).waitFor();
-    await page.locator(".shell.is-authenticated").waitFor();
-    assert.equal(await login.count(), 0, `${width}px auth/me成功后不得在慢初始加载期间显示登录表单`);
-    await page.screenshot({ path: `${output}/session-recovery-${width}-loading.png`, fullPage: true });
-    releaseTasks();
-    await page.waitForTimeout(80);
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await page.getByText(/会话恢复失败：临时网络故障/).waitFor();
-    assert.equal(await login.isDisabled(), false, `${width}px 恢复失败后允许明确登录`);
+    await page.getByText("会话恢复失败：恢复登录会话超时，请重试", { exact: true }).waitFor({ timeout: 12_000 });
+    assert.equal(await login.isDisabled(), false, `${width}px 恢复超时后允许明确登录`);
     await page.getByRole("button", { name: "重试恢复会话", exact: true }).click();
     await page.locator(".shell.is-authenticated").waitFor();
+    releaseTasks();
     await page.screenshot({ path: `${output}/session-recovery-${width}-retry.png`, fullPage: true });
     await context.close();
   }

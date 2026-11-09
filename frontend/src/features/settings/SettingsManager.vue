@@ -29,6 +29,8 @@ const clusterCapacity = ref(500);
 const liveLogBufferMiB = ref(10);
 const serviceLogRetentionDays = ref(7);
 const logSegmentMiB = ref(10);
+const resourceExpiryEnabled = ref(false);
+const resourceExpiryDays = ref(30);
 const nodes = ref<NodeConfig[]>([]);
 const nodeDialog = ref(false);
 const editingNode = ref<NodeConfig>();
@@ -70,6 +72,8 @@ async function load() {
     liveLogBufferMiB.value = platform.liveLogBufferMiB ?? 10;
     serviceLogRetentionDays.value = platform.serviceLogRetentionDays ?? 7;
     logSegmentMiB.value = platform.logSegmentMiB ?? 10;
+    resourceExpiryEnabled.value = platform.resourceExpiry?.enabled ?? false;
+    resourceExpiryDays.value = platform.resourceExpiry?.days ?? 30;
     nodes.value = nodeList.items;
   } catch (error) {
     if (error instanceof ApiError && error.status === 403) forbidden.value = true;
@@ -85,15 +89,17 @@ async function savePlatformSettings() {
     ElMessage.warning("日志分片大小应为 10 至 510 MiB 的 5 MiB 步长，或 512 MiB");
     return;
   }
-  if (!await confirmAction(`确认保存设备日志保留 ${retentionDays.value} 天、日志分片 ${logSegmentMiB.value} MiB、服务运行日志保留 ${serviceLogRetentionDays.value} 天、集群总并发上限 ${clusterCapacity.value} 个任务、实时日志内存上限 ${liveLogBufferMiB.value} MiB 吗？`, "确认保存配置")) return;
+  if (!await confirmAction(`确认保存设备日志保留 ${retentionDays.value} 天、日志分片 ${logSegmentMiB.value} MiB、服务运行日志保留 ${serviceLogRetentionDays.value} 天、资源自动到期删除${resourceExpiryEnabled.value ? `已启用（${resourceExpiryDays.value} 天）` : "已关闭"}、集群总并发上限 ${clusterCapacity.value} 个任务、实时日志内存上限 ${liveLogBufferMiB.value} MiB 吗？`, "确认保存配置")) return;
   savingRetention.value = true;
   try {
-    settings.value = await settingsApi.updatePlatform({ retentionDays: retentionDays.value, clusterCapacity: clusterCapacity.value, liveLogBufferMiB: liveLogBufferMiB.value, serviceLogRetentionDays: serviceLogRetentionDays.value, logSegmentMiB: logSegmentMiB.value, version: settings.value.version });
+    settings.value = await settingsApi.updatePlatform({ retentionDays: retentionDays.value, clusterCapacity: clusterCapacity.value, liveLogBufferMiB: liveLogBufferMiB.value, serviceLogRetentionDays: serviceLogRetentionDays.value, logSegmentMiB: logSegmentMiB.value, resourceExpiry: { enabled: resourceExpiryEnabled.value, days: resourceExpiryDays.value }, version: settings.value.version });
     retentionDays.value = settings.value.retentionDays;
     clusterCapacity.value = normalizeCapacity(settings.value.clusterCapacity ?? clusterCapacity.value, MAX_CLUSTER_CAPACITY);
     liveLogBufferMiB.value = settings.value.liveLogBufferMiB;
     serviceLogRetentionDays.value = settings.value.serviceLogRetentionDays;
     logSegmentMiB.value = settings.value.logSegmentMiB;
+    resourceExpiryEnabled.value = settings.value.resourceExpiry.enabled;
+    resourceExpiryDays.value = settings.value.resourceExpiry.days;
     ElMessage.success("平台配置已保存");
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) {
@@ -207,6 +213,10 @@ onMounted(() => void load());
         <section class="settings-band">
           <div><h4>服务运行日志保留</h4><p>API 与 Worker 按上海日期目录保存 JSONL，当天每 20 MiB 分片；达到保留期后仅清理本服务的过期日期目录。</p></div>
           <div class="retention-control"><el-input-number v-model="serviceLogRetentionDays" :min="1" :max="3650" controls-position="right" aria-label="服务运行日志保留天数" /><span>天</span></div>
+        </section>
+        <section class="settings-band">
+          <div><h4>资源自动到期删除</h4><p>按设备资源创建时间低频扫描。启用后只软删除超过期限的设备资源，并请求关联采集任务受控停止和连接回收；不会删除原始日志、归档或下载制品。</p></div>
+          <div class="retention-control resource-expiry-control"><el-switch v-model="resourceExpiryEnabled" aria-label="启用资源自动到期删除" active-text="启用" inactive-text="关闭" /><el-input-number v-model="resourceExpiryDays" :min="1" :max="365" :precision="0" :disabled="!resourceExpiryEnabled" controls-position="right" aria-label="资源自动到期删除天数" /><span>天</span></div>
         </section>
         <section class="settings-band">
           <div><h4>集群总并发上限</h4><p>所有节点同时运行的采集任务总数上限；节点容量仍会分别限制单节点并发。</p></div>

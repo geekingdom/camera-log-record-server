@@ -47,7 +47,7 @@ const filters = computed<QueryFilters>(() => {
     level: level.value, requestId: requestId.value.trim(),
   };
   if (activeTab.value === "audit") return {
-    ...shared, summary: primary.value.trim(), actorOrIp: actorOrIp.value.trim(), taskId: taskId.value.trim(), outcome: outcome.value,
+    ...shared, summary: primary.value.trim(), object: object.value.trim(), actorOrIp: actorOrIp.value.trim(), taskId: taskId.value.trim(), outcome: outcome.value,
   };
   if (activeTab.value === "runtime") return {
     ...shared, summary: primary.value.trim(), object: object.value.trim(), taskId: taskId.value.trim(), nodeId: nodeId.value.trim(), outcome: outcome.value,
@@ -210,7 +210,7 @@ void load();
         </div>
         <div class="audit-filters">
           <el-input v-model="primary" :placeholder="primaryPlaceholder" :aria-label="`按${primaryLabel}筛选`" @keyup.enter="applyFilters"><template #prepend>{{ primaryLabel }}</template></el-input>
-          <el-input v-if="activeTab === 'runtime'" v-model="object" placeholder="名称、IP 或 ID" aria-label="按对象筛选" @keyup.enter="applyFilters"><template #prepend>对象</template></el-input>
+          <el-input v-if="activeTab === 'audit' || activeTab === 'runtime'" v-model="object" placeholder="名称、IP 或 ID" aria-label="按对象筛选" @keyup.enter="applyFilters"><template #prepend>对象</template></el-input>
           <el-select v-model="level" clearable placeholder="级别" aria-label="按级别筛选"><el-option label="信息" value="INFO" /><el-option label="警告" value="WARNING" /><el-option label="错误" value="ERROR" /></el-select>
           <el-select v-model="outcome" clearable placeholder="结果" aria-label="按结果筛选"><el-option label="成功" value="SUCCEEDED" /><el-option label="失败" value="FAILED" /><el-option label="处理中" value="PENDING" /><el-option label="已取消" value="CANCELLED" /><el-option label="未知" value="UNKNOWN" /></el-select>
           <el-input v-model="requestId" placeholder="请求编号" aria-label="按请求编号筛选" @keyup.enter="applyFilters" />

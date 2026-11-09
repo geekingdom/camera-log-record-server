@@ -3,7 +3,7 @@
 import { onBeforeUnmount, ref, watch } from "vue";
 import { Download, FileSearch, RefreshCw, X } from "lucide-vue-next";
 import { ElMessage } from "element-plus";
-import { api } from "../../shared/api";
+import { ApiError, api } from "../../shared/api";
 import { confirmAction } from "../../shared/confirm";
 import type { LogFile, LogHour } from "../../shared/types";
 import HourFragments from "./HourFragments.vue";
@@ -49,8 +49,7 @@ const hours = ref<LogHour[]>([]),
   selected = ref<string[]>([]),
   keyword = ref("");
 const results = ref<Record<string, unknown>[]>([]),
-  busy = ref(false),
-  allowPartial = ref(false);
+  busy = ref(false);
 const status = ref(""),
   truncated = ref(false);
 const searchResultStatus = ref("");
@@ -62,6 +61,15 @@ let fileLookupGeneration = 0;
 let runningJob: { id: string; kind: "downloads" | "log-searches" } | undefined;
 function fail(error: unknown) {
   ElMessage.error(error instanceof Error ? error.message : "操作失败");
+}
+function unavailableText(error: unknown) {
+  const details = error instanceof ApiError ? error.details as { unavailable?: { nodeId?: string; hour?: string; fileId?: string; message: string }[] } : undefined;
+  return details?.unavailable?.map(item => [item.nodeId && `节点 ${item.nodeId}`, item.hour && `小时 ${item.hour}`, item.fileId && `文件 ${item.fileId}`, item.message].filter(Boolean).join("，")).join("\n") ?? "";
+}
+class DownloadUnavailableError extends Error {
+  constructor(readonly unavailable: { nodeId?: string | null; hour?: string | null; fileId?: string | null; message: string }[]) {
+    super("下载执行期间部分来源不可用");
+  }
 }
 async function load() {
   const workspace = generation;
@@ -102,6 +110,8 @@ async function poll(
       if (current !== jobGeneration) throw new Error("页面已切换");
     }
     if (job.status === "SUCCEEDED") return job;
+    if (kind === "downloads" && job.status === "FAILED" && "unavailableSources" in job && job.unavailableSources?.length)
+      throw new DownloadUnavailableError(job.unavailableSources);
     if (["FAILED", "CANCELLED", "EXPIRED"].includes(job.status))
       throw new Error(job.error || "作业状态：" + job.status);
     await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -114,14 +124,25 @@ async function download() {
   busy.value = true;
   progress.value = 0;
   try {
-    const job = await api.download(
-      props.taskId,
-      selected.value,
-      allowPartial.value,
-    );
+    let job, partialChosen = false;
+    try { job = await api.download(props.taskId, selected.value, false); }
+    catch (error) {
+      const detail = unavailableText(error);
+      if (!detail || !(await confirmAction(`${detail}\n仅下载其余可用日志？`, "存在不可用日志"))) throw error;
+      job = await api.download(props.taskId, selected.value, true); partialChosen = true;
+    }
     if (current !== jobGeneration) return;
     runningJob = { id: job.id, kind: "downloads" };
-    const finished = await poll(job.id, "downloads", current);
+    let finished;
+    try { finished = await poll(job.id, "downloads", current); }
+    catch (error) {
+      if (!(error instanceof DownloadUnavailableError) || partialChosen || current !== jobGeneration ||
+          !(await confirmAction(error.unavailable.map(item => [item.nodeId && `节点 ${item.nodeId}`, item.hour && `小时 ${item.hour}`, item.fileId && `文件 ${item.fileId}`, item.message].filter(Boolean).join("，")).join("\n") + "\n仅下载其余可用日志？", "执行期发现不可用日志"))) throw error;
+      partialChosen = true;
+      job = await api.download(props.taskId, selected.value, true);
+      runningJob = { id: job.id, kind: "downloads" };
+      finished = await poll(job.id, "downloads", current);
+    }
     if (current !== jobGeneration) return;
     const link = document.createElement("a");
     link.href = api.downloadContentUrl(job.id);
@@ -303,8 +324,7 @@ onBeforeUnmount(() => {
     </div>
     <el-pagination v-if="hourTotal > 24" v-model:current-page="hourPage" :page-size="24" :total="hourTotal" layout="total, prev, pager, next" />
     <div class="archive-controls">
-      <el-checkbox v-model="allowPartial">允许部分片段不可用</el-checkbox
-      ><el-button v-if="props.canDownload"
+      <el-button v-if="props.canDownload"
         :icon="Download"
         :disabled="busy || !selected.length"
         @click="download"

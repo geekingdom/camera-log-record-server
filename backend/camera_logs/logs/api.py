@@ -260,7 +260,7 @@ def install_log_routes(app):
         fields = {key: 1 for key in ("id", "kind", "taskId", "nodeId", "status", "createdAt", "updatedAt",
             "expiresAt", "artifactCreatedAt", "artifactRetentionDays", "filename", "bytes", "progress", "error",
             "resultPath", "outputExecutionState", "outputCleanupState", "createdBy", "createdByName",
-            "actor", "artifactLogSegmentCount")}
+            "actor", "artifactLogSegmentCount", "partialExport", "unavailableSources")}
         fields["artifactLogSegments"] = {"$slice": 8}
         cursor = repo().db.jobs.find(query, fields).sort([("createdAt", -1), ("id", -1)]).skip((page - 1) * pageSize).limit(pageSize)
         items = []

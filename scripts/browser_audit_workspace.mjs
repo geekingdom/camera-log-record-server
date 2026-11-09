@@ -72,6 +72,8 @@ async function login() {
       .getByRole("button", { name: "确认", exact: true }).click();
     await passwordDialog.waitFor({ state: "hidden" });
   }
+  // 新会话按平台规则进入资源看板；明确导航后再检查资源页，避免依赖登录前的Hash。
+  await page.getByRole("tab", { name: "设备资源", exact: true }).click();
   await page.getByRole("heading", { name: "设备资源", exact: true }).waitFor();
   const session = await page.evaluate(async () => ({
     status: (await fetch("/api/v1/auth/me", { credentials: "same-origin" })).status,
@@ -138,6 +140,11 @@ async function verifyWorkspace() {
   await selectFirstRecord("审计记录详情");
   await page.keyboard.press("Escape");
   await page.getByRole("dialog", { name: "审计记录详情", exact: true }).waitFor({ state: "hidden" });
+  await page.getByLabel("按对象筛选", { exact: true }).fill("审计对象验收");
+  const auditObject = await waitForApi("/api/v1/audit-events", () => page.getByRole("button", { name: "查询", exact: true }).click());
+  if (new URL(auditObject.url()).searchParams.get("object") !== "审计对象验收")
+    throw new Error("审计记录未提交对象筛选");
+  await page.getByLabel("按对象筛选", { exact: true }).fill("");
   await page.getByLabel("按事件摘要筛选", { exact: true }).fill("用户登录");
   const auditSummary = await waitForApi("/api/v1/audit-events", () => page.getByRole("button", { name: "查询", exact: true }).click());
   if (new URL(auditSummary.url()).searchParams.get("summary") !== "用户登录")

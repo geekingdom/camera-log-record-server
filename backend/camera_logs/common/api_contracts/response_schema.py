@@ -46,6 +46,22 @@ def error_schema(details: bool = False) -> dict[str, Any]:
     return obj("统一错误响应。", {"error": obj("错误内容。", properties, required)}, ("error",))
 
 
+def unavailable_sources_error_schema() -> dict[str, Any]:
+    """下载预检专用明细，字段白名单避免普通异常携带任意对象出站。"""
+    source = obj("一个不可用的日志或 Coredump 来源。", {
+        "nodeId": field("string", "来源 Worker 标识；无法归属时为 null。", nullable=True),
+        "hour": field("string", "受影响日志小时；Coredump 时为 null。", nullable=True),
+        "fileId": field("string", "公开目录文件标识；未知小时时为 null。", nullable=True),
+        "reason": field("string", "安全失败原因码。"), "message": field("string", "面向操作员的已脱敏说明。"),
+    }, ("nodeId", "hour", "fileId", "reason", "message"))
+    return obj("不可用来源错误响应。", {"error": obj("错误内容。", {
+        "code": field("string", "固定为 UNAVAILABLE_SOURCES。", const="UNAVAILABLE_SOURCES"),
+        "message": field("string", "已脱敏的总体说明。"),
+        "details": obj("不可用来源列表。", {"unavailable": array("不可用来源。", source)}, ("unavailable",)),
+        "requestId": field("string", "本次请求追踪编号。", nullable=True),
+    }, ("code", "message", "details", "requestId"))}, ("error",))
+
+
 def batch_authentication_error_schema() -> dict[str, Any]:
     """定义批量设备认证失败的逐项安全错误，不复用输入校验明细形状。"""
     details = obj("批量认证失败明细。", {

@@ -25,7 +25,11 @@ async def verify(uri: str) -> None:
         repo = Repository(client[database_name], settings)
         await repo.initialize()
         indexes = await repo.db.node_runtime_history.index_information()
-        assert {"node_runtime_history_node_bucket_unique", "node_runtime_history_expires_ttl"} <= set(indexes)
+        assert "node_runtime_history_expires_ttl" not in indexes
+        cleanup = indexes.get("node_runtime_history_expires_cleanup")
+        assert cleanup and cleanup["key"] == [("expiresAt", 1), ("_id", 1)]
+        assert "expireAfterSeconds" not in cleanup
+        assert "node_runtime_history_node_bucket_unique" in indexes
         stamp = datetime.now(UTC).replace(second=0, microsecond=0)
         await repo.db.nodes.insert_one({"id": "node", "heartbeat": stamp, "accepting": True, "capacity": 10,
                                         "activeTasks": 1, "writeLatencyMs": 10, "diskPercent": 10,

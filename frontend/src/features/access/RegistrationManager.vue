@@ -14,6 +14,7 @@ import {
   type PermissionDirectoryItem,
 } from "./userManagerPermissions";
 
+const emit = defineEmits<{ changed: [] }>();
 const rows = ref<RegistrationRequest[]>([]),
   total = ref(0),
   page = ref(1),
@@ -175,6 +176,7 @@ async function submitReview() {
   reviewing.value = false;
   target.value = undefined;
   await load();
+  emit("changed");
 }
 onMounted(() => {
   void Promise.all([load(), loadPermissions()]);
@@ -221,37 +223,44 @@ onBeforeUnmount(() => {
         >
       </div>
     </div>
-    <el-form class="filters" inline @submit.prevent="applyFilters"
-      ><el-form-item label="状态"
-        ><el-select
-          v-model="filters.status"
-          clearable
-          placeholder="全部"
-          style="width: 110px"
-          ><el-option label="待审批" value="PENDING" /><el-option
-            label="已批准"
-            value="APPROVED" /><el-option
-            label="已拒绝"
-            value="REJECTED" /></el-select></el-form-item
-      ><el-form-item label="综合查询"
-        ><el-input v-model="filters.search" clearable /></el-form-item
-      ><el-form-item label="用户名"
-        ><el-input v-model="filters.username" clearable /></el-form-item
-      ><el-form-item label="显示名称"
-        ><el-input v-model="filters.displayName" clearable /></el-form-item
-      ><el-form-item label="申请时间"
-        ><el-date-picker
-          v-model="filters.start"
-          type="datetime"
-          value-format="YYYY-MM-DDTHH:mm:ss+08:00" /><span>至</span
-        ><el-date-picker
-          v-model="filters.end"
-          type="datetime"
-          value-format="YYYY-MM-DDTHH:mm:ss+08:00" /></el-form-item
-      ><el-button type="primary" :icon="Search" @click="applyFilters"
-        >查询</el-button
-      ></el-form
-    >
+    <el-form class="access-filter-grid registration-filter-grid" @submit.prevent="applyFilters">
+      <el-form-item label="状态">
+        <el-select v-model="filters.status" clearable placeholder="全部" aria-label="按申请状态筛选">
+          <el-option label="待审批" value="PENDING" />
+          <el-option label="已批准" value="APPROVED" />
+          <el-option label="已拒绝" value="REJECTED" />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="综合查询">
+        <el-input v-model="filters.search" clearable aria-label="综合查询注册申请" />
+      </el-form-item>
+      <el-form-item label="用户名">
+        <el-input v-model="filters.username" clearable aria-label="按用户名筛选注册申请" />
+      </el-form-item>
+      <el-form-item label="显示名称">
+        <el-input v-model="filters.displayName" clearable aria-label="按显示名称筛选注册申请" />
+      </el-form-item>
+      <el-form-item class="date-range-filter" label="申请时间">
+        <div class="date-range-controls">
+          <el-date-picker
+            v-model="filters.start"
+            type="datetime"
+            aria-label="申请开始时间"
+            value-format="YYYY-MM-DDTHH:mm:ss+08:00"
+          />
+          <span aria-hidden="true">至</span>
+          <el-date-picker
+            v-model="filters.end"
+            type="datetime"
+            aria-label="申请结束时间"
+            value-format="YYYY-MM-DDTHH:mm:ss+08:00"
+          />
+        </div>
+      </el-form-item>
+      <div class="filter-actions">
+        <el-button type="primary" native-type="submit" :icon="Search">查询</el-button>
+      </div>
+    </el-form>
     <el-alert
       v-if="batchResults.length"
       title="最近一批审批结果"
@@ -417,8 +426,7 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 .access-toolbar,
-.toolbar-actions,
-.filters {
+.toolbar-actions {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -436,8 +444,39 @@ onBeforeUnmount(() => {
   color: #829095;
   font-size: 12px;
 }
-.filters {
+.access-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: end;
+  gap: 12px;
   margin-bottom: 12px;
+}
+.access-filter-grid :deep(.el-form-item) {
+  margin: 0;
+  min-width: 0;
+}
+.access-filter-grid :deep(.el-input),
+.access-filter-grid :deep(.el-select),
+.access-filter-grid :deep(.el-date-editor) {
+  width: 100%;
+}
+.date-range-filter {
+  grid-column: span 2;
+}
+.date-range-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+.filter-actions {
+  display: flex;
+  align-items: end;
+  min-height: 32px;
+}
+.filter-actions :deep(.el-button) {
+  margin-left: 0;
+  min-width: 88px;
 }
 .batch-results {
   margin-bottom: 12px;
@@ -451,9 +490,24 @@ onBeforeUnmount(() => {
     align-items: flex-start;
     flex-direction: column;
   }
-  .filters :deep(.el-form-item) {
-    margin-right: 0;
+  .toolbar-actions,
+  .access-filter-grid {
     width: 100%;
+  }
+  .access-filter-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .date-range-filter {
+    grid-column: auto;
+  }
+  .date-range-controls {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .date-range-controls > span {
+    display: none;
+  }
+  .filter-actions :deep(.el-button) {
+    flex: 1;
   }
 }
 </style>

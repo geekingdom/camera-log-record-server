@@ -29,6 +29,7 @@ try {
   await mkdir(screenshots, { recursive: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   await context.route("**/api/v1/**", async route => {
+    if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
     const request = route.request(); const url = new URL(request.url()); const { pathname: path } = url; const method = request.method();
     if (method === "GET" && path === "/api/v1/auth/me") return json(route, { user: actor() });
     if (method === "GET" && path === "/api/v1/resources") {
