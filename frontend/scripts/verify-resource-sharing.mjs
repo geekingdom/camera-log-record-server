@@ -143,41 +143,52 @@ try {
 
   // 默认不共享的单台创建及一人、多人的选择都必须将显式 ID 发送给 API。
   await page.getByRole("button", { name: "新建资源", exact: true }).click();
-  await page.getByRole("dialog", { name: "新建设备资源", exact: true }).waitFor();
+  const defaultResourceEditor = page.getByRole("dialog", { name: "新建设备资源", exact: true });
+  await defaultResourceEditor.waitFor();
   await page.getByLabel("资源名称", { exact: true }).fill("默认不共享资源");
   await page.getByLabel("IP 地址", { exact: true }).fill("192.0.2.110");
   await selectSerialResourceKind();
+  const defaultCreate = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/resources");
   await page.getByRole("button", { name: "保存资源", exact: true }).click();
-  await page.getByText("资源已保存", { exact: true }).last().waitFor();
+  await defaultCreate;
+  await defaultResourceEditor.waitFor({ state: "hidden" });
   assert.deepEqual(writes.at(-1).payload.sharedUserIds, [], "新资源默认必须显式保存为空共享名单");
 
   await page.getByRole("button", { name: "新建资源", exact: true }).click();
-  await page.getByRole("dialog", { name: "新建设备资源", exact: true }).waitFor();
+  const multiShareEditor = page.getByRole("dialog", { name: "新建设备资源", exact: true });
+  await multiShareEditor.waitFor();
   await page.getByLabel("资源名称", { exact: true }).fill("多人共享资源");
   await page.getByLabel("IP 地址", { exact: true }).fill("192.0.2.111");
   await selectSerialResourceKind();
   await selectRecipients(["share-a", "share-b"]);
+  const multiShareCreate = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/resources");
   await page.getByRole("button", { name: "保存资源", exact: true }).click();
-  await page.getByText("资源已保存", { exact: true }).last().waitFor();
+  await multiShareCreate;
+  await multiShareEditor.waitFor({ state: "hidden" });
   assert.deepEqual(writes.at(-1).payload.sharedUserIds, ["share-a", "share-b"], "多人选择必须保留所有用户 ID");
 
   // 编辑加载已有名单，确认保存时保持；移除唯一标签后显式发送空数组撤销共享。
   const ownerRow = page.getByRole("row").filter({ hasText: ownerResource.name });
   await ownerRow.getByRole("button", { name: "编辑资源" }).click();
-  await page.getByRole("dialog", { name: "编辑设备资源", exact: true }).waitFor();
-  await page.getByRole("dialog", { name: "编辑设备资源", exact: true })
-    .getByText("共享用户甲 · share-a", { exact: true }).waitFor();
+  const keepShareEditor = page.getByRole("dialog", { name: "编辑设备资源", exact: true });
+  await keepShareEditor.waitFor();
+  await keepShareEditor.getByText("共享用户甲 · share-a", { exact: true }).waitFor();
+  const keepShareUpdate = page.waitForRequest(request => request.method() === "PATCH" && new URL(request.url()).pathname === `/api/v1/resources/${ownerResource.id}`);
   await page.getByRole("button", { name: "保存资源", exact: true }).click();
   await page.getByRole("dialog", { name: "确认编辑资源", exact: true }).getByRole("button", { name: "确认", exact: true }).click();
-  await page.getByText("资源已保存", { exact: true }).last().waitFor();
+  await keepShareUpdate;
+  await keepShareEditor.waitFor({ state: "hidden" });
   assert.deepEqual(writes.at(-1).payload.sharedUserIds, ["share-a"], "编辑省略操作时必须保留原共享名单");
 
   await ownerRow.getByRole("button", { name: "编辑资源" }).click();
-  await page.getByRole("dialog", { name: "编辑设备资源", exact: true }).waitFor();
+  const revokeShareEditor = page.getByRole("dialog", { name: "编辑设备资源", exact: true });
+  await revokeShareEditor.waitFor();
   await page.locator(".resource-share-recipients .el-tag__close").click();
+  const revokeShareUpdate = page.waitForRequest(request => request.method() === "PATCH" && new URL(request.url()).pathname === `/api/v1/resources/${ownerResource.id}`);
   await page.getByRole("button", { name: "保存资源", exact: true }).click();
   await page.getByRole("dialog", { name: "确认编辑资源", exact: true }).getByRole("button", { name: "确认", exact: true }).click();
-  await page.getByText("资源已保存", { exact: true }).last().waitFor();
+  await revokeShareUpdate;
+  await revokeShareEditor.waitFor({ state: "hidden" });
   assert.deepEqual(writes.at(-1).payload.sharedUserIds, [], "移除所有共享用户必须显式撤销共享");
 
   // 共享用户可编辑和认证，但资源删除继续仅对所有者或管理员显示。
