@@ -6,7 +6,19 @@ const imported = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
 const { chromium } = imported.default || imported;
 const browser = await chromium.launch({ headless: true, channel: "chrome" });
 const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-await context.addInitScript(() => sessionStorage.setItem("camera-log-record-token", "download-history-token"));
+await context.addInitScript(() => {
+  sessionStorage.setItem("camera-log-record-token", "download-history-token");
+  globalThis.__fixtureDownloadUrls = [];
+  const nativeClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function (...args) {
+    const url = new URL(this.href, location.href);
+    if (/^\/api\/v1\/downloads\/[^/]+\/content$/.test(url.pathname)) {
+      globalThis.__fixtureDownloadUrls.push(url.pathname);
+      this.href = "data:application/gzip;base64,Zml4dHVyZQ==";
+    }
+    return nativeClick.call(this, ...args);
+  };
+});
 const baseUrl = process.env.BASE_URL || "http://127.0.0.1:5173";
 const tasks = [
   { id: "task-one", name: "下载历史任务一", protocol: "SSH", ip: "192.0.2.41", port: 22, status: "STOPPED", desiredState: "STOPPED", initialCommands: [], scheduledCommands: [], version: 1 },
@@ -66,7 +78,6 @@ await context.route("**/api/v1/**", async route => {
       : { enabled: false, status: "DISABLED", totalFiles: 0, coveredFiles: 0, coverageComplete: false, latestIndexedHour: null, contiguousCoveredThrough: null, truncated: false, fallback: "RAW_SCAN" });
   }
   if (method === "GET" && /^\/api\/v1\/tasks\/[^/]+\/(log-hours|log-days)$/.test(path)) return json(route, path.endsWith("log-days") ? { days: [] } : page([]));
-  if (method === "GET" && /^\/api\/v1\/downloads\/[^/]+\/content$/.test(path)) return route.fulfill({ status: 200, headers: { "content-type": "application/gzip", "content-disposition": "attachment; filename=ready.tar.gz" }, body: "fixture" });
   if (method === "GET" && path === "/api/v1/common-commands") return json(route, page([]));
   if (method === "GET" && path.startsWith("/api/v1/tasks/")) return json(route, tasks.find(task => path.endsWith(task.id)) ?? tasks[0]);
   if (method === "GET" && path === "/api/v1/resources") return json(route, page([]));
@@ -108,8 +119,10 @@ try {
   assert.equal(await pageUi.getByText("已过期", { exact: true }).count(), 1, "成功但过期的制品必须明确标记为已过期");
   const expiredButton = pageUi.getByLabel("重新下载 expired-download");
   assert.equal(await expiredButton.isDisabled(), true, "过期制品必须禁用重复下载");
+  const readyDownload = pageUi.waitForEvent("download", { timeout: 12_000 });
   await pageUi.getByLabel("重新下载 ready-download").click();
-  await pageUi.waitForFunction(() => true);
+  await readyDownload;
+  assert.deepEqual(await pageUi.evaluate(() => globalThis.__fixtureDownloadUrls), ["/api/v1/downloads/ready-download/content"], "重新下载必须保留受权内容地址并由隔离夹具下载");
   // 归档内容链接是公开附件地址，点击不能先请求短期浏览器票据或重建作业。
   assert.equal(await pageUi.evaluate(() => performance.getEntriesByType("resource").some(entry => entry.name.includes("browser-session"))), false, "重复下载不得请求浏览器票据");
   assert.equal(historyRequests, 1, "初始记录页只读取一次历史");

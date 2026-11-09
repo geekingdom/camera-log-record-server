@@ -9,6 +9,7 @@ from uuid import uuid4
 import httpx
 from camera_logs.common import audited_mutations
 from camera_logs.common.config import Settings
+from camera_logs.common.database import now
 from camera_logs.main import create_app
 from cryptography.fernet import Fernet
 from pymongo import AsyncMongoClient
@@ -30,6 +31,9 @@ async def main():
     try:
         async with app.router.lifespan_context(app):
             repo, db = app.state.repo, app.state.repo.db
+            # 下载提交走正式协调节点选择；夹具必须提供与归档来源一致的新鲜健康节点。
+            await db.nodes.insert_one({"id": "node", "heartbeat": now(), "accepting": False,
+                                       "storageAdmission": {"downloadBlocked": False}})
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
                                          base_url="http://verify", headers={"Authorization": "Bearer " + token}) as client:
                 async def seed(identifier):
@@ -71,6 +75,7 @@ async def main():
                 assert len(identifiers) == 1
                 identifier = identifiers.pop()
                 assert await db.audit.count_documents({"action": "DOWNLOAD", "targetId": identifier}) == 1
+                assert (await db.jobs.find_one({"id": identifier}))["nodeId"] == "node"
                 endpoint = "/api/v1/downloads/" + identifier
                 async def fail_cancel(*args, **kwargs):
                     raise PyMongoError("cancel audit failure")

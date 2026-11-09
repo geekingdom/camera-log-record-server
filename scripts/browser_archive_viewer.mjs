@@ -25,6 +25,16 @@ const browser = await chromium.launch({ headless: true, channel: "chrome" });
 const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, timezoneId: "America/Los_Angeles" });
 await context.addInitScript(() => {
   sessionStorage.setItem("camera-log-record-token", "archive-browser-token");
+  globalThis.__fixtureDownloadUrls = [];
+  const nativeClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function (...args) {
+    const url = new URL(this.href, location.href);
+    if (/^\/api\/v1\/downloads\/[^/]+\/content$/.test(url.pathname)) {
+      globalThis.__fixtureDownloadUrls.push(url.pathname);
+      this.href = "data:application/gzip;base64,Zml4dHVyZQ==";
+    }
+    return nativeClick.call(this, ...args);
+  };
   const RealDate = Date, fixed = Date.parse("2026-09-10T20:00:00.000Z");
   // 美国时区仍必须以上海日期 2026-09-11 初始化归档目录。
   // @ts-ignore 浏览器侧测试覆盖 Date 构造器的无参路径。
@@ -97,7 +107,6 @@ await context.route("**/api/v1/**", async route => {
   if (path === "/api/v1/downloads" && request.method() === "POST") {
     downloadRequests.push(request.postDataJSON()); return json(route, { id: `download-${downloadRequests.length}` }, 202);
   }
-  if (path.startsWith("/api/v1/downloads/download-") && path.endsWith("/content")) return route.fulfill({ status: 200, headers: { "content-type": "application/gzip", "content-disposition": "attachment; filename=partial.tar.gz" }, body: "fixture" });
   if (path === "/api/v1/downloads/download-1" || path === "/api/v1/downloads/download-2") return json(route, { id: path.split("/").at(-1), status: "FAILED", error: "ConnectError", unavailableSources: [{ nodeId: "node-b", hour: "hour", fileId: "archive-file", reason: "NODE_UNAVAILABLE", message: "采集节点文件暂不可用。" }] });
   if (path === "/api/v1/downloads/download-3") return json(route, { id: "download-3", status: "SUCCEEDED", progress: 100, filename: "partial.tar.gz", partialExport: true });
   if (path === "/api/v1/log-searches/search") return json(route, { id: "search", status: finishSearch ? "SUCCEEDED" : "RUNNING", progress: finishSearch ? 100 : 50, resultCount: 2 });
@@ -146,6 +155,7 @@ try {
   await acceptPartial.getByRole("button", { name: "确认", exact: true }).click();
   await partialDownload;
   assert.deepEqual(downloadRequests, [{ taskId: task.id, hourIds: ["hour"], allowPartial: false }, { taskId: task.id, hourIds: ["hour"], allowPartial: false }, { taskId: task.id, hourIds: ["hour"], allowPartial: true }]);
+  assert.deepEqual(await page.evaluate(() => globalThis.__fixtureDownloadUrls), ["/api/v1/downloads/download-3/content"], "部分下载必须保留受权内容地址并由隔离夹具下载");
   await page.locator(".archive-table .el-table__expand-icon").first().click();
   await page.getByText(archiveMember, { exact: true }).waitFor();
   assert.equal(await page.getByText(file.archiveName, { exact: true }).count(), 0, "片段列表不得把小时包名当作片段名");

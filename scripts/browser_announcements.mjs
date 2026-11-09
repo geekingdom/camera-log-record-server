@@ -304,8 +304,9 @@ try {
       true,
       "编辑已发布公告必须显示立即发布，而非把原发布时间误作未来定时",
     );
-    await page.getByRole("button", { name: "保存公告", exact: true }).click();
-    await page.getByText("公告已保存", { exact: true }).waitFor();
+    const publishedEditor = page.getByRole("dialog", { name: "编辑公告" });
+    await publishedEditor.getByRole("button", { name: "保存公告", exact: true }).click();
+    await publishedEditor.waitFor({ state: "hidden" });
     const publishedPatch = announcementPatches.find(
       (patch) => patch.identifier === "published-new",
     );
@@ -488,8 +489,9 @@ try {
       .getByText("定时发布", { exact: true })
       .click();
     await page.getByLabel("发布时间").fill("2026-11-10 15:00:00");
-    await page.getByRole("button", { name: "保存公告", exact: true }).click();
-    await page.getByText("公告已保存", { exact: true }).waitFor();
+    const createdEditor = page.getByRole("dialog", { name: "新增公告" });
+    await createdEditor.getByRole("button", { name: "保存公告", exact: true }).click();
+    await createdEditor.waitFor({ state: "hidden" });
     assert.equal(
       [...records.values()].some(
         (item) => item.title === "安全预览" && item.publishAt,
@@ -502,7 +504,8 @@ try {
       .filter({ hasText: "安全预览" })
       .last();
     await savedRow.waitFor();
-    await savedRow.click();
+    // 窄屏表格可能仍横向滚动到操作列；直接点击标题，不能用整行几何中心猜测入口。
+    await savedRow.locator(".announcement-title-cell").click();
     await assertDiagramText(
       page.locator(".announcement-detail-dialog .announcement-content svg"),
       ["入口层", "AppBase", "用户", "平台", "FuncTest", "空闲", "已发布"],
