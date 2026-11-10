@@ -67,6 +67,7 @@ await context.route("**/api/v1/**", async route => {
   if (path.endsWith("/search-index-status")) return json(route, { enabled: false, status: "DISABLED", totalFiles: 0, coveredFiles: 0, coverageComplete: false, latestIndexedHour: null, contiguousCoveredThrough: null, truncated: false, fallback: "RAW_SCAN" });
   if (path.endsWith("/log-hours")) return json(route, pageOf([], 1, 24));
   if (path.endsWith("/log-days")) return json(route, { days: [] });
+  if (method === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
   throw new Error(`未模拟请求 ${method} ${path}`);
 });
 await context.routeWebSocket("**/api/v1/tasks/*/logs", socket => socket.onMessage(() => {}));

@@ -228,6 +228,8 @@ try {
         return json(route, { items: [], total: 0, page: 1, pageSize: 20 });
       if (method === "GET" && path === "/api/v1/api-reference")
         return json(route, { operations: [], generatedAt: stamp });
+      if (method === "GET" && path === "/api/v1/users/registration-requests")
+        return json(route, { items: [], total: 0, page: 1, pageSize: 1 });
       throw new Error(`未模拟接口：${method} ${path}`);
     });
     const page = await context.newPage();

@@ -1,4 +1,4 @@
-// 节点历史弹窗验收：完全 mock 平台 API，覆盖时间范围、日历、桌面/移动、空历史和关闭后的迟到响应。
+// 节点历史弹窗验收：mock 响应正文验证浏览器交互；服务端窗口校验由后端 API 回归单独覆盖。
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 
@@ -47,6 +47,7 @@ try {
       }
       if (path === "/api/v1/nodes/node-empty/history") return json({ ...history, nodeId: "node-empty", points: [] });
       if (["/api/v1/resources", "/api/v1/tasks", "/api/v1/command-templates", "/api/v1/users/creators"].includes(path)) return json(pageOf([]));
+      if (path === "/api/v1/users/registration-requests") return json({ items: [], total: 0, page: 1, pageSize: 1 });
       throw new Error(`未模拟请求 ${request.method()} ${path}`);
     });
     const page = await context.newPage(); const errors = [];
@@ -56,13 +57,13 @@ try {
     const card = page.locator(".node-card").filter({ hasText: "趋势节点" });
     await card.getByRole("button", { name: "查看详细状态" }).click();
     await page.getByRole("dialog").getByText("趋势节点 运维趋势", { exact: true }).waitFor();
-    assert.equal(Date.parse(historyQueries[0].end) - Date.parse(historyQueries[0].start), 3600000, "默认近一小时");
+    assert.deepEqual(historyQueries[0], { presetMinutes: "60" }, "默认近一小时必须由服务端时钟锚定");
     const [sevenDayRequest] = await Promise.all([
       page.waitForRequest(request => new URL(request.url()).pathname === "/api/v1/nodes/node-trend/history"),
       page.locator(".history-range-tools .el-radio-button").filter({ hasText: "近 7 天" }).click(),
     ]);
     const sevenDayQuery = Object.fromEntries(new URL(sevenDayRequest.url()).searchParams);
-    assert.equal(Date.parse(sevenDayQuery.end) - Date.parse(sevenDayQuery.start), 168 * 3600000, "近 7 天必须使用对应时间窗口");
+    assert.deepEqual(sevenDayQuery, { presetMinutes: String(7 * 24 * 60) }, "近 7 天不得依赖浏览器绝对时钟");
     await page.locator(".history-chart-canvas canvas").first().waitFor();
     await page.getByText("空缺表示未采到可信历史", { exact: false }).waitFor();
     const canvas = page.locator(".history-chart-canvas canvas");
@@ -90,13 +91,13 @@ try {
       assert.ok(bounds.scroll <= bounds.width + 1, `${width}px 弹窗内部横向溢出`);
       await page.screenshot({ path: `${screenshots}/node-history-${width}-${group}.png`, animations: "disabled" });
     }
-    for (const [label, duration] of [["近 1 天", 24], ["近 3 天", 72]]) {
+    for (const [label, minutes] of [["近 1 天", 24 * 60], ["近 3 天", 3 * 24 * 60]]) {
       const [request] = await Promise.all([
         page.waitForRequest(request => new URL(request.url()).pathname === "/api/v1/nodes/node-trend/history"),
         page.locator(".history-range-tools .el-radio-button").filter({ hasText: label }).click(),
       ]);
       const query = Object.fromEntries(new URL(request.url()).searchParams);
-      assert.equal(Date.parse(query.end) - Date.parse(query.start), duration * 3600000, `${label} 必须使用对应时间窗口`);
+      assert.deepEqual(query, { presetMinutes: String(minutes) }, `${label} 必须由服务端时钟锚定`);
     }
     const selectedCanvasId = await page.locator(".history-chart-canvas").getAttribute("_echarts_instance_");
     await page.locator(".history-range-tools .el-radio-button").filter({ hasText: "自定义" }).click();
@@ -122,7 +123,7 @@ try {
     ]);
     await page.locator(".history-chart-canvas canvas").first().waitFor();
     const resetQuery = Object.fromEntries(new URL(resetRequest.url()).searchParams);
-    assert.equal(Date.parse(resetQuery.end) - Date.parse(resetQuery.start), 3600000, "快捷范围必须回到近一小时");
+    assert.deepEqual(resetQuery, { presetMinutes: "60" }, "快捷范围必须回到服务端锚定的近一小时");
     await page.getByRole("button", { name: "关闭" }).click();
     await card.getByRole("button", { name: "查看详细状态" }).click();
     await page.locator(".history-chart-canvas canvas").first().waitFor();

@@ -30,6 +30,7 @@ try {
         return json(dashboardFixture(url.searchParams.get("date") || undefined, Number(url.searchParams.get("days") || 7)));
       }
       if (path === "/api/v1/resources") return json({ items: [], total: 0, page: 1, pageSize: 20 });
+      if (request.method() === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
       throw new Error(`未模拟：${request.method()} ${path}`);
     });
     const page = await context.newPage();

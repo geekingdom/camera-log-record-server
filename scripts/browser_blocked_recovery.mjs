@@ -58,6 +58,7 @@ try {
       }
       return json(route, { id: `restart-${requests.length}`, action: "restart-blocked", desiredState: "RUNNING", status: "PENDING" }, 202);
     }
+    if (request.method() === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
     throw new Error(`未模拟的 API 请求：${request.method()} ${path}`);
   });
   const page = await context.newPage();

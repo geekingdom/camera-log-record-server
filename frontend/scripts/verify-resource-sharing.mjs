@@ -77,6 +77,8 @@ await context.route("**/api/v1/**", async route => {
   if (method === "GET" && ["/api/v1/tasks", "/api/v1/command-templates", "/api/v1/nodes", "/api/v1/users/creators"].includes(path))
     return json(route, { items: [], total: 0, page: 1, pageSize: 20 });
   if (method === "GET" && path === "/api/v1/api-reference") return json(route, { operations: [], generatedAt: "2026-10-26T00:00:00Z" });
+  if (method === "GET" && path === "/api/v1/users/registration-requests")
+    return json(route, { items: [], total: 0, page: 1, pageSize: 1 });
   throw new Error(`未模拟接口：${method} ${path}`);
 });
 

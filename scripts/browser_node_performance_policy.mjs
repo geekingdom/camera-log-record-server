@@ -66,6 +66,7 @@ try {
             : { blocked: false, reason: "ISOLATED_SLOW_SESSIONS", scope: "SESSION", limitMs: 200, slowSessions: 2, normalSessions: 98, activeSessions: 100 },
           performanceStatus: { effective: { mode: "MANUAL", bufferMiB: 128, writeConcurrency: 6, batchKiB: 512, flushIntervalMs: 80, readMiBPerSecond: 75 }, state: "MANUAL", reason: "管理员固定参数", admissionBlocked: saturated, changedAt: "2026-09-20T08:00:00Z", resources: {}, buffer: { reservedBytes: 33554432, limitBytes: 134217728, oldestPendingMs: 45, scope: "APPLICATION_BATCH_RESERVATIONS" }, writeIo: { concurrency: saturated ? 6 : 2, active: saturated ? 6 : 2, waiting: saturated ? 7 : 0, stages: { batchWaitMs: { samples: 12, p99Ms: 48.5 } } }, writeIoLatency: { p99Ms: 512.4, pendingMs: 2000, samples: 24, windowSeconds: 60 }, archives } }]));
       }
+      if (path === "/api/v1/users/registration-requests") return json({ items: [], total: 0, page: 1, pageSize: 1 });
       return json(nodePage([]));
     });
     const page = await context.newPage();

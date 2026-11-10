@@ -54,6 +54,7 @@ try {
     if (path === "/api/v1/auth/me") return json({ user: { id: "admin", username: "admin", displayName: "验收管理员", isAdmin: true, enabled: true, mustChangePassword: false, scopes: ["*"] } });
     if (path === "/api/v1/nodes") return json(pageOf(nodes.map(node => ({ ...node, assessedAt }))));
     if (["/api/v1/resources", "/api/v1/tasks", "/api/v1/command-templates", "/api/v1/users/creators"].includes(path)) return json(pageOf([]));
+    if (path === "/api/v1/users/registration-requests") return json({ items: [], total: 0, page: 1, pageSize: 1 });
     throw new Error(`未模拟接口：${request.method()} ${path}`);
   });
   const page = await context.newPage();

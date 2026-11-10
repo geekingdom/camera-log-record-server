@@ -127,6 +127,7 @@ await context.route("**/api/v1/**", async route => {
   if (path === "/api/v1/platform-settings") return json(route, { retentionDays: 7, version: 1 });
   if (path === "/api/v1/display-settings") return json(route, { liveLogBufferMiB: 10 });
   if (path === "/api/v1/common-commands") return json(route, page([]));
+  if (request.method() === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
   throw new Error(`未模拟请求：${request.method()} ${path}`);
 });
 await context.routeWebSocket("**/api/v1/tasks/*/logs*", socket => socket.close());

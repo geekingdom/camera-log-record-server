@@ -74,6 +74,7 @@ try {
       });
     }
     if (path.startsWith("/api/v1/tasks/")) return json(tasks.find(task => path.endsWith(task.id)) || tasks[0]);
+    if (request.method() === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
     throw new Error(`unmocked ${request.method()} ${path}`);
   });
 

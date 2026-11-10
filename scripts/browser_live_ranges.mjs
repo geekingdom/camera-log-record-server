@@ -133,6 +133,7 @@ await context.route("**/api/v1/**", async route => {
     requestedContent.at(-1).responseBytes = bytes.byteLength;
     return json(route, { fileId: "range-file", sessionId: "range-session", data: Buffer.from(bytes).toString("base64"), nextOffset: offset + bytes.byteLength });
   }
+  if (request.method() === "GET" && pathname === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
   throw new Error(`未模拟的 API 请求：${request.method()} ${pathname}`);
 });
 

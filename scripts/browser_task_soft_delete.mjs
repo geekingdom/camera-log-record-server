@@ -30,6 +30,8 @@ try {
           ? [{ ...task, deletedAt: "2026-10-20T10:00:00+08:00", desiredState: "STOPPED" }] : [];
         return route.fulfill({ json: { items, total: items.length, page: 1, pageSize: 20 } });
       }
+      if (url.pathname === "/api/v1/users/registration-requests")
+        return route.fulfill({ json: { items: [], total: 0, page: 1, pageSize: 1 } });
       assert.equal(request.method(), "GET", "只有指定任务可执行删除请求");
       return route.fulfill({ json: { items: [], total: 0, page: 1, pageSize: 20 } });
     });

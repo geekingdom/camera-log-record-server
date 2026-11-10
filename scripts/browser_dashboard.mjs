@@ -32,6 +32,7 @@ await context.route("**/api/v1/**", async route => {
   }
   if (url.pathname === "/api/v1/platform-settings") return send({ retentionDays: 7, version: 1 });
   if (["/api/v1/tasks", "/api/v1/resources", "/api/v1/command-templates", "/api/v1/nodes"].includes(url.pathname)) return send({ items: [], total: 0, page: 1, pageSize: 20 });
+  if (url.pathname === "/api/v1/users/registration-requests") return send({ items: [], total: 0, page: 1, pageSize: 1 });
   throw new Error(`未模拟接口 ${url.pathname}`);
 });
 const page = await context.newPage(); page.setDefaultTimeout(12000);

@@ -82,6 +82,7 @@ try {
     }
     if (["/api/v1/command-templates", "/api/v1/nodes", "/api/v1/admin/nodes"].includes(path)) return json(route, pageOf([]));
     if (path === "/api/v1/platform-settings") return json(route, { retentionDays: 7, version: 1 });
+    if (path === "/api/v1/users/registration-requests") return json(route, pageOf([], 1, 1));
     throw new Error(`未模拟的读取接口：${path}`);
   });
   const page = await context.newPage();

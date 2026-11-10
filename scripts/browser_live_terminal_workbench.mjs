@@ -104,6 +104,7 @@ try {
       if (request.method() === "GET" && path === "/api/v1/common-commands") return json(route, pageOf([]));
       if (request.method() === "GET" && path.endsWith("/log-days")) return json(route, { days: [] });
       if (request.method() === "GET" && path.endsWith("/log-hours")) return json(route, pageOf([]));
+      if (request.method() === "GET" && path === "/api/v1/users/registration-requests") return json(route, { items: [], total: 0, page: 1, pageSize: 1 });
       throw new Error(`未模拟的请求：${request.method()} ${path}`);
     });
     await context.routeWebSocket("**/api/v1/tasks/*/logs", socket => {
@@ -259,6 +260,7 @@ try {
     if (request.method() === "GET" && path === "/api/v1/common-commands") return json(route, pageOf([]));
     if (request.method() === "GET" && path.endsWith("/log-days")) return json(route, { days: [] });
     if (request.method() === "GET" && path.endsWith("/log-hours")) return json(route, pageOf([]));
+    if (request.method() === "GET" && path === "/api/v1/users/registration-requests") return json(route, { items: [], total: 0, page: 1, pageSize: 1 });
     throw new Error(`无权限验收未模拟请求：${request.method()} ${path}`);
   });
   await context.routeWebSocket("**/api/v1/tasks/*/logs", socket => socket.onMessage(() => socket.send(JSON.stringify({ type: "data", data: Buffer.from("INFO readonly\\n").toString("base64"), fileId: "readonly-file", sessionId: "readonly-session", offset: 0, cursor: "readonly-cursor" }))));

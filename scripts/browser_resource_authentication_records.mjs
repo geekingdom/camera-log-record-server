@@ -81,6 +81,7 @@ try {
     }
     if (path === "/api/v1/resources/camera/coredump-monitor") return json({ active: false, ownerTask: null, mountStatus: null });
     if (["/api/v1/tasks", "/api/v1/command-templates", "/api/v1/users/creators", "/api/v1/nodes"].includes(path)) return json(pageOf([]));
+    if (request.method() === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
     throw new Error(`未模拟接口：${request.method()} ${path}`);
   });
 

@@ -400,8 +400,8 @@ export const api = {
     }),
   nodes: (page?: number, pageSize?: number) =>
     request<Page<Node>>(`/nodes${query(page, pageSize)}`),
-  nodeHistory: (id: string, range: { days: number } | { start: string; end: string } = { days: 7 }, signal?: AbortSignal) =>
-    request<NodeHistoryResponse>(`/nodes/${encodeURIComponent(id)}/history?${new URLSearchParams("days" in range ? { days: String(range.days) } : range)}`, { signal }),
+  nodeHistory: (id: string, range: { days: number } | { presetMinutes: number } | { start: string; end: string } = { days: 7 }, signal?: AbortSignal) =>
+    request<NodeHistoryResponse>(`/nodes/${encodeURIComponent(id)}/history?${new URLSearchParams("days" in range ? { days: String(range.days) } : "presetMinutes" in range ? { presetMinutes: String(range.presetMinutes) } : range)}`, { signal }),
   nodeHistoryDates: (id: string, month: string, signal?: AbortSignal) =>
     request<NodeHistoryDates>(`/nodes/${encodeURIComponent(id)}/history-dates?${new URLSearchParams({ month })}`, { signal }),
   download: (taskId: string, hourIds: string[], allowPartial: boolean) =>

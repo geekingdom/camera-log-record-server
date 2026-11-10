@@ -21,6 +21,7 @@ import AppNavigation from "./AppNavigation.vue";
 import { useWorkspaceCollections } from "./useWorkspaceCollections";
 import { DEFAULT_WORKSPACE, useWorkspaceNavigation } from "./useWorkspaceNavigation";
 import { visibleWorkspaceNavigation } from "./workspaceNavigation";
+import { usePendingRegistrationCount } from "../shared/composables/usePendingRegistrationCount";
 
 const loadTaskOverview = () => import("../features/tasks/TaskOverview.vue");
 const loadTaskList = () => import("../features/tasks/TaskList.vue");
@@ -149,6 +150,16 @@ const visibleNavigation = computed(() =>
   visibleWorkspaceNavigation(user.value)
     .map(item => item.key === "access" && !user.value?.isAdmin ? { ...item, label: "我的服务账号" } : item),
 );
+const {
+  pendingRegistrations,
+  refresh: refreshPendingRegistrations,
+  start: startPendingRegistrationCount,
+  stop: stopPendingRegistrationCount,
+} = usePendingRegistrationCount({
+  authenticated,
+  user,
+  sessionGeneration,
+});
 const selectedTask = ref<Task>(),
   selectedTemplate = ref<Template>();
 const resourceWorkspace = ref<InstanceType<typeof AsyncView>>();
@@ -272,12 +283,14 @@ let timer: ReturnType<typeof setInterval>;
 onMounted(() => {
   syncWorkspaceHash();
   startSession();
+  startPendingRegistrationCount();
   window.addEventListener("hashchange", restoreWorkspaceFromHash);
   timer = setInterval(() => navigation.requestRefresh(true), 5000);
 });
 onBeforeUnmount(() => {
   clearInterval(timer);
   window.removeEventListener("hashchange", restoreWorkspaceFromHash);
+  stopPendingRegistrationCount();
   stopSession();
 });
 </script>
@@ -295,6 +308,7 @@ onBeforeUnmount(() => {
         :items="visibleNavigation"
         :active-tab="activeTab"
         :sidebar-collapsed="sidebarCollapsed"
+        :pending-registrations="pendingRegistrations"
         :display-name="user?.displayName"
         :last-updated="lastUpdated"
         @open-announcements="announcementsOpen = true"
@@ -483,7 +497,8 @@ onBeforeUnmount(() => {
           <AsyncView
             v-else-if="activeTab === 'access'"
             :loader="loadAccessManager"
-            :component-props="{ isAdmin: Boolean(user?.isAdmin), currentUser: user }"
+            :component-props="{ isAdmin: Boolean(user?.isAdmin), currentUser: user, pendingRegistrations }"
+            :listeners="{ refreshPendingRegistrations }"
           />
           <AsyncView
             v-else-if="activeTab === 'audit'"

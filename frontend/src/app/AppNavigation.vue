@@ -16,6 +16,7 @@ defineProps<{
   items: { key: string; label: string; icon: Component }[];
   activeTab: string;
   sidebarCollapsed: boolean;
+  pendingRegistrations: number;
   displayName?: string;
   lastUpdated: string;
 }>();
@@ -46,8 +47,14 @@ const emit = defineEmits<{
         :class="{ active: activeTab === item.key }"
         @click="emit('navigate', item.key)"
       >
-        <component :is="item.icon" :size="18" /><span>{{ item.label }}</span
-        ><ChevronRight v-if="activeTab === item.key" :size="14" />
+        <component :is="item.icon" :size="18" />
+        <span>{{ item.label }}</span>
+        <el-badge
+          v-if="item.key === 'access' && pendingRegistrations > 0"
+          :value="pendingRegistrations"
+          class="navigation-pending-badge"
+        />
+        <ChevronRight v-if="activeTab === item.key" :size="14" />
       </button>
     </nav>
     <div class="sidebar-footer">

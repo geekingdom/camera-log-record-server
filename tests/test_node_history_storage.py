@@ -176,6 +176,32 @@ def test_history_api_accepts_only_a_complete_bounded_custom_time_window(client, 
     assert captured[-1][0]["$match"]["bucket"] == {"$gte": start, "$lt": end}
 
 
+def test_history_api_anchors_shortcuts_to_server_time_without_relaxing_custom_window(client, monkeypatch):
+    """快捷范围只传长度并由 API 时钟落点，客户端快慢均不影响七天保留边界。"""
+    repo = client.app.state.repo
+    server_now = datetime(2026, 11, 10, 8, 0, 30, tzinfo=UTC)
+    client.portal.call(repo.db.nodes.insert_one, {"id": "node-shortcut", "heartbeat": server_now})
+
+    class Cursor:
+        def __aiter__(self): return self
+        async def __anext__(self): raise StopAsyncIteration
+
+    captured = []
+    collection_type = type(repo.db.node_runtime_history)
+    monkeypatch.setattr("camera_logs.node.history_api.now", lambda: server_now)
+    monkeypatch.setattr(collection_type, "aggregate", lambda _self, pipeline: captured.append(pipeline) or Cursor())
+
+    response = client.get("/api/v1/nodes/node-shortcut/history", params={"presetMinutes": 7 * 24 * 60})
+
+    assert response.status_code == 200, response.text
+    assert captured[-1][0]["$match"]["bucket"] == {
+        "$gte": server_now - timedelta(days=7), "$lt": server_now,
+    }
+    assert client.get("/api/v1/nodes/node-shortcut/history", params={"presetMinutes": 7 * 24 * 60 + 1}).status_code == 422
+    assert client.get("/api/v1/nodes/node-shortcut/history", params={"presetMinutes": 60, "days": 1}).status_code == 422
+    assert client.get("/api/v1/nodes/node-shortcut/history", params={"presetMinutes": 60, "start": (server_now - timedelta(hours=1)).isoformat(), "end": server_now.isoformat()}).status_code == 422
+
+
 def test_history_dates_only_marks_days_within_visible_seven_day_window(client, monkeypatch):
     """日历不因低频清理前尚未物理删除的旧桶显示过期日期。"""
     repo = client.app.state.repo

@@ -58,10 +58,13 @@ def settings(uri: str, database_name: str, node_id: str) -> Settings:
     )
 
 
-async def explain_find(collection, query: dict, sort: list[tuple[str, int]]) -> dict:
+async def explain_find(collection, query: dict, sort: list[tuple[str, int]], *, limit: int | None = None) -> dict:
     """取得真实 Mongo executionStats，不能由 MongoMock 代替索引结论。"""
+    command = {"find": collection.name, "filter": query, "sort": dict(sort)}
+    if limit is not None:
+        command["limit"] = limit
     return await collection.database.command(
-        "explain", {"find": collection.name, "filter": query, "sort": dict(sort)}, verbosity="executionStats"
+        "explain", command, verbosity="executionStats"
     )
 
 
@@ -73,6 +76,30 @@ def winning_index(plan: dict) -> str | None:
             return current.get("indexName")
         current = current.get("inputStage") or current.get("inputStages", [None])[0]
     return None
+
+
+def has_stage(plan: object, stage: str) -> bool:
+    """递归检查胜出计划，游标查询不允许在索引读取后再阻塞排序。"""
+    if isinstance(plan, dict):
+        return plan.get("stage") == stage or any(has_stage(value, stage) for value in plan.values())
+    if isinstance(plan, list):
+        return any(has_stage(value, stage) for value in plan)
+    return False
+
+
+def verify_cursor_plan(plan: dict, description: str, *, limit: int = 100) -> dict[str, int]:
+    """游标查询必须限量返回；同时间戳续页最多额外检查一页已越过的索引候选。"""
+    winning_plan, stats = plan["queryPlanner"]["winningPlan"], plan["executionStats"]
+    require(winning_index(winning_plan) == "resources_expiry_candidates",
+            f"{description}没有命中候选索引: {winning_plan}")
+    require(not has_stage(winning_plan, "SORT"), f"{description}出现阻塞 SORT: {winning_plan}")
+    returned, keys, documents = stats["nReturned"], stats["totalKeysExamined"], stats["totalDocsExamined"]
+    require(returned <= limit, f"{description}没有应用 limit={limit}: nReturned={returned}")
+    require(documents <= returned + limit,
+            f"{description}文档扫描越过一页边界: returned={returned} docs={documents}")
+    require(keys <= returned + limit,
+            f"{description}索引扫描越过一页边界: returned={returned} keys={keys}")
+    return {"returned": returned, "keys": keys, "docs": documents}
 
 
 async def verify_indexes(repository: Repository) -> dict[str, int | str]:
@@ -102,6 +129,27 @@ async def verify_indexes(repository: Repository) -> dict[str, int | str]:
     resource_stats = resource_plan["executionStats"]
     require(winning_index(resource_plan["queryPlanner"]["winningPlan"]) == "resources_expiry_candidates",
             f"资源到期扫描没有命中候选索引: {resource_plan['queryPlanner']['winningPlan']}")
+    cursor_cutoff = stamp - timedelta(days=1)
+    same_created_cursor_plan = await explain_find(
+        database.resources,
+        {"deletedAt": None, "createdAt": {"$lte": cursor_cutoff}, "$or": [
+            {"createdAt": {"$gt": stamp - timedelta(days=2), "$lte": cursor_cutoff}},
+            {"createdAt": stamp - timedelta(days=2), "id": {"$gt": "resource-050"}},
+        ]},
+        [("createdAt", 1), ("id", 1)],
+        limit=100,
+    )
+    same_cursor_stats = verify_cursor_plan(same_created_cursor_plan, "同创建时间游标续扫")
+    cross_created_cursor_plan = await explain_find(
+        database.resources,
+        {"deletedAt": None, "createdAt": {"$lte": cursor_cutoff}, "$or": [
+            {"createdAt": {"$gt": stamp - timedelta(days=3), "$lte": cursor_cutoff}},
+            {"createdAt": stamp - timedelta(days=3), "id": {"$gt": "resource-before-batch"}},
+        ]},
+        [("createdAt", 1), ("id", 1)],
+        limit=100,
+    )
+    cross_cursor_stats = verify_cursor_plan(cross_created_cursor_plan, "跨创建时间游标续扫")
 
     await database.node_runtime_history.insert_many([
         {"nodeId": "node-a", "bucket": stamp - timedelta(minutes=number), "expiresAt": stamp - timedelta(minutes=number)}
@@ -116,6 +164,9 @@ async def verify_indexes(repository: Repository) -> dict[str, int | str]:
     return {
         "resourceKeys": resource_stats["totalKeysExamined"], "resourceDocs": resource_stats["totalDocsExamined"],
         "historyKeys": history_stats["totalKeysExamined"], "historyDocs": history_stats["totalDocsExamined"],
+        "sameCursorReturned": same_cursor_stats["returned"], "sameCursorKeys": same_cursor_stats["keys"],
+        "sameCursorDocs": same_cursor_stats["docs"], "crossCursorReturned": cross_cursor_stats["returned"],
+        "crossCursorKeys": cross_cursor_stats["keys"], "crossCursorDocs": cross_cursor_stats["docs"],
     }
 
 
@@ -185,13 +236,19 @@ async def main(uri: str) -> None:
     try:
         hello = await client.admin.command("hello")
         require(hello.get("isWritablePrimary") is True and hello.get("setName"), "URI 不是可写副本集主节点")
+        build = await client.admin.command("buildInfo")
         repository = Repository(client[database_name], settings(uri, database_name, "expiry-verifier"))
         index_stats = await verify_indexes(repository)
         await verify_resource_expiry(repository)
         cleanup_stats = await verify_history_cleanup(client, uri, database_name)
-        print("真实 MongoDB 7 验收通过")
+        print(f"真实 MongoDB 验收通过（版本 {build.get('version')}）")
         print(f"随机库: {database_name}")
         print(f"资源 Explain: keys={index_stats['resourceKeys']} docs={index_stats['resourceDocs']}")
+        print("资源游标 Explain: "
+              f"同时间 returned={index_stats['sameCursorReturned']} keys={index_stats['sameCursorKeys']} "
+              f"docs={index_stats['sameCursorDocs']}; "
+              f"跨时间 returned={index_stats['crossCursorReturned']} keys={index_stats['crossCursorKeys']} "
+              f"docs={index_stats['crossCursorDocs']}")
         print(f"节点历史 Explain: keys={index_stats['historyKeys']} docs={index_stats['historyDocs']}")
         print(f"历史清理首轮: first={cleanup_stats['first']} second={cleanup_stats['second']}")
     finally:
@@ -200,7 +257,7 @@ async def main(uri: str) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="验证 Nov 09 管理功能的隔离真实 MongoDB 7 验收")
+    parser = argparse.ArgumentParser(description="验证 Nov 09 管理功能的隔离真实 MongoDB 验收")
     parser.add_argument("--mongo-uri", required=True, type=loopback_uri,
                         help="专属单节点副本集 URI，必须含 directConnection=true")
     arguments = parser.parse_args()

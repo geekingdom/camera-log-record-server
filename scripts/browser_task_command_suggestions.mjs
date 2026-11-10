@@ -46,6 +46,8 @@ await context.route("**/api/v1/**", async route => {
     if (query === "slow") await new Promise(resolve => setTimeout(resolve, 180));
     return json(route, { items: suggestions.filter(item => item.command.includes(query)), total: 1, page: 1, pageSize: 20 });
   }
+  if (pathname === "/api/v1/users/registration-requests")
+    return json(route, { items: [], total: 0, page: 1, pageSize: 1 });
   throw new Error(`未模拟的读取请求：${pathname}`);
 });
 

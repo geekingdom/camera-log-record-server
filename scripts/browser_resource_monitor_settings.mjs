@@ -53,6 +53,7 @@ try {
         return json(registeredNodes.find(node => node.id === decodeURIComponent(path.split("/").at(-1))));
       }
       if (["/api/v1/admin/nodes", "/api/v1/nodes", "/api/v1/tasks", "/api/v1/resources", "/api/v1/command-templates", "/api/v1/users/creators"].includes(path)) return json({ items: [], total: 0, page: 1, pageSize: 100 });
+      if (request.method() === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
       throw new Error(`未模拟请求 ${request.method()} ${path}`);
     });
     const page = await context.newPage();

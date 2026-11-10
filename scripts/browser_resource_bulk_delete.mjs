@@ -51,6 +51,7 @@ try {
       return json(route, item, 202);
     }
     if (method === "GET" && ["/api/v1/tasks", "/api/v1/command-templates", "/api/v1/nodes"].includes(path)) return json(route, pageOf([]));
+    if (method === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
     throw new Error(`未模拟的 API 请求：${method} ${path}`);
   });
   const page = await context.newPage(); page.setDefaultTimeout(10_000);

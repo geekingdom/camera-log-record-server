@@ -98,11 +98,12 @@ def install_node_history_routes(app) -> None:
         return {"days": [row["day"] async for row in cursor]}
 
     @app.get("/api/v1/nodes/{node_id}/history", response_model=NodeHistoryResponse,
-             description="管理员查询节点近七天运维趋势。days 为 1 至 7，固定按一分钟真实桶返回；最多 10080 点。缺失分钟保持稀疏，不补离线或零值。")
+             description="管理员查询节点近七天运维趋势。days 或 presetMinutes 由服务器当前时刻锚定；也可传 start、end 查询明确窗口。固定按一分钟真实桶返回，最多 10080 点；缺失分钟保持稀疏，不补离线或零值。")
     async def node_history(
         node_id: Annotated[str, ApiPath(description="要查询运维历史的 Worker 稳定节点标识。")],
         user: User,
         days: int | None = Query(None, ge=1, le=7, description="回看天数，最大 7 天；不与 start、end 同时使用。"),
+        presetMinutes: int | None = Query(None, ge=1, le=MAX_POINTS, description="快捷范围分钟数，1 至 10080；由服务器当前时刻计算起止时间，不与 days、start、end 同时使用。"),
         start: Annotated[str | None, Query(description="自定义查询窗口起点，ISO 8601（不带时区按北京时间解释，也兼容显式时区）；必须与 end 同时提供且最长七天。")] = None,
         end: Annotated[str | None, Query(description="自定义查询窗口终点（不包含），ISO 8601（不带时区按北京时间解释，也兼容显式时区）；必须与 start 同时提供且不晚于服务器当前时间。")] = None,
         intervalMinutes: int | None = Query(None, deprecated=True, description="兼容旧客户端的废弃参数；节点趋势固定一分钟聚合，传入值会被忽略。"),
@@ -113,10 +114,16 @@ def install_node_history_routes(app) -> None:
             raise HTTPException(404, "节点不存在")
         if (start is None) != (end is None):
             raise HTTPException(422, "start 和 end 必须同时提供")
-        if start is not None and days is not None:
-            raise HTTPException(422, "自定义时间窗口不能与 days 同时提供")
+        if start is not None and (days is not None or presetMinutes is not None):
+            raise HTTPException(422, "自定义时间窗口不能与 days 或 presetMinutes 同时提供")
+        if days is not None and presetMinutes is not None:
+            raise HTTPException(422, "days 不能与 presetMinutes 同时提供")
         current = now()
-        if start is None:
+        if presetMinutes is not None:
+            # 快捷项不接受浏览器算出的绝对起止时间，避免时钟偏差或请求延迟越过七天边界。
+            end = current
+            start = end - timedelta(minutes=presetMinutes)
+        elif start is None:
             end = current
             start = end - timedelta(days=days or 7)
         else:

@@ -17,6 +17,7 @@ await context.route("**/api/v1/**", async route => {
   if (url.pathname === "/api/v1/auth/me") return route.fulfill({ json: { user: { id: "admin", username: "admin", displayName: "管理员", isAdmin: true, enabled: true, mustChangePassword: false, scopes: ["*"] } } });
   if (url.pathname === "/api/v1/resources") { calls.resources.push(Object.fromEntries(url.searchParams)); return route.fulfill({ json: { items: [resource], total: 1, page: 1, pageSize: 20 } }); }
   if (url.pathname === "/api/v1/tasks") { calls.tasks.push(Object.fromEntries(url.searchParams)); return route.fulfill({ json: { items: [task], total: 1, page: 1, pageSize: 20 } }); }
+  if (url.pathname === "/api/v1/users/registration-requests") return route.fulfill({ json: { items: [], total: 0, page: 1, pageSize: 1 } });
   return route.fulfill({ json: { items: [], total: 0, page: 1, pageSize: 20 } });
 });
 const page = await context.newPage(); page.setDefaultTimeout(10_000);

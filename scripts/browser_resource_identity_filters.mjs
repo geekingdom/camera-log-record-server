@@ -81,6 +81,7 @@ await context.route("**/api/v1/**", async route => {
   if (request.method() === "GET" && ["/api/v1/tasks", "/api/v1/command-templates", "/api/v1/nodes"].includes(pathname))
     return json(route, { items: [], total: 0, page: 1, pageSize: 20 });
   if (request.method() === "GET" && pathname === "/api/v1/platform-settings") return json(route, { retentionDays: 7, version: 1 });
+  if (request.method() === "GET" && pathname === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
   throw new Error(`未模拟接口：${request.method()} ${pathname}`);
 });
 

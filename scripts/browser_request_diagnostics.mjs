@@ -25,6 +25,8 @@ try {
         actor: "anonymous", action: "login_failed", sourceKind: "ANONYMOUS", sourceName: "未认证身份",
         metadata: { username: "audit.operator" },
       }] : [];
+      if (url.pathname === "/api/v1/users/registration-requests")
+        return route.fulfill({ json: { items: [], total: 0, page: 1, pageSize: 1 } });
       return route.fulfill({ json: { items, total: items.length, page: 1, pageSize: 20, hasMore: false, nextCursor: null } });
     });
     const page = await context.newPage();

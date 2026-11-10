@@ -1,6 +1,7 @@
 // 账号管理布局验收：全部账号和申请数据由本地路由替身提供，不读取或修改真实用户数据。
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
+import { dashboardFixture } from "./dashboard_fixture.mjs";
 
 const imported = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
 const { chromium } = imported.default || imported;
@@ -84,7 +85,7 @@ await context.route("**/api/v1/**", async route => {
     return json(route, registrations.find(item => item.id === id));
   }
   if (["/api/v1/resources", "/api/v1/tasks", "/api/v1/command-templates", "/api/v1/nodes", "/api/v1/service-tokens"].includes(pathname)) return json(route, pageOf([], url));
-  if (pathname === "/api/v1/dashboard") return json(route, { resources: [], tasks: [], nodes: [] });
+  if (pathname === "/api/v1/dashboard") return json(route, dashboardFixture());
   if (pathname === "/api/v1/admin/ip-policy") return json(route, { version: 1, enabled: false, rules: [] });
   throw new Error(`未模拟接口：${method} ${pathname}`);
 });
@@ -111,6 +112,20 @@ async function assertLayout(page, width) {
     }
   }
 }
+async function assertNavigation(page) {
+  const navigation = await page.locator(".side-nav button").evaluateAll(buttons => buttons.map(button => ({
+    label: button.getAttribute("aria-label"),
+    selected: button.getAttribute("aria-selected") === "true",
+    chevrons: button.querySelectorAll('svg[width="14"][height="14"]').length,
+    bareText: [...button.childNodes]
+      .filter(node => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())
+      .map(node => node.textContent?.trim()),
+  })));
+  for (const item of navigation) {
+    assert.deepEqual(item.bareText, [], `${item.label} 不得包含裸文本节点`);
+    assert.equal(item.chevrons, item.selected ? 1 : 0, `${item.label} 的选中箭头数量不正确`);
+  }
+}
 
 try {
   await mkdir(output, { recursive: true });
@@ -120,7 +135,10 @@ try {
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
   await page.goto(`${baseUrl.replace(/\/$/, "")}/#resources`, { waitUntil: "networkidle" });
+  await page.waitForFunction(() => document.querySelector(".navigation-pending-badge")?.textContent?.trim() === "2");
+  await assertNavigation(page);
   await page.getByRole("tab", { name: "账号管理", exact: true }).click();
+  await assertNavigation(page);
   await page.getByRole("tab", { name: "用户账号", exact: true }).click();
   await page.getByText("张三", { exact: true }).waitFor();
   await page.getByLabel("按用户名或显示名称筛选", { exact: true }).fill("张三");
@@ -141,6 +159,14 @@ try {
   await page.getByRole("tab", { name: /注册申请/ }).click();
   await page.getByText("王五", { exact: true }).waitFor();
   assert.equal(await page.locator(".pending-badge").textContent(), "2", "初始待审批 badge 数量不正确");
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.waitForTimeout(150);
+    await assertLayout(page, width);
+    await assertNavigation(page);
+    await page.screenshot({ path: `${output}/accounts-layout-${width}.png`, fullPage: true, animations: "disabled" });
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.locator(".registration-manager .access-filter-grid .el-select").first().click();
   await page.getByRole("option", { name: "待审批", exact: true }).click();
   await page.getByLabel("按用户名筛选注册申请", { exact: true }).fill("wang");
@@ -154,13 +180,23 @@ try {
   await review.getByRole("button", { name: "确认批准", exact: true }).click();
   await registrationRow.waitFor({ state: "hidden" });
   await page.waitForFunction(() => document.querySelector(".pending-badge")?.textContent?.trim() === "1");
+  await page.waitForFunction(() => document.querySelector(".navigation-pending-badge")?.textContent?.trim() === "1");
 
-  for (const width of [1440, 390, 320]) {
-    await page.setViewportSize({ width, height: 844 });
-    await page.waitForTimeout(150);
-    await assertLayout(page, width);
-    await page.screenshot({ path: `${output}/accounts-layout-${width}.png`, fullPage: true, animations: "disabled" });
-  }
+  await page.getByLabel("按用户名筛选注册申请", { exact: true }).fill("");
+  await page.getByRole("button", { name: "查询", exact: true }).click();
+  const finalPendingRow = page.getByRole("row").filter({ hasText: "赵六" });
+  await finalPendingRow.locator(".el-checkbox__input").click();
+  await page.getByRole("button", { name: "批量拒绝", exact: true }).click();
+  const reject = page.getByRole("dialog", { name: "拒绝注册申请", exact: true });
+  await reject.getByRole("button", { name: "确认拒绝", exact: true }).click();
+  await finalPendingRow.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => !document.querySelector(".pending-badge"));
+  await page.waitForFunction(() => !document.querySelector(".navigation-pending-badge"));
+  await page.getByRole("tab", { name: "资源看板", exact: true }).click();
+  await page.getByRole("heading", { name: "资源看板", exact: true }).waitFor();
+  await page.getByText("128", { exact: true }).waitFor();
+  assert.equal(await page.locator(".dashboard-alert").count(), 0, "完整看板夹具不应显示错误告警");
+  await assertNavigation(page);
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ passed: true, screenshots: `${output}/accounts-layout-{1440,390,320}.png` }));
 } finally {

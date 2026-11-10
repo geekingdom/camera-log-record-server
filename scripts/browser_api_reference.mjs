@@ -50,6 +50,8 @@ try {
         await route.fulfill({ contentType: "application/json", body: JSON.stringify(catalog) });
         return;
       }
+      if (path === "/api/v1/users/registration-requests")
+        return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
       await route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 20 }) });
     });
     const page = await context.newPage();

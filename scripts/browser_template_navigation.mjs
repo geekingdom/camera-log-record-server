@@ -45,6 +45,8 @@ await context.route("**/api/v1/**", async route => {
   if (path === "/api/v1/nodes" || path === "/api/v1/admin/nodes") return json(route, { items: [], total: 0, page: 1, pageSize: 100 });
   if (path === "/api/v1/platform-settings") return json(route, { retentionDays: 7, version: 1, updatedAt: timestamp });
   if (path === "/api/v1/api-reference") return json(route, catalog);
+  if (path === "/api/v1/users/registration-requests")
+    return json(route, { items: [], total: 0, page: 1, pageSize: 1 });
   throw new Error(`未模拟的读取请求：${path}`);
 });
 

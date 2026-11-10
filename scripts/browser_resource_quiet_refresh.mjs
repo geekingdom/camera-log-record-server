@@ -27,6 +27,7 @@ try {
         return json({ items: [{ id: "old", name: "旧快照设备", kind: "SERIAL_SERVER", ip: "192.0.2.87", version: 1 }], total: 1, page: 1, pageSize: 20 });
       }
       if (path === "/api/v1/dashboard") return json({ totals: {}, taskStatus: [], recentLogs: [], resourceHealth: [] });
+      if (request.method() === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
       throw new Error(`未模拟：${request.method()} ${path}`);
     });
     const page = await context.newPage();

@@ -1,5 +1,7 @@
 """按管理员配置有界地软删除超过创建保留期的设备资源。"""
 
+import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 
 from camera_logs.common.audited_mutations import mutation_transaction
@@ -7,6 +9,7 @@ from camera_logs.common.database import now
 from camera_logs.resources.lifecycle import mark_resource_deletion
 
 RESOURCE_EXPIRY_BATCH_SIZE = 100
+logger = logging.getLogger(__name__)
 
 
 def resource_expiry_config(document: dict | None) -> dict:
@@ -55,18 +58,44 @@ async def _expire_resource(repo, candidate: dict) -> bool:
 
 
 async def expire_resources_once(repo, *, limit: int = RESOURCE_EXPIRY_BATCH_SIZE) -> int:
-    """处理一页到期候选；关闭时不查资源，扫描始终按创建时间和ID有界。"""
+    """处理一页到期候选，并以进程内游标越过持续 CAS 冲突的最老批次。
+
+    每个候选在调用事务前推进游标：取消仍向上层传播，基础设施异常只记录并隔离
+    当前项。到尾部只复位游标，交给下一维护周期从头读取，避免立即盲重试提交结果未知的写入。
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        return 0
+    batch_limit = min(limit, RESOURCE_EXPIRY_BATCH_SIZE)
     platform = await repo.db.platform_settings.find_one({"id": "platform"})
     config = resource_expiry_config(platform)
     if not config["enabled"]:
         return 0
     cutoff = now() - timedelta(days=config["days"])
+    cursor = getattr(repo, "_resource_expiry_cursor", None)
+    query = {"deletedAt": None, "createdAt": {"$lte": cutoff}}
+    if cursor is not None:
+        created_at, identifier = cursor
+        query["$or"] = [
+            {"createdAt": {"$gt": created_at, "$lte": cutoff}},
+            {"createdAt": created_at, "id": {"$gt": identifier}},
+        ]
     candidates = [item async for item in repo.db.resources.find(
-        {"deletedAt": None, "createdAt": {"$lte": cutoff}},
+        query,
         {"id": 1, "version": 1, "createdAt": 1},
-    ).sort([("createdAt", 1), ("id", 1)]).limit(limit)]
+    ).sort([("createdAt", 1), ("id", 1)]).limit(batch_limit)]
+    if not candidates:
+        if cursor is not None:
+            # 下一周期才从首项重扫，不能在本周期针对异常项立即重试未知事务结果。
+            repo._resource_expiry_cursor = None
+        return 0
     expired = 0
     for candidate in candidates:
-        if await _expire_resource(repo, candidate):
-            expired += 1
+        repo._resource_expiry_cursor = (candidate.get("createdAt"), candidate["id"])
+        try:
+            if await _expire_resource(repo, candidate):
+                expired += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("资源到期维护单项失败 resource_id=%s", candidate["id"])
     return expired

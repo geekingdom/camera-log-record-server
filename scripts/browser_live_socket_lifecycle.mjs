@@ -65,6 +65,7 @@ try {
       if (request.method() === "GET" && path === "/api/v1/common-commands") return json({ items: [], total: 0, page: 1, pageSize: 100 });
       if (request.method() === "GET" && path === "/api/v1/service-tokens") return json({ items: [], total: 0, page: 1, pageSize: 20 });
       if (request.method() === "GET" && ["/api/v1/audit-events", "/api/v1/runtime-events"].includes(path)) return json({ items: [], total: 0, page: 1, pageSize: 50 });
+      if (request.method() === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
       throw new Error(`未模拟的请求：${request.method()} ${path}`);
     });
     const page = await context.newPage();

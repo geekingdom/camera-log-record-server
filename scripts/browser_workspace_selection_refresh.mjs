@@ -99,6 +99,8 @@ try {
     }
     if (url.pathname === "/api/v1/users/creators")
       return respond(route, pageOf([{ id: "admin", username: "admin", displayName: "选择验收管理员" }]));
+    if (url.pathname === "/api/v1/users/registration-requests")
+      return respond(route, { items: [], total: 0, page: 1, pageSize: 1 });
     return respond(route, pageOf([]));
   });
   const page = await context.newPage();

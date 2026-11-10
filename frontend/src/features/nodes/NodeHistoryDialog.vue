@@ -64,9 +64,9 @@ function zoomWithWheel(event: WheelEvent) {
 }
 function selectedHistoryQuery() {
   if (preset.value !== "custom" || !selectedRange.value) {
-    const hours = preset.value === "1d" ? 24 : preset.value === "3d" ? 72 : preset.value === "7d" ? 168 : 1;
-    const end = new Date();
-    return { start: new Date(end.getTime() - hours * 60 * 60_000).toISOString(), end: end.toISOString() };
+    const minutes = preset.value === "1d" ? 24 * 60 : preset.value === "3d" ? 3 * 24 * 60 : preset.value === "7d" ? 7 * 24 * 60 : 60;
+    // 快捷范围由服务端时钟锚定，避免浏览器时钟偏差或传输延迟把七天起点推到保留窗口外。
+    return { presetMinutes: minutes };
   }
   return { start: selectedRange.value[0].replace(" ", "T"), end: selectedRange.value[1].replace(" ", "T") };
 }

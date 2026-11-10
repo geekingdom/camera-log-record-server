@@ -16,6 +16,8 @@ try {
         id: 'admin', username: 'admin', displayName: '验收管理员', isAdmin: true, scopes: ['*'], mustChangePassword: false,
       } } });
       if (['/api/v1/audit-events', '/api/v1/request-events'].includes(url.pathname)) queries.push(url);
+      if (url.pathname === '/api/v1/users/registration-requests')
+        return route.fulfill({ json: { items: [], page: 1, pageSize: 1, total: 0 } });
       return route.fulfill({ json: { items: [], page: 1, pageSize: 20, total: 0, hasMore: false, nextCursor: null } });
     });
     const page = await context.newPage();

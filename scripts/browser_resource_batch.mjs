@@ -61,6 +61,7 @@ await context.route("**/api/v1/**", async route => {
     resources.push(result);
     return json(route, result, 201);
   }
+  if (method === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
   throw new Error(`未模拟接口：${method} ${path}`);
 });
 const page = await context.newPage();

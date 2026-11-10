@@ -83,6 +83,11 @@ async def verify(uri: str) -> None:
             assert response.status_code == 200, response.text
             assert len(response.json()["points"]) == 10080
             assert response.json()["intervalMinutes"] == 1
+            # 快捷范围只传长度，API 以自身时钟查询完整七天；浏览器时钟与传输延迟不参与边界判定。
+            response = await http.get("/api/v1/nodes/node/history", params={"presetMinutes": 10080})
+            assert response.status_code == 200, response.text
+            assert len(response.json()["points"]) == 10080
+            assert response.json()["intervalMinutes"] == 1
             assert (await http.get("/api/v1/nodes/node/history", params={"days": 8})).status_code == 422
             print(json.dumps({"passed": True, "productionAsyncDriver": True,
                               "httpResponseValidated": True, "sevenDayPoints": len(response.json()["points"]),

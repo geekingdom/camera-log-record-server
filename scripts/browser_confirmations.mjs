@@ -74,6 +74,7 @@ await context.route("**/api/v1/**", async route => {
   if (method === "POST" && path === "/api/v1/downloads") return json(route, { id: "download-fixture" }, 201);
   if (method === "GET" && path === "/api/v1/downloads/download-fixture") return json(route, { id: "download-fixture", status: state.downloadCancelled ? "CANCELLED" : "RUNNING", progress: 30 });
   if (method === "DELETE" && path === "/api/v1/downloads/download-fixture") { state.downloadCancelled = true; return route.fulfill({ status: 204 }); }
+  if (method === "GET" && path === "/api/v1/users/registration-requests") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 1 }) });
   throw new Error(`未模拟的 API 请求：${method} ${path}`);
 });
 
