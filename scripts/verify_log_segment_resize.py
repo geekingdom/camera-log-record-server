@@ -75,15 +75,17 @@ async def verify(root: Path) -> dict:
 async def main() -> None:
     """运行合成写入并确认退出时临时目录和压缩进程均已回收。"""
     directory_path: Path | None = None
-    try:
-        with TemporaryDirectory(prefix="log-segment-resize-") as directory:
+    with TemporaryDirectory(prefix="log-segment-resize-") as directory:
+        try:
             directory_path = Path(directory)
             result = await verify(directory_path)
-        assert directory_path is not None and not directory_path.exists()
-        result["temporaryDirectoryRemoved"] = True
-        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-    finally:
-        await compression.shutdown_compression(timeout_seconds=5)
+        finally:
+            # 发布成功后仍可能有索引进程使用归档目录；必须在 TemporaryDirectory
+            # 清理前等待其真实退出，不能依赖延时或忽略清理竞争异常。
+            await compression.shutdown_compression(timeout_seconds=5)
+    assert directory_path is not None and not directory_path.exists()
+    result["temporaryDirectoryRemoved"] = True
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
 
 
 if __name__ == "__main__":

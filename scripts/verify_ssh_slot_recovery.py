@@ -19,6 +19,8 @@ import json
 import logging
 import tempfile
 import time
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -29,6 +31,7 @@ from camera_logs.collection.runtime import SessionRuntime
 from camera_logs.collection.ssh_admission import SshAdmission, normalize_ssh_endpoint
 from camera_logs.common.config import Settings
 from camera_logs.common.database import Repository
+from camera_logs.logs import compression
 from camera_logs.node.worker import Worker
 from cryptography.fernet import Fernet
 from pymongo import AsyncMongoClient
@@ -78,6 +81,22 @@ async def wait_for(value: Any, expected: int, *, timeout: float = 5) -> None:
     raise AssertionError(f"活动 SSH 连接未收敛 expected={expected} actual={value()}")
 
 
+@asynccontextmanager
+async def temporary_log_root(before_cleanup: Callable[[], Awaitable[None]] | None = None):
+    """在删除验证目录前先停日志生产者，再收敛归档进程。"""
+    with tempfile.TemporaryDirectory(prefix="camera-ssh-slot-recovery-") as temporary:
+        try:
+            yield Path(temporary)
+        finally:
+            try:
+                if before_cleanup is not None:
+                    await before_cleanup()
+            finally:
+                # Collector.stop 只结束会话；它派生的归档进程仍可能写入 log_root。
+                # 必须在 TemporaryDirectory 退出前真正排空或终止该进程，不能靠 sleep 掩盖竞态。
+                await compression.shutdown_compression(timeout_seconds=5)
+
+
 def task(identifier: str, port: int, node_id: str, *, run_id: str | None = None) -> dict[str, Any]:
     """构造足以经过运行时和 Worker 收尾的 SSH 任务，不发送设备正文。"""
     return {
@@ -110,12 +129,24 @@ async def verify(uri: str | None = None) -> dict[str, object]:
     runtime: SessionRuntime | None = None
     tracker = ServerConnections()
     injection_count = 0
+
+    async def close_scoped_resources() -> None:
+        """临时目录删除前停掉可能继续写日志的运行时与回环 SSH server。"""
+        if runtime is not None:
+            try:
+                await runtime.stop()
+            except Exception as error:  # noqa: BLE001 - 主验证异常优先，仍继续关闭 server 与归档。
+                logger.warning("验证器 finally 的运行时收尾失败 errorType=%s", type(error).__name__)
+        if server is not None:
+            server.close()
+            await server.wait_closed()
+
     try:
         hello = await client.admin.command("hello")
         if not hello.get("setName"):
             raise RuntimeError("SSH 名额恢复验证需要 MongoDB 副本集")
 
-        with tempfile.TemporaryDirectory(prefix="camera-ssh-slot-recovery-") as temporary:
+        async with temporary_log_root(close_scoped_resources) as temporary:
             log_root = Path(temporary) / "logs"
             settings = Settings(
                 _env_file=None,
@@ -295,14 +326,6 @@ async def verify(uri: str | None = None) -> dict[str, object]:
                 "noDeviceAccess": True,
             }
     finally:
-        if runtime is not None:
-            try:
-                await runtime.stop()
-            except Exception as error:  # noqa: BLE001 - 主异常应保留；已关闭运行的 finally 只尽力清理。
-                logger.warning("验证器 finally 的运行时收尾失败 errorType=%s", type(error).__name__)
-        if server is not None:
-            server.close()
-            await server.wait_closed()
         await client.drop_database(database_name)
         deleted = database_name not in await client.list_database_names()
         await client.close()
