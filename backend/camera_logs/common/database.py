@@ -183,6 +183,13 @@ class Repository:
             [("deletedAt", 1), ("createdAt", 1), ("id", 1)],
             name="resources_expiry_candidates",
         )
+        # 到期扫描保留 deletedAt 缺失等同活动的既有语义；部分索引令 Mongo 7 可按创建时间游标
+        # 直接有序读取，避免 null/缺失两个前缀范围合并后产生阻塞排序。
+        await self.db.resources.create_index(
+            [("createdAt", 1), ("id", 1)],
+            name="resources_expiry_active_created",
+            partialFilterExpression={"deletedAt": None},
+        )
         await self.db.node_runtime_history.create_index(
             [("nodeId", 1), ("bucket", 1)], unique=True, name="node_runtime_history_node_bucket_unique",
         )

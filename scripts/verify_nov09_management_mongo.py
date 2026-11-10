@@ -58,11 +58,14 @@ def settings(uri: str, database_name: str, node_id: str) -> Settings:
     )
 
 
-async def explain_find(collection, query: dict, sort: list[tuple[str, int]], *, limit: int | None = None) -> dict:
+async def explain_find(collection, query: dict, sort: list[tuple[str, int]], *, limit: int | None = None,
+                       hint: str | None = None) -> dict:
     """取得真实 Mongo executionStats，不能由 MongoMock 代替索引结论。"""
     command = {"find": collection.name, "filter": query, "sort": dict(sort)}
     if limit is not None:
         command["limit"] = limit
+    if hint is not None:
+        command["hint"] = hint
     return await collection.database.command(
         "explain", command, verbosity="executionStats"
     )
@@ -90,7 +93,7 @@ def has_stage(plan: object, stage: str) -> bool:
 def verify_cursor_plan(plan: dict, description: str, *, limit: int = 100) -> dict[str, int]:
     """游标查询必须限量返回；同时间戳续页最多额外检查一页已越过的索引候选。"""
     winning_plan, stats = plan["queryPlanner"]["winningPlan"], plan["executionStats"]
-    require(winning_index(winning_plan) == "resources_expiry_candidates",
+    require(winning_index(winning_plan) == "resources_expiry_active_created",
             f"{description}没有命中候选索引: {winning_plan}")
     require(not has_stage(winning_plan, "SORT"), f"{description}出现阻塞 SORT: {winning_plan}")
     returned, keys, documents = stats["nReturned"], stats["totalKeysExamined"], stats["totalDocsExamined"]
@@ -113,41 +116,47 @@ async def verify_indexes(repository: Repository) -> dict[str, int | str]:
     history_indexes = await database.node_runtime_history.index_information()
     require("node_runtime_history_expires_ttl" not in history_indexes, "旧节点历史 TTL 索引没有被升级移除")
     require("node_runtime_history_expires_cleanup" in history_indexes, "缺少节点历史显式清理索引")
-    require("resources_expiry_candidates" in await database.resources.index_information(), "缺少资源过期候选索引")
+    resource_indexes = await database.resources.index_information()
+    require("resources_expiry_candidates" in resource_indexes, "缺少资源过期候选索引")
+    require(resource_indexes.get("resources_expiry_active_created", {}).get("partialFilterExpression") == {"deletedAt": None},
+            "缺少兼容 deletedAt 缺失活动资源的到期游标部分索引")
 
     stamp = datetime.now(UTC)
     await database.resources.insert_many([
         {"id": f"resource-{number:03d}", "ip": f"10.99.0.{number + 1}", "deletedAt": None,
          "createdAt": stamp - timedelta(days=2), "version": 1}
         for number in range(120)
-    ])
+    ] + [{"id": "resource-legacy-missing-deleted-at", "ip": "10.99.1.250",
+          "createdAt": stamp - timedelta(days=2), "version": 1}])
+    legacy_active = await database.resources.find_one(
+        {"id": "resource-legacy-missing-deleted-at", "deletedAt": None},
+        hint="resources_expiry_active_created",
+    )
+    require(legacy_active is not None, "到期部分索引遗漏 deletedAt 缺失的既有活动资源")
     resource_plan = await explain_find(
         database.resources,
         {"deletedAt": None, "createdAt": {"$lte": stamp - timedelta(days=1)}},
         [("createdAt", 1), ("id", 1)],
+        hint="resources_expiry_active_created",
     )
     resource_stats = resource_plan["executionStats"]
-    require(winning_index(resource_plan["queryPlanner"]["winningPlan"]) == "resources_expiry_candidates",
+    require(winning_index(resource_plan["queryPlanner"]["winningPlan"]) == "resources_expiry_active_created",
             f"资源到期扫描没有命中候选索引: {resource_plan['queryPlanner']['winningPlan']}")
     cursor_cutoff = stamp - timedelta(days=1)
     same_created_cursor_plan = await explain_find(
         database.resources,
-        {"deletedAt": None, "createdAt": {"$lte": cursor_cutoff}, "$or": [
-            {"createdAt": {"$gt": stamp - timedelta(days=2), "$lte": cursor_cutoff}},
-            {"createdAt": stamp - timedelta(days=2), "id": {"$gt": "resource-050"}},
-        ]},
+        {"deletedAt": None, "createdAt": stamp - timedelta(days=2), "id": {"$gt": "resource-050"}},
         [("createdAt", 1), ("id", 1)],
         limit=100,
+        hint="resources_expiry_active_created",
     )
     same_cursor_stats = verify_cursor_plan(same_created_cursor_plan, "同创建时间游标续扫")
     cross_created_cursor_plan = await explain_find(
         database.resources,
-        {"deletedAt": None, "createdAt": {"$lte": cursor_cutoff}, "$or": [
-            {"createdAt": {"$gt": stamp - timedelta(days=3), "$lte": cursor_cutoff}},
-            {"createdAt": stamp - timedelta(days=3), "id": {"$gt": "resource-before-batch"}},
-        ]},
+        {"deletedAt": None, "createdAt": {"$gt": stamp - timedelta(days=3), "$lte": cursor_cutoff}},
         [("createdAt", 1), ("id", 1)],
         limit=100,
+        hint="resources_expiry_active_created",
     )
     cross_cursor_stats = verify_cursor_plan(cross_created_cursor_plan, "跨创建时间游标续扫")
 

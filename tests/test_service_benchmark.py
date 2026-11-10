@@ -242,6 +242,115 @@ async def test_benchmark_zero_realtime_clients_keeps_integrity_report_compatible
     assert report["searchCount"] == 0
 
 
+async def test_benchmark_waits_for_all_routes_before_emission(tmp_path, monkeypatch):
+    """先连接的路由不得因后一路仍在准备而单独开始发送。"""
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    module = runpy.run_path(str(scripts / "benchmark_service.py"))
+    globals_ = module["execute"].__globals__
+    emission_started = []
+
+    class Source:
+        def __init__(self, route, *_args):
+            self.route = route
+            self.connected = asyncio.Event()
+            self.release = asyncio.Event()
+            self.peer_closed = asyncio.Event()
+            self.peer_closed.set()
+            self.port = 10000 + route
+            self.failure = None
+            self.source_lines = 2
+            self.source_bytes = 6
+            self.source_sha256 = f"source-{route}"
+            self.elapsed_seconds = .96
+            self.max_tick_lag_seconds = 0
+            self.connection_count = 1
+
+        async def start(self):
+            if self.route:
+                await asyncio.sleep(.1)
+            self.connected_at = asyncio.get_running_loop().time()
+            self.connected.set()
+
+        async def emit(self, _seconds):
+            assert self.release.is_set()
+            emission_started.append((self.route, asyncio.get_running_loop().time()))
+            await asyncio.sleep(.96)
+
+        async def close(self):
+            pass
+
+    task_count = 0
+
+    async def request(_client, method, path, **_kwargs):
+        nonlocal task_count
+        if path == "/api/v1/nodes":
+            return {"items": [{"capacity": 2, "activeTasks": 0, "accepting": True}]}
+        if path == "/api/v1/resources" and method == "POST":
+            return {"id": "resource"}
+        if path == "/api/v1/tasks" and method == "POST":
+            task_count += 1
+            return {"id": f"task-{task_count}"}
+        if path.startswith("/api/v1/tasks/task-") and path.endswith("/log-hours"):
+            return {"items": [{"hourId": "hour", "bytes": 50, "status": "READY"}]}
+        if path.startswith("/api/v1/tasks/task-") and path.endswith("/stop"):
+            return {"id": "stop-operation"}
+        if path == "/api/v1/operations/stop-operation":
+            return {"status": "SUCCEEDED"}
+        if path == "/api/v1/resources/resource" and method == "GET":
+            return {"version": 1, "deletionState": "DONE", "activeTaskCount": 0}
+        if path == "/api/v1/resources/resource?version=1" and method == "DELETE":
+            return {"deletionState": "PENDING"}
+        raise AssertionError(f"未预期的请求 {method} {path}")
+
+    monkeypatch.setitem(globals_, "LoadSource", Source)
+    monkeypatch.setitem(globals_, "request", request)
+    monkeypatch.setitem(globals_, "download", lambda *_args: asyncio.sleep(0, result=50))
+    monkeypatch.setitem(globals_, "verify_download", lambda *_args: {"verified": True})
+    monkeypatch.setitem(globals_, "Settings", lambda **_kwargs: SimpleNamespace(bootstrap_token="synthetic"))
+    options = SimpleNamespace(output=tmp_path / "result", env_file=tmp_path / "unused",
+        download_concurrency=1, routes=2, seconds=1, url="http://synthetic.invalid",
+        bind_host="127.0.0.1", device_host="127.0.0.1", lines_per_second=2, line_bytes=64, timeout=1,
+        realtime_clients_per_route=0, search_interval=0)
+
+    report = await module["execute"](options)
+
+    assert report["passed"]
+    assert len(emission_started) == 2
+    assert emission_started[1][1] - emission_started[0][1] < .05
+
+
+async def test_emission_gate_times_out_before_idle_reconnect_window(monkeypatch):
+    """缺少一路准备时，共同放行必须在静默重连窗口前失败。"""
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    module = runpy.run_path(str(scripts / "benchmark_service.py"))
+    monkeypatch.setitem(module["wait_for_emission_gate"].__globals__, "EMISSION_SYNC_SECONDS", .01)
+
+    with pytest.raises(TimeoutError, match="共同发射"):
+        await module["wait_for_emission_gate"](asyncio.Barrier(2), asyncio.get_running_loop().time(), 0)
+
+
+async def test_emission_gate_cancellation_aborts_waiting_routes():
+    """取消任一路准备时，栅栏中的其他路线不得永久等待。"""
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.syspath_prepend(str(scripts))
+        module = runpy.run_path(str(scripts / "benchmark_service.py"))
+        gate = asyncio.Barrier(2)
+        connected_at = asyncio.get_running_loop().time()
+        waiting = asyncio.create_task(module["wait_for_emission_gate"](gate, connected_at, 0))
+        await asyncio.sleep(0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        with pytest.raises(RuntimeError, match="共同发射"):
+            await module["wait_for_emission_gate"](gate, connected_at, 1)
+    finally:
+        monkeypatch.undo()
+
+
 def test_benchmark_realtime_client_option_defaults_to_zero_and_limits_to_four(tmp_path, monkeypatch):
     """实时观察器默认关闭，并限制每条路由的观察器数量以约束压测连接。"""
     scripts = Path(__file__).resolve().parents[1] / "scripts"

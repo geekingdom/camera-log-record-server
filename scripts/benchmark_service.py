@@ -24,6 +24,26 @@ from service_benchmark_realtime import observe_realtime
 from service_benchmark_search import observe_searches
 from service_benchmark_ssh import DeviceInfoSource, SshLoadSource
 
+EMISSION_SYNC_SECONDS = 8
+
+
+async def wait_for_emission_gate(gate, connected_at, route):
+    """在空闲重连窗口内共同放行；超时或取消时唤醒其余等待路由。"""
+    remaining = EMISSION_SYNC_SECONDS - (asyncio.get_running_loop().time() - connected_at)
+    if remaining <= 0:
+        await gate.abort()
+        raise TimeoutError(f"路由 {route} 未在 {EMISSION_SYNC_SECONDS} 秒内完成共同发射准备")
+    try:
+        await asyncio.wait_for(gate.wait(), timeout=remaining)
+    except asyncio.CancelledError:
+        await gate.abort()
+        raise
+    except TimeoutError as error:
+        await gate.abort()
+        raise TimeoutError(f"路由 {route} 等待共同发射超时") from error
+    except asyncio.BrokenBarrierError as error:
+        raise RuntimeError(f"路由 {route} 的共同发射准备被其他路由中止") from error
+
 
 async def wait_observer_ready(observer, ready, timeout):
     """订阅建立失败立即传播，不能只等 ready 而让设备源静默至重连。"""
@@ -164,6 +184,7 @@ async def execute(args):
     workers = []
     observers = []
     search_jobs = set()
+    emission_gate = asyncio.Barrier(args.routes)
     started = time.monotonic()
     async with httpx.AsyncClient(base_url=args.url.rstrip("/"),
         headers={"Authorization": "Bearer " + token}, timeout=120,
@@ -203,36 +224,45 @@ async def execute(args):
                     with (output / "tasks.jsonl").open("a", encoding="utf-8") as target:
                         target.write(json.dumps({"route": number, "taskId": task_id, "port": source.port}) + "\n")
                 await asyncio.wait_for(source.connected.wait(), timeout=args.timeout)
-                route_observers = []
-                initial_cursor = None
-                if args.realtime_clients_per_route:
-                    current_task = await request(client, "GET", f"/api/v1/tasks/{task_id}")
-                    if not current_task.get("runId"):
-                        raise RuntimeError("已连接的压测任务缺少运行实例")
-                    initial_cursor = f"{current_task['runId']}:0"
-                for _ in range(args.realtime_clients_per_route):
-                    ready = asyncio.Event()
-                    observer = asyncio.create_task(observe_realtime(
-                        args.url, token, task_id, number, args.line_bytes,
-                        args.seconds * args.lines_per_second, ready, args.seconds * 2 + args.timeout, initial_cursor))
-                    observers.append(observer)
-                    route_observers.append(observer)
-                    await wait_observer_ready(observer, ready, args.timeout)
+                # 模拟源在连接回调中记录事件循环时钟；HTTP 创建请求返回后才观察到
+                # Event 时，仍按实际连接起点计算静默预算。
+                connected_at = getattr(source, "connected_at", None) or asyncio.get_running_loop().time()
+                try:
+                    async with asyncio.timeout_at(connected_at + EMISSION_SYNC_SECONDS):
+                        route_observers = []
+                        initial_cursor = None
+                        if args.realtime_clients_per_route:
+                            current_task = await request(client, "GET", f"/api/v1/tasks/{task_id}")
+                            if not current_task.get("runId"):
+                                raise RuntimeError("已连接的压测任务缺少运行实例")
+                            initial_cursor = f"{current_task['runId']}:0"
+                        for _ in range(args.realtime_clients_per_route):
+                            ready = asyncio.Event()
+                            observer = asyncio.create_task(observe_realtime(
+                                args.url, token, task_id, number, args.line_bytes,
+                                args.seconds * args.lines_per_second, ready, args.seconds * 2 + args.timeout, initial_cursor))
+                            observers.append(observer)
+                            route_observers.append(observer)
+                            await wait_observer_ready(observer, ready, args.timeout)
+                        route_searches = []
+                        if args.search_interval:
+                            search = asyncio.create_task(observe_searches(client, task_id, source,
+                                args.search_interval, args.seconds * 2 + args.timeout, search_jobs))
+                            observers.append(search)
+                            route_searches.append(search)
+                        latency_observers = []
+                        if read_latency_enabled:
+                            tracker = BatchLatency()
+                            source.on_batch = tracker.record
+                            latency = asyncio.create_task(observe_read_latency(client, task_id, source,
+                                args.seconds * args.lines_per_second, tracker, args.seconds * 2 + args.timeout))
+                            observers.append(latency)
+                            latency_observers.append(latency)
+                        await wait_for_emission_gate(emission_gate, connected_at, number)
+                except TimeoutError as error:
+                    await emission_gate.abort()
+                    raise TimeoutError(f"路由 {number} 从连接到共同发射超过 {EMISSION_SYNC_SECONDS} 秒") from error
                 begin = time.monotonic()
-                route_searches = []
-                if args.search_interval:
-                    search = asyncio.create_task(observe_searches(client, task_id, source,
-                        args.search_interval, args.seconds * 2 + args.timeout, search_jobs))
-                    observers.append(search)
-                    route_searches.append(search)
-                latency_observers = []
-                if read_latency_enabled:
-                    tracker = BatchLatency()
-                    source.on_batch = tracker.record
-                    latency = asyncio.create_task(observe_read_latency(client, task_id, source,
-                        args.seconds * args.lines_per_second, tracker, args.seconds * 2 + args.timeout))
-                    observers.append(latency)
-                    latency_observers.append(latency)
                 async def finish_emission():
                     """实时缓冲收齐后关闭连接，内容观察器可继续读取已落盘正文。"""
                     # 停止任务会释放节点实时环形缓冲；只等待实时订阅收齐，不能

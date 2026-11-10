@@ -30,6 +30,7 @@ class LoadSource:
     line_bytes: int
     port: int = 0
     connected: asyncio.Event = field(default_factory=asyncio.Event)
+    connected_at: float | None = field(default=None, init=False)
     release: asyncio.Event = field(default_factory=asyncio.Event)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
     peer_closed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -73,6 +74,7 @@ class LoadSource:
         if self.connection_count > 1:
             self.failure = RuntimeError("压测源发生重连，禁止重复发送正文")
         self._writer = writer
+        self.connected_at = asyncio.get_running_loop().time()
         self.connected.set()
         try:
             while await reader.read(65536):

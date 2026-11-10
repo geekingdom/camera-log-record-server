@@ -10,6 +10,7 @@ from camera_logs.resources.lifecycle import mark_resource_deletion
 
 RESOURCE_EXPIRY_BATCH_SIZE = 100
 logger = logging.getLogger(__name__)
+RESOURCE_EXPIRY_INDEX = "resources_expiry_active_created"
 
 
 def resource_expiry_config(document: dict | None) -> dict:
@@ -57,6 +58,13 @@ async def _expire_resource(repo, candidate: dict) -> bool:
     return await mutation_transaction(repo, commit)
 
 
+async def _expiry_candidates(resources, query: dict, limit: int) -> list[dict]:
+    """按候选索引读取有界页面；调用方将同时间戳续页拆开以避免 OR 阻塞排序。"""
+    return [item async for item in resources.find(
+        query, {"id": 1, "version": 1, "createdAt": 1},
+    ).hint(RESOURCE_EXPIRY_INDEX).sort([("createdAt", 1), ("id", 1)]).limit(limit)]
+
+
 async def expire_resources_once(repo, *, limit: int = RESOURCE_EXPIRY_BATCH_SIZE) -> int:
     """处理一页到期候选，并以进程内游标越过持续 CAS 冲突的最老批次。
 
@@ -72,17 +80,28 @@ async def expire_resources_once(repo, *, limit: int = RESOURCE_EXPIRY_BATCH_SIZE
         return 0
     cutoff = now() - timedelta(days=config["days"])
     cursor = getattr(repo, "_resource_expiry_cursor", None)
-    query = {"deletedAt": None, "createdAt": {"$lte": cutoff}}
-    if cursor is not None:
+    if cursor is None:
+        candidates = await _expiry_candidates(
+            repo.db.resources, {"deletedAt": None, "createdAt": {"$lte": cutoff}}, batch_limit,
+        )
+    else:
         created_at, identifier = cursor
-        query["$or"] = [
-            {"createdAt": {"$gt": created_at, "$lte": cutoff}},
-            {"createdAt": created_at, "id": {"$gt": identifier}},
-        ]
-    candidates = [item async for item in repo.db.resources.find(
-        query,
-        {"id": 1, "version": 1, "createdAt": 1},
-    ).sort([("createdAt", 1), ("id", 1)]).limit(batch_limit)]
+        # Mongo 7 会为 OR 合并后的两个索引区间增加 SORT；拆成相邻的两次有界索引扫描
+        # 仍严格保持 (createdAt, id) 顺序，且总数不超过本轮额度。
+        candidates = []
+        if _at_or_before(created_at, cutoff):
+            candidates = await _expiry_candidates(
+                repo.db.resources,
+                {"deletedAt": None, "createdAt": created_at, "id": {"$gt": identifier}},
+                batch_limit,
+            )
+        remaining = batch_limit - len(candidates)
+        if remaining and _at_or_before(created_at, cutoff):
+            candidates.extend(await _expiry_candidates(
+                repo.db.resources,
+                {"deletedAt": None, "createdAt": {"$gt": created_at, "$lte": cutoff}},
+                remaining,
+            ))
     if not candidates:
         if cursor is not None:
             # 下一周期才从首项重扫，不能在本周期针对异常项立即重试未知事务结果。
