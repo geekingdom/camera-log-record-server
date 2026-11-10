@@ -286,3 +286,11 @@ WRITING 即使执行租约过期也不能视为物理关闭证明；仍有引用
 ### 等待隔离的有界恢复（2026-11-06）
 
 复用 `tasks` 的内部标量 `blockedRecoveryAttempts`（封顶6）与 `blockedRecoveryNextAt`，不追加重试历史、不新建集合；恢复成功清除，两字段均不对公开任务响应返回。调度器每次最多扫描100项，失败后依次10/20/30/40/50/60秒、之后固定60秒覆盖更新。稳定异常阶段每个阻塞任务至多每分钟一次到期检查和退避写入（事务围栏另有一次固定字段更新）；不因每秒调度追加事件。索引 `tasks_blocked_recovery_due(status, blockedRecoveryNextAt, id)` 支持默认到期排序，并以真实Mongo Explain验证；既有集合不加TTL，未知连接、原运行锁及关闭收据的恢复依赖继续保留。SSH物理关闭已确认后的未知名额释放复用原端点 `admissionEpoch` 围栏与精确owner/token协调，不引入无界墓碑。
+
+## 公开手册与公告磁盘对象（2026-11-10）
+
+`manuals` 按管理员创建数量增长，每份仅保存标题、格式、发布状态、版本和文件引用；在线正文和上传原文均存 `API_DATA_ROOT/manuals`，不把正文或图片二进制写入 Mongo。每次上传/正文或图片替换产生 `manual_files` 对象，`announcement_files` 同样记录 `API_DATA_ROOT/announcements` 下的不可变正文与图片，公告旧 `body/data` 在事务迁移成功后移除。发布的文档和被引用文件无 TTL，只有管理员替换或删除才释放。
+
+文件写入先登记 WRITING，完成后 STAGED，事务绑定为 BOUND。未绑定上传24小时后可回收；替换/删除的旧对象 RELEASE_PENDING 保留24小时。清理按候选索引有限领取 CLEANING 租约，禁止按目录名称或无引用推测直接删除；进程中断由登记的写入/回收租约恢复。维护只在API运行，独立Worker无需文件目录。多API实例必须使用同一共享持久目录，备份恢复需要同步保存数据库引用与对应文件。
+
+手册默认列表索引为 `manuals_published_updated_id`、`manuals_updated_id`，文件使用 `*_id_unique`、`*_cleanup_candidates`、写入租约和清理租约索引。新增索引使用独立名称，重复初始化验证覆盖升级；公告图片旧 `expiresAt_1` 仅在确认其为原有零秒TTL时移除，改由引用状态清理。图片/正文数量与管理员操作频率相关，不随日志行数增长。保留失败回收记录以便重试，不以TTL删除恢复依据。标题子串搜索仍可能扫描匹配集合，接口限制分页大小；真实Mongo脚本验证默认列表、文件回收的Explain及事务，MongoMock不作为该证据。

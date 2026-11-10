@@ -3,16 +3,14 @@
 import base64
 import binascii
 import re
-from datetime import timedelta
 
 from fastapi import HTTPException
 
+from camera_logs.announcements.storage import UNBOUND_RETENTION
 from camera_logs.common.database import now
-from camera_logs.common.models import new_id
 
 MAX_IMAGE_BYTES = 1_048_576
 MAX_BASE64_CHARS = 4 * ((MAX_IMAGE_BYTES + 2) // 3)
-UNBOUND_IMAGE_TTL = timedelta(hours=24)
 IMAGE_URL_PREFIX = "/api/v1/announcement-images/"
 _IMAGE_REFERENCE = re.compile(
     r"!\[[^\]]*\]\(\s*/api/v1/announcement-images/([0-9a-f]{32})(?![0-9a-f])\s*\)"
@@ -58,36 +56,45 @@ def image_url(identifier: str) -> str:
     return f"{IMAGE_URL_PREFIX}{identifier}"
 
 
-async def create_image(repo, *, payload: bytes, mime: str, actor_id: str, session):
-    """在调用方审计事务中创建未绑定图片；TTL 仅回收没有公告引用的上传。"""
-    identifier = new_id()
+def _bindable_images(identifiers: list[str]) -> dict:
+    """历史图片尚无 state；在迁移前将其视为可绑定，获绑定时补齐新状态。"""
+    return {
+        "id": {"$in": identifiers},
+        "$or": [{"state": {"$in": ["UNBOUND", "BOUND"]}}, {"state": {"$exists": False}}],
+    }
+
+
+async def create_image(repo, *, identifier: str, file_id: str, payload: bytes, mime: str, actor_id: str, session):
+    """在审计事务登记已先行原子落盘的未绑定图片，不把原始字节写入 MongoDB。"""
     document = {
         "id": identifier,
-        "data": payload,
+        "fileId": file_id,
         "mime": mime,
         "size": len(payload),
         "createdBy": actor_id,
         "createdAt": now(),
         "refIds": [],
-        "expiresAt": now() + UNBOUND_IMAGE_TTL,
+        "state": "UNBOUND",
+        "cleanupAfter": now() + UNBOUND_RETENTION,
     }
     await repo.db.announcement_images.insert_one(document, session=session)
     return document
 
 
 async def bind_announcement_images(repo, announcement_id: str, body: str, old_body: str, session):
-    """以事务内差集维护引用和到期时间，提交冲突由驱动重试而非本地锁解决。"""
+    """以事务内差集维护引用；已被维护器声明清理的图片绝不允许重新绑定。"""
     desired, previous = image_references(body), image_references(old_body)
     added, removed = desired - previous, previous - desired
     if added:
+        identifiers = list(added)
         found = await repo.db.announcement_images.count_documents(
-            {"id": {"$in": list(added)}}, session=session
+            _bindable_images(identifiers), session=session
         )
         if found != len(added):
             raise HTTPException(422, "公告引用了不存在或已过期的图片")
         await repo.db.announcement_images.update_many(
-            {"id": {"$in": list(added)}},
-            {"$addToSet": {"refIds": announcement_id}, "$unset": {"expiresAt": ""}},
+            _bindable_images(identifiers),
+            {"$addToSet": {"refIds": announcement_id}, "$set": {"state": "BOUND"}, "$unset": {"cleanupAfter": "", "cleanupToken": "", "cleanupLeaseUntil": "", "expiresAt": ""}},
             session=session,
         )
     if removed:
@@ -99,7 +106,7 @@ async def bind_announcement_images(repo, announcement_id: str, body: str, old_bo
         )
         await repo.db.announcement_images.update_many(
             {"id": {"$in": identifiers}, "refIds": []},
-            {"$set": {"expiresAt": now() + UNBOUND_IMAGE_TTL}},
+            {"$set": {"state": "UNBOUND", "cleanupAfter": now() + UNBOUND_RETENTION}},
             session=session,
         )
 

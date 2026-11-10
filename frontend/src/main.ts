@@ -4,5 +4,8 @@ import "element-plus/es/components/loading/style/css";
 import "element-plus/es/components/message/style/css";
 import "element-plus/es/components/message-box/style/css";
 import "./shared/styles.css";
-import App from "./app/App.vue";
-createApp(App).mount("#app");
+// 使用手册独立启动，公开阅读不依赖平台会话恢复或采集工作区的初始化请求。
+const entry = window.location.pathname.replace(/\/$/, "") === "/manuals"
+  ? import("./features/manuals/ManualPage.vue")
+  : import("./app/App.vue");
+void entry.then(({ default: component }) => createApp(component).mount("#app"));

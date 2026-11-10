@@ -45,7 +45,7 @@ sudo journalctl -u camera-logs-api -u camera-logs-worker -f
 | `ARCHIVE_SPOOL_ROOT` | 可选的不可变归档待压缩清单目录；留空时与最终归档目标同目录。它是恢复数据，必须持久且每个 Worker 独立。 |
 | `DOWNLOAD_TEMP_ROOT` | 可选下载/搜索准备临时目录；留空时为 `LOG_ROOT/exports/.tmp`，可用 Worker 本地快盘。 |
 | `DOWNLOAD_OUTPUT_ROOT` | 可选下载成品目录；留空时为 `LOG_ROOT/exports`，下载锁仍固定在 `LOG_ROOT/exports/.locks`。 |
-| `API_LOG_ROOT` | API 运行日志及导出临时文件目录，应与 `LOG_ROOT` 分开规划。 |
+| `API_LOG_ROOT` | API 运行日志及导出临时文件目录，应与 `LOG_ROOT` 分开规划；手册正文/配图与公告正文/配图固定保存为该目录下的 `manuals/`、`announcements/`，无需额外配置。 |
 | `MONGO_DATA_ROOT` | 原生 MongoDB 数据目录，必须位于可备份的本地磁盘，不能与其它 Mongo 实例共用；默认可作为 `DATA_ROOT` 下的专用子目录。 |
 | `MONGO_BIND_IP`、`MONGO_ADVERTISED_HOST`、`MONGO_PORT` | MongoDB 监听地址、在副本集中公布的 IPv4/DNS 地址和端口。跨机访问时 `MONGO_BIND_IP` 必须保留 `127.0.0.1` 以完成本地初始化，并额外包含内网监听地址；初始副本集公布地址不可直接修改。 |
 | `MONGO_ADMIN_USER`、`MONGO_ADMIN_PASSWORD`、`MONGO_REPLICA_KEY` | 首次空实例初始化使用的 MongoDB 管理账号、密码和成员认证密钥。已有实例重跑会认证并核对既有拓扑，拒绝覆盖未知管理员、密钥或数据。 |
@@ -59,7 +59,7 @@ sudo journalctl -u camera-logs-api -u camera-logs-worker -f
 | `FORWARDED_ALLOW_IPS` | API 信任的反向代理来源 IP 或 CIDR。填写 Nginx 到 API 的真实来源，不接受浏览器自行伪造的 `X-Forwarded-For`。 |
 | `RETENTION_DAYS` | 默认日志保留天数。已保存的平台保留期设置优先于该环境默认值。 |
 
-`DATA_ROOT`、`LOG_ROOT`、`API_LOG_ROOT` 与 `MONGO_DATA_ROOT` 应明确各自职责；后三者可位于 `DATA_ROOT` 下，但不能被其它服务混用。受管安装重跑时会拒绝这些运行目录发生变化，不自动搬迁历史数据。迁移时先停止相关 systemd 服务，确认采集连接已经关闭，完整复制原目录并验证权限、容量和备份后再按迁移流程建立新的受管安装。不要通过清空目录来解决启动失败，也不要删除真实设备日志。
+`DATA_ROOT`、`LOG_ROOT`、`API_LOG_ROOT` 与 `MONGO_DATA_ROOT` 应明确各自职责；后三者可位于 `DATA_ROOT` 下，但不能被其它服务混用。原生 API 的 `LOG_ROOT` 已映射到 `API_LOG_ROOT`，手册正文/配图与公告正文/配图因此固定在 `API_LOG_ROOT/manuals/`、`API_LOG_ROOT/announcements/`，部署器只创建和授权该根及子目录，不递归改写既有文件；独立 Worker 不读取或创建这些目录。受管安装重跑时会拒绝这些运行目录发生变化，不自动搬迁历史数据。迁移时先停止相关 systemd 服务，确认采集连接已经关闭，完整复制原目录并验证权限、容量和备份后再按迁移流程建立新的受管安装。不要通过清空目录来解决启动失败，也不要删除真实设备日志。
 
 四个可选工作目录只由本机 Worker 使用，API 不需要同机或访问这些路径，下载数据由 API 通过 Worker 内部 HTTP 获取。它们可以是本机磁盘或该 Worker 已挂载的网络存储，但不能让多个 Worker 共用同一 spool 或下载成品根。原生部署器仅创建并授权配置的目录根，不递归修改已有采集、归档或下载文件；未提供实际挂载信息时应保持空值，而不是套用示例路径。
 

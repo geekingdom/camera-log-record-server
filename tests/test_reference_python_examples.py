@@ -208,8 +208,11 @@ def test_every_catalog_http_example_executes_and_matches_current_body_and_query_
         "CAMERA_LOGS_IDEMPOTENCY_KEY": "stable-request-key",
     }.items():
         monkeypatch.setenv(name, value)
+    manual_file = tmp_path / "manual.md"
+    manual_file.write_text("# 合成手册\n\n用于 API 文档示例回归。", encoding="utf-8")
+    monkeypatch.setenv("CAMERA_LOGS_MANUAL_FILE", str(manual_file))
     routes = {
-        (method, route.path): route
+        (method, route.path_format): route
         for route in client.app.routes if isinstance(route, APIRoute)
         for method in route.methods
     }
@@ -219,7 +222,13 @@ def test_every_catalog_http_example_executes_and_matches_current_body_and_query_
         session, _ = run_http_example(monkeypatch, current["pythonExample"])
         call = session.calls[-1]
         route = routes[(current["method"], current["path"])]
-        if route.body_field:
+        raw_upload = current["headers"].get("Content-Type") == "application/octet-stream"
+        if raw_upload:
+            assert call["headers"]["Content-Type"] == "application/octet-stream"
+            assert call["params"]["filename"] == manual_file.name
+            assert call["data"].closed
+            assert call["timeout"] == 300
+        elif route.body_field:
             TypeAdapter(route.body_field.field_info.annotation).validate_python(call["json"])
         query_fields = {field.name: field for field in route.dependant.query_params}
         for name, value in call["params"].items():

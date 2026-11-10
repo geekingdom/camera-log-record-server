@@ -1,0 +1,13 @@
+<script setup lang="ts">
+// 纯文档页不包含平台导航、目录或管理操作，只保留正文、分页、错误和原文下载。
+import { computed, toRef } from "vue";
+import { Download } from "lucide-vue-next";
+import ManualContent from "./ManualContent.vue";
+import { publicManualApi } from "./api";
+import { useManualDocument } from "./useManualDocument";
+const props = defineProps<{ manualId?: string }>();
+const { detail, loading, error, markdownPage, currentMarkdownPage, contentLoading, contentComplete, pageCount, hasPage, previousPage, nextPage } = useManualDocument(toRef(props, "manualId"));
+const contentUrl = computed(() => detail.value?.contentUrl || (detail.value ? publicManualApi.contentUrl(detail.value.id) : ""));
+</script>
+<template><main class="manual-document-page" aria-live="polite"><el-skeleton v-if="loading" :rows="12" animated /><el-alert v-else-if="error" :title="error" type="error" :closable="false" show-icon /><el-empty v-else-if="!detail" :image-size="72" description="未指定要阅读的使用手册" /><template v-else-if="detail.format === 'markdown'"><header class="manual-document-header"><h1>{{ detail.title }}</h1><a :href="contentUrl" :download="detail.filename" title="下载原始手册"><el-button :icon="Download">下载原文</el-button></a></header><el-skeleton v-if="contentLoading && !hasPage(markdownPage)" :rows="12" animated /><ManualContent v-else :manual="detail" :markdown="currentMarkdownPage" /><footer v-if="pageCount" class="manual-pages" aria-label="手册正文分页"><el-button :disabled="markdownPage === 0" @click="previousPage">上一页</el-button><span>第 {{ markdownPage + 1 }} 页<template v-if="contentComplete">，共 {{ pageCount }} 页</template><template v-else>，正文仍在读取</template></span><el-button :disabled="markdownPage + 1 >= pageCount" @click="nextPage">下一页</el-button></footer></template></main></template>
+<style scoped>.manual-document-page { max-width: 920px; min-height: 100vh; margin: 0 auto; padding: clamp(22px, 5vw, 64px) clamp(16px, 4vw, 42px); background: #fff; color: #243739; }.manual-document-header { display: flex; align-items: start; justify-content: space-between; gap: 16px; padding-bottom: 24px; margin-bottom: 30px; border-bottom: 1px solid #e1e9e9; }.manual-document-header h1 { margin: 0; font-size: 28px; line-height: 1.35; overflow-wrap: anywhere; }.manual-document-header a { flex: 0 0 auto; }.manual-pages { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 30px; padding-top: 16px; border-top: 1px solid #e1e9e9; color: #66777a; font-size: 13px; }@media (max-width: 390px) { .manual-document-page { padding: 20px 14px; }.manual-document-header h1 { font-size: 22px; }.manual-pages { font-size: 12px; } }</style>

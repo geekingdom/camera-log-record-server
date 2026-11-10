@@ -176,9 +176,26 @@ class Repository:
             unique=True,
             name="announcement_reads_user_announcement",
         )
-        # 公告图片不含设备日志原文；仅未被任一公告引用的上传在24小时后由TTL回收。
+        # 公告图片由文件回收流程处理，不能让TTL先删除元数据而留下磁盘孤儿。
         await self.db.announcement_images.create_index("id", unique=True)
-        await self.db.announcement_images.create_index("expiresAt", expireAfterSeconds=0)
+        from camera_logs.announcements.storage import install_announcement_storage_indexes
+        await install_announcement_storage_indexes(self.db)
+        # 手册正文和图片存放在受控工作目录，MongoDB 只保存元数据、状态和引用。
+        await self.db.manuals.create_index("id", unique=True, name="manuals_id_unique")
+        await self.db.manuals.create_index(
+            [("published", 1), ("updatedAt", -1), ("id", -1)], name="manuals_published_updated_id"
+        )
+        await self.db.manuals.create_index([("updatedAt", -1), ("id", -1)], name="manuals_updated_id")
+        await self.db.manual_files.create_index("id", unique=True, name="manual_files_id_unique")
+        await self.db.manual_files.create_index(
+            [("state", 1), ("cleanupAfter", 1), ("id", 1)], name="manual_files_cleanup_candidates"
+        )
+        await self.db.manual_files.create_index(
+            [("state", 1), ("writeLeaseUntil", 1), ("id", 1)], name="manual_files_writing_lease"
+        )
+        await self.db.manual_files.create_index(
+            [("state", 1), ("cleanupLeaseUntil", 1), ("id", 1)], name="manual_files_cleaning_lease"
+        )
         await self.db.resources.create_index(
             [("deletedAt", 1), ("createdAt", 1), ("id", 1)],
             name="resources_expiry_candidates",

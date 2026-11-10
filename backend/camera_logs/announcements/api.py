@@ -2,8 +2,9 @@
 
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, Query, Request, Response
+from fastapi import Depends, HTTPException, Query, Request
 from fastapi import Path as ApiPath
+from fastapi.responses import StreamingResponse
 from pymongo import ReturnDocument
 
 from camera_logs.announcements.images import (
@@ -21,8 +22,18 @@ from camera_logs.announcements.models import (
     AnnouncementPage,
     LatestAnnouncement,
 )
+from camera_logs.announcements.storage import (
+    bind_file,
+    read_body,
+    release_file,
+    stage_body,
+    stage_image,
+    stream_file,
+    stream_legacy_path,
+)
 from camera_logs.common.audited_mutations import audited_create, audited_mutation
 from camera_logs.common.database import now
+from camera_logs.common.models import new_id
 from camera_logs.common.presentation_time import utc_instant
 from camera_logs.common.security import actor, authorize
 from camera_logs.users.roles import claim_account_manager
@@ -79,7 +90,8 @@ async def present(repo, document, user):
         )
         is not None
     )
-    return present_document(document, acknowledged, include_body=True)
+    hydrated = document | {"body": await read_body(repo, document)}
+    return present_document(hydrated, acknowledged, include_body=True)
 
 
 async def present_summaries(repo, documents, user):
@@ -141,17 +153,20 @@ def install_announcement_routes(app):
         repo = request.app.state.repo
 
         async def prepare(identifier):
-            return body.model_dump() | {
+            body_file = await stage_body(repo, body.body, version=1)
+            return body.model_dump(exclude={"body"}) | {
                 "id": identifier,
                 "createdBy": user["id"],
                 "createdAt": now(),
                 "updatedAt": now(),
                 "version": 1,
+                "bodyFile": body_file,
             }
 
         async def guard(document, session):
             await claim_account_manager(repo, user, session=session)
-            await bind_announcement_images(repo, document["id"], document["body"], "", session)
+            await bind_file(repo, document["bodyFile"]["id"], owner_type="ANNOUNCEMENT", owner_id=document["id"], session=session)
+            await bind_announcement_images(repo, document["id"], body.body, "", session)
 
         document = await audited_create(
             repo,
@@ -182,11 +197,15 @@ def install_announcement_routes(app):
         authorize(user, "admin")
         repo = request.app.state.repo
         payload = decode_image(body.data, body.mime)
+        identifier = new_id()
+        file_record = await stage_image(repo, payload)
 
         async def commit(session):
             await claim_account_manager(repo, user, session=session)
+            await bind_file(repo, file_record["id"], owner_type="IMAGE", owner_id=identifier, session=session)
             return await create_image(
-                repo, payload=payload, mime=body.mime, actor_id=user["id"], session=session
+                repo, identifier=identifier, file_id=file_record["id"], payload=payload,
+                mime=body.mime, actor_id=user["id"], session=session,
             )
 
         image = await audited_mutation(
@@ -212,8 +231,8 @@ def install_announcement_routes(app):
             )
             if visible is None:
                 raise HTTPException(404, "公告图片不存在或不可见")
-        return Response(
-            content=image["data"],
+        return StreamingResponse(
+            stream_file(repo, image["fileId"], expected_kind="IMAGE") if image.get("fileId") else (stream_legacy_path(repo, image["filePath"]) if image.get("filePath") else iter([image.get("data", b"")])),
             media_type=image["mime"],
             headers={
                 "X-Content-Type-Options": "nosniff",
@@ -225,6 +244,7 @@ def install_announcement_routes(app):
     async def edit(identifier: Identifier, body: AnnouncementEdit, request: Request, user: User):
         authorize(user, "admin")
         repo = request.app.state.repo
+        body_file = await stage_body(repo, body.body, version=body.version + 1)
 
         async def commit(session):
             await claim_account_manager(repo, user, session=session)
@@ -233,15 +253,17 @@ def install_announcement_routes(app):
             )
             if current is None:
                 raise HTTPException(409, "公告已变化，请刷新后编辑")
-            await bind_announcement_images(repo, identifier, body.body, current["body"], session)
+            await bind_file(repo, body_file["id"], owner_type="ANNOUNCEMENT", owner_id=identifier, session=session)
+            await bind_announcement_images(repo, identifier, body.body, await read_body(repo, current), session)
             result = await repo.db.announcements.find_one_and_update(
                 {"id": identifier, "version": body.version},
-                {"$set": body.model_dump(exclude={"version"}) | {"updatedAt": now()}, "$inc": {"version": 1}},
+                {"$set": body.model_dump(exclude={"version", "body"}) | {"updatedAt": now(), "bodyFile": body_file}, "$unset": {"body": ""}, "$inc": {"version": 1}},
                 return_document=ReturnDocument.AFTER,
                 session=session,
             )
             if result is None:
                 raise HTTPException(409, "公告已变化，请刷新后编辑")
+            await release_file(repo, current.get("bodyFile", {}).get("id"), session=session)
             return result
 
         result = await audited_mutation(repo, user["id"], "edit_announcement", identifier, commit)

@@ -123,8 +123,39 @@ def test_reference_covers_every_public_http_route_and_websocket(client):
     for route in client.app.routes:
         if isinstance(route, APIRoute) and route.body_field:
             for method in route.methods:
-                example = by_id[f"{method} {route.path}"]["requestExample"]
+                example = by_id[f"{method} {route.path_format}"]["requestExample"]
                 TypeAdapter(route.body_field.field_info.annotation).validate_python(example)
+
+
+def test_reference_documents_public_manuals_and_raw_upload_contract(client):
+    """手册目录必须保留公开读取、管理员写入和原始文件上传的真实合同。"""
+    operations = {
+        item["id"]: item
+        for item in client.get("/api/v1/api-reference").json()["operations"]
+    }
+    public_listing = operations["GET /api/v1/manuals"]
+    public_content = operations["GET /api/v1/manuals/{identifier}/content"]
+    public_asset = operations["GET /api/v1/manuals/{identifier}/assets/{path}"]
+    upload = operations["POST /api/v1/admin/manuals/uploads"]
+    create = operations["POST /api/v1/admin/manuals"]
+    update = operations["PUT /api/v1/admin/manuals/{identifier}"]
+
+    assert "无需登录或Token" in public_listing["permission"]
+    assert public_listing["headers"] == {}
+    assert public_content["responseContract"]["kind"] == "binary"
+    assert public_asset["responseContract"]["kind"] == "binary"
+    assert upload["headers"]["Content-Type"] == "application/octet-stream"
+    assert upload["headers"]["X-Requested-With"] == "XMLHttpRequest"
+    filename = next(item for item in upload["parameters"] if item["name"] == "filename")
+    assert "文件名" in filename["description"] and ".md" in filename["description"]
+    assert upload["requestSchema"] == {
+        "type": "string", "format": "binary",
+        "description": "原始UTF-8 Markdown或HTML文件，不编码为JSON或Base64；最大134217728字节（128MiB）。",
+    }
+    for operation in (create, update):
+        assert operation["requestExample"]["body"]
+        assert "uploadId" not in operation["requestExample"]
+        assert operation["responseContract"]["kind"] == "json"
 
 
 def test_reference_documents_dashboard_permissions_and_response_availability(client):
@@ -466,7 +497,7 @@ def test_response_contracts_are_explicit_for_every_route_and_cover_stateful_prot
     reference = client.get("/api/v1/api-reference").json()
     operations = {operation["id"]: operation for operation in reference["operations"]}
     http_ids = {identifier for identifier in operations if not identifier.startswith("WS ")}
-    explicit_models = {"GET /api/v1/resources/{resource_id}/resource-metric-dates"}
+    explicit_models = set()
     assert set(CONTRACTS) | explicit_models == http_ids
 
     job = operations["POST /api/v1/downloads"]["responseContract"]

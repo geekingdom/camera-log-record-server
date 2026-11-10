@@ -103,6 +103,13 @@ def request_example(schema, schemas):
     if name == "RegistrationInput":
         return {"displayName": "集成账号", "username": "integration-user",
                 "password": "Example-password-123!", "confirmPassword": "Example-password-123!"}
+    if name == "ManualInput":
+        return {"title": "平台使用手册", "format": "markdown", "filename": "manual.md",
+                "body": "# 平台使用手册\n\n此示例由在线编辑保存。", "published": False, "assets": []}
+    if name == "ManualEdit":
+        return {"title": "平台使用手册", "format": "markdown", "filename": "manual.md",
+                "body": "# 平台使用手册\n\n此示例由在线编辑保存。", "published": False,
+                "assets": [], "version": 1}
     return schema_example(schema, schemas)
 
 
@@ -112,6 +119,8 @@ def page(item):
 
 def response_example(path, method, status):
     """返回代表性的成功响应字段；空响应和二进制使用明确的协议示例。"""
+    if path.startswith("/api/v1/manuals/") and (path.endswith("/content") or "/assets/" in path):
+        return "<原始文件二进制流；Markdown为UTF-8正文，HTML使用隔离渲染，图片按校验后的MIME返回>"
     if status == 204:
         return None
     if path == "/api/v1/dashboard":

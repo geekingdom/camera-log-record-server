@@ -198,8 +198,13 @@ onMounted(() => void load());
           <el-radio-button value="monitor"><Gauge :size="15" />资源监控</el-radio-button>
           <el-radio-button value="records"><Database :size="15" />记录保留</el-radio-button>
           <el-radio-button value="commands"><Settings2 :size="15" />常用命令</el-radio-button>
+          <el-radio-button value="manuals"><Edit3 :size="15" />使用手册</el-radio-button>
         </el-radio-group>
       </nav>
+      <section v-if="activeModule === 'manuals'" class="settings-module">
+        <header class="module-intro"><h3>使用手册</h3><p>新增与维护公开操作指南，支持 Markdown 在线编辑、上传文档和配套图片。</p></header>
+        <a href="/manuals?manage=1" target="_blank" rel="noopener" class="el-button el-button--primary">打开手册管理</a>
+      </section>
       <section v-show="activeModule === 'platform'" class="settings-module" v-loading="loading">
         <header class="module-intro"><h3>平台与容量</h3><p>统一配置归档保留、全局准入和实时日志页面的浏览器内存预算。</p></header>
         <section class="settings-band">

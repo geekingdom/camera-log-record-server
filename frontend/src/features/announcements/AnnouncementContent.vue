@@ -3,7 +3,8 @@
 import { nextTick, ref, watch } from "vue";
 import { Marked, type Tokens } from "marked";
 import DOMPurify from "dompurify";
-const props = defineProps<{ body: string }>();
+import { resolveManualAssetUrl } from "../manuals/assetUrl";
+const props = defineProps<{ body: string; imageBaseUrl?: string }>();
 const root = ref<HTMLElement>();
 const html = ref("");
 let generation = 0;
@@ -23,23 +24,37 @@ function escapeHtml(text: string) {
   );
 }
 
-// 独立实例只覆盖原始 HTML 的处理；不能向 parse 传入不完整 renderer，否则会丢失段落等默认渲染器。
-const announcementMarkdown = new Marked({
-  breaks: true,
-  renderer: {
-    html({ text }: Tokens.HTML | Tokens.Tag) {
-      return escapeHtml(text);
+function escapeAttribute(value: string) {
+  return escapeHtml(value).replace(/`/g, "&#96;");
+}
+
+/** 手册复用本组件时，仅重写相对图片，公告和外链图片维持其原有地址。 */
+function renderImage(token: Tokens.Image) {
+  const source = props.imageBaseUrl
+    ? resolveManualAssetUrl(props.imageBaseUrl, token.href)
+    : token.href;
+  const title = token.title ? ` title="${escapeAttribute(token.title)}"` : "";
+  return `<img src="${escapeAttribute(source)}" alt="${escapeAttribute(token.text)}"${title}>`;
+}
+
+/** 每次正文渲染创建独立实例，避免不同手册的资源基址在并发渲染时串扰。 */
+function createMarkdownRenderer() {
+  return new Marked({
+    breaks: true,
+    renderer: {
+      html({ text }: Tokens.HTML | Tokens.Tag) { return escapeHtml(text); },
+      image: renderImage,
     },
-  },
-});
+  });
+}
 
 watch(
-  () => props.body,
-  async (body) => {
+  () => [props.body, props.imageBaseUrl] as const,
+  async ([body]) => {
     const current = ++generation;
     let rendered: string;
     try {
-      rendered = await announcementMarkdown.parse(body);
+      rendered = await createMarkdownRenderer().parse(body);
     } catch {
       if (current !== generation) return;
       html.value = "<p class=\"announcement-render-error\">公告内容暂时无法显示，请检查 Markdown 语法后重试。</p>";

@@ -121,7 +121,7 @@ docker compose --env-file /etc/camera-logs/worker-b.env --project-name camera-lo
 | 配置项 | 默认值 | 修改示例与含义 |
 | --- | --- | --- |
 | `HOST_LOG_ROOT` | `worker-data` 命名卷 | `/srv/camera-logs/collector-01`，采集节点的日志、归档和临时文件根目录 |
-| `API_DATA_ROOT` | `api-data` 命名卷 | `/srv/camera-logs/api`，后端服务日志和临时文件根目录 |
+| `API_DATA_ROOT` | `api-data` 命名卷 | `/srv/camera-logs/api`，后端服务日志和临时文件根目录；手册正文/配图与公告正文/配图固定保存为 `manuals/`、`announcements/` 子目录，无需额外环境变量 |
 | `MONGO_DATA_1/2/3` | `mongo1-data` 等命名卷 | `/srv/camera-logs/mongo1`、`mongo2`、`mongo3`；独立数据库的三个目录必须不同 |
 | `RETENTION_DAYS` | `7` | 默认日志保留天数；已保存的后台配置优先于环境默认值 |
 | `FRONTEND_PORT` | `5175` | 平台 HTTP 对外访问端口 |
@@ -154,7 +154,7 @@ DOWNLOAD_OUTPUT_ROOT=/mnt/persistent/camera-logs/download-output
 
 使用 `deploy/worker-node.yml` 直接调用 Compose 时，需仅为每个非空变量额外叠加对应的 `-f deploy/worker-archive-scratch.yml`、`-f deploy/worker-archive-spool.yml`、`-f deploy/worker-download-temp.yml` 或 `-f deploy/worker-download-output.yml`；推荐使用 `deploy-worker.sh`，它会自动选择。将现有 Worker 的 `HOST_LOG_ROOT` 改为新路径前，必须停止该节点、完成旧 `data/` 和必要工作目录迁移并核对权限；路径示例不证明任何物理磁盘或网络挂载已存在。
 
-容器内统一使用 `/var/lib/camera-logs`：`data/` 保存设备日志、小时归档及作业数据，`service-logs/` 保存服务运行日志。指定宿主机目录后，例如 `HOST_LOG_ROOT=/srv/camera-logs/collector-01`，设备数据位于 `/srv/camera-logs/collector-01/data/`。脚本只为固定目录设置应用 UID/GID `10001:10001`，不会递归改写已有日志。不要将 `/`、其它服务目录或三个数据库成员的共用目录设为数据根。
+容器内统一使用 `/var/lib/camera-logs`：Worker 的 `data/` 保存设备日志、小时归档及作业数据，`service-logs/` 保存服务运行日志；API 的 `API_DATA_ROOT` 挂载根包含 `data/`、`service-logs/` 和固定的 `manuals/`、`announcements/`。例如 `API_DATA_ROOT=/home/integ/camera-api` 时，手册正文/配图与公告正文/配图分别保存为宿主机 `/home/integ/camera-api/manuals/`、`/home/integ/camera-api/announcements/`；独立 Worker 不挂载这些目录。脚本只为固定目录设置应用 UID/GID `10001:10001`，不会递归改写已有日志。不要将 `/`、其它服务目录或三个数据库成员的共用目录设为数据根。
 
 改变已有节点的存储路径不会自动搬迁历史数据。应先停止对应节点并确认连接关闭，完整迁移原目录，再使用相同节点 ID 和新路径启动；直接指向空目录会使已有日志目录记录无法找到文件。密码、数据库卷、节点日志和 `.env` 应按运维流程备份。
 

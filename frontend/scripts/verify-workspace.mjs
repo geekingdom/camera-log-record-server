@@ -24,7 +24,7 @@ const scripts = [
   "browser_resource_batch", "browser_request_diagnostics", "frontend/scripts/verify-resource-sharing.mjs",
   "browser_resources",
   "browser_user_deletion", "browser_user_auth",
-  "browser_registration_approval", "browser_accounts_layout", "browser_announcements", "browser_partial_exports",
+  "browser_registration_approval", "browser_accounts_layout", "browser_announcements", "browser_manuals", "browser_partial_exports",
   "browser_event_actor_filter", "browser_workspace_selection_refresh",
   "browser_ansi", "browser_live_socket_lifecycle", "browser_session_recovery", "browser_resource_quiet_refresh",
 ];

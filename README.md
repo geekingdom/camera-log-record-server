@@ -167,7 +167,7 @@ sudo bash ./deploy-native.sh all --config /etc/camera-logs/native.env
 | `MONGO_URI`、`DATABASE_NAME` | 连接目标和数据库名称。生产部署依赖支持事务的副本集；副本集名称由实际 URI 决定，不能在 README 中固定为 `rs0`。副本集不复制 Worker 本地日志。 |
 | `ENCRYPTION_KEY`、`BOOTSTRAP_TOKEN`、`INTERNAL_TOKEN` | 都应仅通过密钥管理或受限环境注入。API 启动直接校验前两项；`INTERNAL_TOKEN` 用于 API 与 Worker 的内部请求认证，必须在两端保持一致。 |
 | `ADMIN_USERNAME`、`ADMIN_PASSWORD` | 仅用于空库首次管理员初始化；已存在的管理员不会被覆盖。README 不展示默认口令。 |
-| `HOST_LOG_ROOT`、`API_DATA_ROOT` | 分别决定采集节点文件与 API 服务日志/临时下载位置；迁移前停止对应服务并完整迁移。 |
+| `HOST_LOG_ROOT`、`API_DATA_ROOT` | 分别决定采集节点文件与 API 服务日志/临时下载位置；手册正文/配图与公告正文/配图固定在 `API_DATA_ROOT/manuals/`、`API_DATA_ROOT/announcements/`，不新增环境变量且 Worker 不挂载这两个目录；迁移前停止对应服务并完整迁移。 |
 | `NODE_ID` / `COLLECTOR_NODE_ID`、`NODE_URL` / `COLLECTOR_NODE_URL`、`NODE_BIND_IP`、`NODE_PORT` | 节点 ID 必须稳定唯一；公布 URL 必须是 API 可控且可达的 Worker 地址；绑定地址和端口只影响 Worker 的内部监听。Docker 配置使用 `COLLECTOR_*` 名称，运行时读取对应节点设置。 |
 | `LOG_ROOT`、`NFS_ROOT`、`NFS_SERVER_IP` | 分别是节点日志根、Core NFS 根与设备可达的 NFS 主机 IP；`NFS_SERVER_IP` 不能填写容器服务名或容器回环地址。 |
 | `RETENTION_DAYS` 与后台保留设置 | 控制日志、下载产物和业务记录的清理；缩短前评估审计、恢复和合规影响。 |
@@ -209,6 +209,16 @@ SSH 任务可选择 `HOST` 或 `SLAVE_1` 至 `SLAVE_3`。从机先完成独立�
 从资源操作入口新建任务时固定使用该资源；从采集任务页面新建时可自行选择。
 后台“平台与容量”可启用资源到期自动删除，按添加时间计算1–365天，默认关闭。
 到期资源复用正常软删除与采集安全停止流程，审计标记系统到期自动删除；连接关闭结果未知时仍按隔离规则收尾，原始日志遵循自身保留期。
+
+## 公开使用手册
+
+登录页右上角、登录后左下角的“使用手册”在新页签打开公开目录；目录支持搜索和分页，选择文档后另开纯文档页，无需登录。Markdown 支持图片、换行和 Mermaid；HTML 直接展示上传文件，使用浏览器沙箱隔离脚本与平台权限。上传内容必须是 UTF-8 的 `.md/.markdown/.html/.htm` 文件，单份最大128MiB；大型Markdown按页读取，保留有界缓存。
+
+管理员从“后台配置 → 使用手册 → 打开手册管理”新增、编辑、删除及发布。在线编辑只支持 Markdown；也可上传原文及配图目录，保留 `images/guide.png` 等相对路径。图片支持PNG/JPEG/GIF/WebP，单张1MiB、单份配图合计8MiB；草稿不向匿名读者开放。关闭编辑窗口会取消尚未完成的上传。
+
+正文与配图存放在 `API_DATA_ROOT/manuals/`，公告正文与图片存放在 `API_DATA_ROOT/announcements/`，MongoDB只保存元数据和文件引用，无需新增环境变量。多API实例必须共享这两个目录，独立Worker无需挂载；备份时同步保存数据库和文件。旧文件替换/删除后延迟24小时按引用状态回收，维护任务不触碰设备日志或采集目录。
+
+用户主动退出登录时先显示二次确认；取消或关闭确认框保持登录。认证过期仍按原会话失效流程处理。
 
 ## 公告与账户管理
 

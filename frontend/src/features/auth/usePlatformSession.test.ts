@@ -1,9 +1,10 @@
 // 会话竞态测试：退出后的旧请求绝不能恢复身份、修改口令或重新刷新领域数据。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 
 vi.mock("element-plus", () => ({
   ElMessage: { error: vi.fn(), warning: vi.fn() },
+  ElMessageBox: { confirm: vi.fn() },
 }));
 vi.mock("../../shared/confirm", () => ({ confirmAction: vi.fn() }));
 vi.mock("../../shared/api", () => ({
@@ -60,6 +61,7 @@ beforeEach(() => {
   vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible" }));
   vi.mocked(authApi.logout).mockResolvedValue(undefined);
   vi.mocked(confirmAction).mockResolvedValue(true);
+  vi.mocked(ElMessageBox.confirm).mockResolvedValue({} as never);
 });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -98,7 +100,7 @@ describe("usePlatformSession", () => {
     expect(clearWorkspace).toHaveBeenCalledOnce();
   });
 
-  it("退出后忽略恢复流程中迟到的初始加载", async () => {
+  it("确认退出后忽略恢复流程中迟到的初始加载", async () => {
     const initial = deferred<void>();
     const { session, loadInitial, clearWorkspace } = createSession(
       vi.fn(() => initial.promise),
@@ -156,7 +158,7 @@ describe("usePlatformSession", () => {
     session.stop();
   });
 
-  it("认证失效事件会结束恢复状态并走现有退出路径", async () => {
+  it("认证失效事件会结束恢复状态且不弹出确认或递归注销", async () => {
     const pending = deferred<{ user: SessionUser }>();
     const { session, clearWorkspace } = createSession();
     vi.mocked(authApi.me).mockReturnValue(pending.promise);
@@ -168,6 +170,8 @@ describe("usePlatformSession", () => {
     await vi.waitFor(() => expect(clearWorkspace).toHaveBeenCalledOnce());
     expect(session.authenticated.value).toBe(false);
     expect(session.restoring.value).toBe(false);
+    expect(ElMessageBox.confirm).not.toHaveBeenCalled();
+    expect(authApi.logout).not.toHaveBeenCalled();
     pending.resolve({ user: account });
     session.stop();
   });
@@ -189,6 +193,73 @@ describe("usePlatformSession", () => {
     expect(session.passwordOpen.value).toBe(false);
     expect(session.passwordSaving.value).toBe(false);
     expect(refreshWorkspace).not.toHaveBeenCalled();
+  });
+
+  it.each(["cancel", "close"])("取消或关闭确认退出框不会清除会话或请求注销: %s", async (reason) => {
+    const { session, clearWorkspace } = createSession();
+    vi.mocked(authApi.login).mockResolvedValue({ user: account });
+    vi.mocked(ElMessageBox.confirm).mockRejectedValue(reason);
+    await session.login(account.username, "valid-password");
+
+    await session.logout();
+
+    expect(ElMessageBox.confirm).toHaveBeenCalledWith("确认退出当前登录会话？", "确认退出", {
+      confirmButtonText: "确认退出", cancelButtonText: "取消", type: "warning",
+    });
+    expect(session.authenticated.value).toBe(true);
+    expect(session.user.value).toEqual(account);
+    expect(clearWorkspace).not.toHaveBeenCalled();
+    expect(clearToken).not.toHaveBeenCalled();
+    expect(authApi.logout).not.toHaveBeenCalled();
+  });
+
+  it("确认退出仅失效确认时的会话并请求一次服务端注销", async () => {
+    const { session, clearWorkspace } = createSession();
+    vi.mocked(authApi.login).mockResolvedValue({ user: account });
+    await session.login(account.username, "valid-password");
+
+    await session.logout();
+
+    expect(session.authenticated.value).toBe(false);
+    expect(clearWorkspace).toHaveBeenCalledOnce();
+    expect(clearToken).toHaveBeenCalled();
+    expect(authApi.logout).toHaveBeenCalledOnce();
+  });
+
+  it("双击退出只显示一个确认框并只注销一次", async () => {
+    const confirmation = deferred<never>();
+    const { session } = createSession();
+    vi.mocked(authApi.login).mockResolvedValue({ user: account });
+    vi.mocked(ElMessageBox.confirm).mockReturnValue(confirmation.promise);
+    await session.login(account.username, "valid-password");
+
+    const first = session.logout();
+    const second = session.logout();
+    expect(ElMessageBox.confirm).toHaveBeenCalledOnce();
+    confirmation.resolve({} as never);
+    await Promise.all([first, second]);
+
+    expect(authApi.logout).toHaveBeenCalledOnce();
+  });
+
+  it("确认期间会话代次变化时不会注销后续登录会话", async () => {
+    const confirmation = deferred<never>();
+    const { session, clearWorkspace } = createSession();
+    vi.mocked(authApi.login)
+      .mockResolvedValueOnce({ user: account })
+      .mockResolvedValueOnce({ user: { ...account, id: "new-account", username: "new-account" } });
+    vi.mocked(ElMessageBox.confirm).mockReturnValue(confirmation.promise);
+    await session.login(account.username, "valid-password");
+
+    const leaving = session.logout();
+    await session.login("new-account", "valid-password");
+    confirmation.resolve({} as never);
+    await leaving;
+
+    expect(session.user.value?.id).toBe("new-account");
+    expect(session.authenticated.value).toBe(true);
+    expect(clearWorkspace).not.toHaveBeenCalled();
+    expect(authApi.logout).not.toHaveBeenCalled();
   });
 
   it("页面重新可见时刷新当前身份，以收回跨截止日失效的管理员权限", async () => {

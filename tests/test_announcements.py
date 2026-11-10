@@ -125,7 +125,8 @@ def test_announcement_image_upload_validates_signature_size_and_serves_bound_ima
 
     created = create(client, body=f"![配图]({image['url']})")
     stored = client.portal.call(client.app.state.repo.db.announcement_images.find_one, {"id": image["id"]})
-    assert stored["refIds"] == [created["id"]] and "expiresAt" not in stored
+    assert stored["refIds"] == [created["id"]] and "data" not in stored
+    assert stored["fileId"]
 
     # 普通文本里的路径不是 Markdown 图片，不能借此永久占用未绑定上传。
     plain = client.post(
@@ -136,7 +137,7 @@ def test_announcement_image_upload_validates_signature_size_and_serves_bound_ima
     unbound = client.portal.call(
         client.app.state.repo.db.announcement_images.find_one, {"id": plain["id"]}
     )
-    assert unbound["refIds"] == [] and "expiresAt" in unbound
+    assert unbound["refIds"] == [] and unbound["state"] == "UNBOUND" and "cleanupAfter" in unbound
 
     bad_mime = client.post(
         "/api/v1/announcement-images",
@@ -162,6 +163,115 @@ def test_announcement_image_upload_validates_signature_size_and_serves_bound_ima
         },
     )
     assert too_large.status_code == 422
+
+
+def test_announcement_body_and_image_are_kept_as_disk_references(client, tmp_path, monkeypatch):
+    """详情和图片接口保持合同，但 MongoDB 不保留正文或二进制图片。"""
+    repo = client.app.state.repo
+    monkeypatch.setattr(type(repo.settings), "announcement_storage_root", property(lambda _settings: tmp_path))
+    png = b"\x89PNG\r\n\x1a\n" + b"on-disk"
+    image = client.post("/api/v1/announcement-images", json={"data": b64encode(png).decode(), "mime": "image/png"}).json()
+    created = create(client, body=f"# 磁盘正文\n![图]({image['url']})")
+    stored = client.portal.call(repo.db.announcements.find_one, {"id": created["id"]})
+    picture = client.portal.call(repo.db.announcement_images.find_one, {"id": image["id"]})
+    body_file = client.portal.call(repo.db.announcement_files.find_one, {"id": stored["bodyFile"]["id"]})
+    image_file = client.portal.call(repo.db.announcement_files.find_one, {"id": picture["fileId"]})
+    assert "body" not in stored and body_file["relativePath"].startswith("bodies/")
+    assert "data" not in picture and image_file["relativePath"].startswith("images/")
+    assert (tmp_path / body_file["relativePath"]).read_text() == created["body"]
+    assert (tmp_path / image_file["relativePath"]).read_bytes() == png
+    assert client.get(f"/api/v1/announcements/{created['id']}").json()["body"] == created["body"]
+    assert client.get(image["url"]).content == png
+
+
+def test_legacy_announcement_content_reads_and_migrates_with_compare_and_set(client, tmp_path, monkeypatch):
+    """旧 Mongo 正文和图片可读；迁移只有成功引用磁盘对象后才清除旧字段。"""
+    from camera_logs.announcements import storage
+
+    repo = client.app.state.repo
+    monkeypatch.setattr(type(repo.settings), "announcement_storage_root", property(lambda _settings: tmp_path))
+    async def direct_transaction(_repo, callback):
+        return await callback(None)
+
+    monkeypatch.setattr(storage, "mutation_transaction", direct_transaction)
+    item = create(client, body="旧正文")
+    client.portal.call(repo.db.announcements.update_one, {"id": item["id"]}, {"$unset": {"bodyFile": ""}, "$set": {"body": "旧正文"}})
+    assert client.get(f"/api/v1/announcements/{item['id']}").json()["body"] == "旧正文"
+    moved = client.portal.call(lambda: storage.migrate_legacy_announcements(repo, limit=10))
+    assert moved["bodies"] == 1
+    stored = client.portal.call(repo.db.announcements.find_one, {"id": item["id"]})
+    file_record = client.portal.call(repo.db.announcement_files.find_one, {"id": stored["bodyFile"]["id"]})
+    assert "body" not in stored and (tmp_path / file_record["relativePath"]).read_text() == "旧正文"
+
+
+def test_staged_file_cannot_be_collected_before_binding_and_old_body_is_released(client, tmp_path, monkeypatch):
+    """维护器只领取登记且过期的状态；绑定与替换均不依赖目录扫描。"""
+    from camera_logs.announcements import storage
+
+    repo = client.app.state.repo
+    monkeypatch.setattr(type(repo.settings), "announcement_storage_root", property(lambda _settings: tmp_path))
+
+    async def direct_transaction(_repo, callback):
+        return await callback(None)
+
+    monkeypatch.setattr(storage, "mutation_transaction", direct_transaction)
+    staged = client.portal.call(lambda: storage.stage_body(repo, "待绑定", version=1))
+    client.portal.call(lambda: storage.maintain_announcement_storage(repo, limit=10))
+    record = client.portal.call(repo.db.announcement_files.find_one, {"id": staged["id"]})
+    assert record["state"] == "STAGED" and (tmp_path / record["relativePath"]).exists()
+    client.portal.call(lambda: storage.bind_file(repo, staged["id"], owner_type="ANNOUNCEMENT", owner_id="owner", session=None))
+    client.portal.call(lambda: storage.maintain_announcement_storage(repo, limit=10))
+    assert client.portal.call(repo.db.announcement_files.find_one, {"id": staged["id"]})["state"] == "BOUND"
+
+    item = create(client, body="第一版")
+    original = client.portal.call(repo.db.announcements.find_one, {"id": item["id"]})["bodyFile"]["id"]
+    changed = client.patch(f"/api/v1/announcements/{item['id']}", json={"title": item["title"], "body": "第二版", "publishAt": None, "version": 1})
+    assert changed.status_code == 200, changed.text
+    old_file = client.portal.call(repo.db.announcement_files.find_one, {"id": original})
+    current = client.portal.call(repo.db.announcements.find_one, {"id": item["id"]})
+    assert old_file["state"] == "RELEASE_PENDING" and current["bodyFile"]["id"] != original
+
+
+def test_expired_staged_file_is_recovered_without_directory_scan(client, tmp_path, monkeypatch):
+    """失败或取消留下的 STAGED 对象到期后由其元数据记录定向清理。"""
+    from camera_logs.announcements import storage
+
+    repo = client.app.state.repo
+    monkeypatch.setattr(type(repo.settings), "announcement_storage_root", property(lambda _settings: tmp_path))
+    staged = client.portal.call(lambda: storage.stage_body(repo, "取消", version=1))
+    record = client.portal.call(repo.db.announcement_files.find_one, {"id": staged["id"]})
+    path = tmp_path / record["relativePath"]
+    temporary = path.with_name(f".{record['id']}.tmp")
+    path.replace(temporary)
+    client.portal.call(repo.db.announcement_files.update_one, {"id": staged["id"]}, {"$set": {"cleanupAfter": now() - timedelta(seconds=1)}})
+
+    async def direct_transaction(_repo, callback):
+        return await callback(None)
+
+    monkeypatch.setattr(storage, "mutation_transaction", direct_transaction)
+    outcome = client.portal.call(lambda: storage.maintain_announcement_storage(repo, limit=10))
+    assert outcome["files"] == 1 and not path.exists() and not temporary.exists()
+    assert client.portal.call(repo.db.announcement_files.find_one, {"id": staged["id"]}) is None
+
+
+def test_legacy_referenced_image_migrates_to_bound_and_is_not_reclaimed(client, tmp_path, monkeypatch):
+    """迁移保留已有 refIds，不能把已发布公告的旧图片误标为可清理。"""
+    from camera_logs.announcements import storage
+
+    repo = client.app.state.repo
+    monkeypatch.setattr(type(repo.settings), "announcement_storage_root", property(lambda _settings: tmp_path))
+    legacy_id = "a" * 32
+    client.portal.call(repo.db.announcement_images.insert_one, {"id": legacy_id, "data": b"legacy", "mime": "image/png", "size": 6, "refIds": ["published"]})
+
+    async def direct_transaction(_repo, callback):
+        return await callback(None)
+
+    monkeypatch.setattr(storage, "mutation_transaction", direct_transaction)
+    assert client.portal.call(lambda: storage.migrate_legacy_announcements(repo, limit=10))["images"] == 1
+    image = client.portal.call(repo.db.announcement_images.find_one, {"id": legacy_id})
+    assert image["state"] == "BOUND" and "cleanupAfter" not in image
+    assert client.portal.call(lambda: storage.maintain_announcement_storage(repo, limit=10))["images"] == 0
+    assert client.portal.call(repo.db.announcement_images.find_one, {"id": legacy_id}) is not None
 
 
 def test_announcement_image_visibility_and_unbinding_restore_ttl(client):
@@ -226,7 +336,8 @@ def test_announcement_image_visibility_and_unbinding_restore_ttl(client):
     )
     assert removed.status_code == 200
     stored = client.portal.call(repo.db.announcement_images.find_one, {"id": image["id"]})
-    assert stored["refIds"] == [] and stored["expiresAt"].replace(tzinfo=now().tzinfo) > now()
+    assert stored["refIds"] == [] and stored["state"] == "UNBOUND"
+    assert stored["cleanupAfter"].replace(tzinfo=now().tzinfo) > now()
 
 
 def test_legacy_task_core_flag_does_not_break_task_listing(client):

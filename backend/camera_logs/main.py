@@ -50,14 +50,18 @@ def create_app(settings=None, db=None):
                 app.state.node_http = node_http
                 repo.node_http = node_http
                 if settings.start_background:
+                    from camera_logs.common.content_storage_maintenance import announcement_storage_loop
                     from camera_logs.common.record_maintenance import record_maintenance_loop
                     from camera_logs.logs.job_lease import recovery_loop
+                    from camera_logs.manuals.storage import manual_maintenance_loop
                     from camera_logs.node.history import history_loop
                     from camera_logs.resources.health import health_loop
                     from camera_logs.tasks.scheduler import scheduler_loop
                     background = [asyncio.create_task(scheduler_loop(repo)), asyncio.create_task(health_loop(repo)),
                                   asyncio.create_task(recovery_loop(repo)), asyncio.create_task(record_maintenance_loop(repo)),
                                   asyncio.create_task(service_log_retention_loop(repo)), asyncio.create_task(history_loop(repo))]
+                    background.extend([asyncio.create_task(announcement_storage_loop(repo)),
+                                       asyncio.create_task(manual_maintenance_loop(repo))])
                 try:
                     yield
                 finally:
@@ -87,7 +91,10 @@ def create_app(settings=None, db=None):
             return api_error_response(503, "SERVICE_NOT_READY", request.state.safe_error,
                                       getattr(request.state, "request_id", None))
         from camera_logs.common.public_downloads import is_public_download
-        if request.url.path.startswith("/api/v1/") and not is_public_download(request.method, request.url.path):
+        from camera_logs.manuals.api import is_public_manual_path
+        if (request.url.path.startswith("/api/v1/")
+                and not is_public_download(request.method, request.url.path)
+                and not is_public_manual_path(request.method, request.url.path)):
             from camera_logs.access_policy.policy import enforce_ip
             try:
                 await enforce_ip(app.state.repo, request)
@@ -143,6 +150,8 @@ def create_app(settings=None, db=None):
     install_user_routes(app)
     from camera_logs.announcements.api import install_announcement_routes
     install_announcement_routes(app)
+    from camera_logs.manuals.api import install_manual_routes
+    install_manual_routes(app)
     from camera_logs.access_policy.api import install_ip_policy_routes
     install_ip_policy_routes(app)
     install_task_routes(app, repo, listing)

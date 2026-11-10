@@ -120,5 +120,5 @@ async def test_api_lifespan_refreshes_service_log_retention_after_repository_ini
     assert calls == ["initialize", "refresh", "initialize_admin"]
     assert background == [
         "scheduler_loop", "health_loop", "recovery_loop", "record_maintenance_loop", "service_log_retention_loop",
-        "history_loop",
+        "history_loop", "announcement_storage_loop", "manual_maintenance_loop",
     ]

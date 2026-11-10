@@ -26,6 +26,36 @@ def test_empty_directory_settings_keep_defaults(tmp_path):
     assert settings.download_output_root is None
 
 
+def test_manual_storage_root_is_a_sibling_of_api_log_root(tmp_path, monkeypatch):
+    """手册正文仅随 API 持久根保存，不依赖 Worker 工作盘或额外环境变量。"""
+    api_log_root = tmp_path / "api" / "data"
+    monkeypatch.setenv("MANUAL_ROOT", str(tmp_path / "must-not-be-used"))
+
+    settings = Settings(_env_file=None, log_root=api_log_root)
+
+    assert settings.manual_storage_root == tmp_path / "api" / "manuals"
+
+
+def test_api_data_root_overrides_log_root_parent_for_api_file_storage(tmp_path, monkeypatch):
+    """部署器传入 API 持久根时，手册和公告必须与其固定子目录一致。"""
+    api_data_root = tmp_path / "api-persistent"
+    monkeypatch.setenv("API_DATA_ROOT", str(api_data_root))
+
+    settings = Settings(_env_file=None, log_root=tmp_path / "unrelated" / "logs")
+
+    assert settings.manual_storage_root == api_data_root / "manuals"
+    assert settings.announcement_storage_root == api_data_root / "announcements"
+
+
+def test_announcement_storage_root_is_a_sibling_of_api_log_root(tmp_path):
+    """公告文件和手册一样只保存在 API 持久根，不进入 Worker 工作盘。"""
+    api_log_root = tmp_path / "api" / "data"
+
+    settings = Settings(_env_file=None, log_root=api_log_root)
+
+    assert settings.announcement_storage_root == tmp_path / "api" / "announcements"
+
+
 def test_external_spool_is_recoverable(tmp_path, monkeypatch):
     """新清单写入配置目录，重启扫描仍能发现，同时保留旧目录兼容。"""
     spool_root = tmp_path / 'spool'

@@ -45,7 +45,7 @@ WantedBy=multi-user.target
 def render(values, source):
     """返回按服务分类的配置，部署器只发布用户选择的组件。"""
     root, data = values["INSTALL_ROOT"], values["DATA_ROOT"]
-    api_values = values | {"LOG_ROOT": values["API_LOG_ROOT"]}
+    api_values = values | {"LOG_ROOT": values["API_LOG_ROOT"], "API_DATA_ROOT": values["API_LOG_ROOT"]}
     worker_values = values | {"LOG_ROOT": values["LOG_ROOT"]}
     # 运行环境不需要数据库管理员明文和副本集key；MONGO_URI仍按授权连接所需保留。
     for env in (api_values, worker_values):

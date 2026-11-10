@@ -152,6 +152,8 @@ try {
   await page.screenshot({ path: `${screenshots}/navigation-mobile.png`, fullPage: true, animations: "disabled" });
 
   await page.getByRole("button", { name: "退出", exact: true }).click();
+  await page.getByRole("dialog", { name: "确认退出", exact: true })
+    .getByRole("button", { name: "确认退出", exact: true }).click();
   await page.getByRole("button", { name: "登录", exact: true }).waitFor();
   assert.equal(new URL(page.url()).hash, "#dashboard", "退出不能被未登录权限回退改成API文档页");
   await page.getByRole("textbox", { name: "用户名", exact: true }).fill("navigation-admin");

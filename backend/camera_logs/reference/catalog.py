@@ -131,7 +131,7 @@ _OPERATION_TITLES = {
 
 def group(path):
     """按正式路径归类，不依赖前端功能是否对当前用户展示。"""
-    for fragment, title in (("dashboard", "资源看板"), ("coredump", "Coredump文件"), ("resources", "设备资源"), ("command-templates", "命令模板"),
+    for fragment, title in (("manuals", "使用手册"), ("dashboard", "资源看板"), ("coredump", "Coredump文件"), ("resources", "设备资源"), ("command-templates", "命令模板"),
                              ("commands", "命令交互"), ("command-executions", "命令交互"),
                              ("log-", "日志查询"), ("search-index", "日志查询"), ("downloads", "日志下载"), ("tasks", "采集任务"),
                              ("operations", "异步操作"), ("service-tokens", "服务令牌"),
@@ -147,6 +147,8 @@ def permission(path, method):
     """标明实际scope、所有权和会话例外，避免目录沿用已移除的ID白名单。"""
     if path == "/health":
         return "无需Token"
+    if path == "/api/v1/manuals" or path.startswith("/api/v1/manuals/"):
+        return "公开已发布使用手册，无需登录或Token；不受平台来源IP策略限制"
     if path == "/api/v1/dashboard":
         return "tasks:read；logs:read决定日志统计可用性，admin决定节点信息可见性"
     if "/auth/" in path:
@@ -219,7 +221,7 @@ def permission(path, method):
 
 def request_headers(path, method, schema, idempotent):
     """按实际鉴权入口生成调用头，避免把登录和浏览器下载误写成 Bearer 专用。"""
-    if path == "/health":
+    if path == "/health" or path == "/api/v1/manuals" or path.startswith("/api/v1/manuals/"):
         headers = {}
     elif path.endswith("/auth/login"):
         headers = {"X-Requested-With": "XMLHttpRequest"}
@@ -239,6 +241,9 @@ def request_headers(path, method, schema, idempotent):
         headers["Idempotency-Key"] = "example-unique-request-key"
     if schema:
         headers["Content-Type"] = "application/json"
+    if path == "/api/v1/admin/manuals/uploads":
+        headers["Content-Type"] = "application/octet-stream"
+        headers["X-Requested-With"] = "XMLHttpRequest"
     return headers
 
 
@@ -266,6 +271,8 @@ def catalog(app):
                 continue
             verb = method.upper()
             schema = definition.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema")
+            if schema is None:
+                schema = definition.get("requestBody", {}).get("content", {}).get("application/octet-stream", {}).get("schema")
             code = min(int(code) for code in definition["responses"] if code.startswith("2"))
             contract = openapi_response_contract(definition, code, schemas)
             response = response_example(path, verb, code)

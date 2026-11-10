@@ -50,16 +50,33 @@ class Settings(BaseSettings):
     # Docker Worker 读取宿主 CPU、内存和网络统计的只读 proc 根目录；原生部署保持空值。
     host_proc_root: Path | None = None
     log_root: Path = Path("data/logs")
+    # 部署器传入 API 容器/进程中的持久卷根；未提供时兼容旧日志根同级布局。
+    api_data_root: Path | None = None
+
+    @property
+    def manual_storage_root(self) -> Path:
+        """手册正文与配图固定保存在 API 日志根的同级持久目录。
+
+        不引入单独的手册环境变量，避免独立 Worker 获得不需要的文件系统权限；
+        部署器传入既有 ``API_DATA_ROOT`` 时优先使用它，未传入则兼容
+        ``LOG_ROOT`` 同级的旧布局。
+        """
+        return (self.api_data_root or self.log_root.parent) / "manuals"
+
+    @property
+    def announcement_storage_root(self) -> Path:
+        """公告配图固定保存在 API 持久根的专用目录。"""
+        return (self.api_data_root or self.log_root.parent) / "announcements"
     # 空值保留历史布局；spool 是持久恢复数据，不能当作普通临时缓存清空。
     archive_scratch_root: Path | None = None
     archive_spool_root: Path | None = None
     download_temp_root: Path | None = None
     download_output_root: Path | None = None
 
-    @field_validator("archive_scratch_root", "archive_spool_root", "download_temp_root", "download_output_root", mode="before")
+    @field_validator("api_data_root", "archive_scratch_root", "archive_spool_root", "download_temp_root", "download_output_root", mode="before")
     @classmethod
     def empty_work_directory(cls, value):
-        """可选目录的空环境文本表示沿用旧路径，避免 Path('') 落到进程当前目录。"""
+        """可选目录的空环境文本表示回退，避免 Path('') 落到进程当前目录。"""
         return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="after")

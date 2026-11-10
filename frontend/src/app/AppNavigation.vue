@@ -3,6 +3,7 @@
 import type { Component } from "vue";
 import {
   ChevronRight,
+  BookOpen,
   Bell,
   KeyRound,
   LogOut,
@@ -58,6 +59,7 @@ const emit = defineEmits<{
       </button>
     </nav>
     <div class="sidebar-footer">
+      <a href="/manuals" target="_blank" rel="noopener" class="manual-link" aria-label="使用手册" title="使用手册"><BookOpen :size="18" /><span>使用手册</span></a>
       <span><i /> 已连接控制台</span>
     </div>
   </aside>
@@ -79,6 +81,7 @@ const emit = defineEmits<{
         <Terminal :size="22" /><span>设备日志服务</span>
       </div>
       <div v-if="authenticated" class="topbar-actions">
+        <a href="/manuals" target="_blank" rel="noopener" class="mobile-manual-link" aria-label="使用手册"><BookOpen :size="18" /></a>
         <el-button text :icon="Bell" aria-label="历史公告" @click="emit('openAnnouncements')">公告</el-button>
         <span class="refresh-time">{{ displayName }}</span
         ><span v-if="lastUpdated" class="refresh-time"
@@ -97,7 +100,18 @@ const emit = defineEmits<{
             @click="emit('logout')"
         /></el-tooltip>
       </div>
+      <a v-else href="/manuals" target="_blank" rel="noopener" class="login-manual-link"><BookOpen :size="18" />使用手册</a>
     </header>
     <slot />
   </div>
 </template>
+<style scoped>
+.login-manual-link, .mobile-manual-link { display: inline-flex; align-items: center; gap: 8px; color: #17786d; text-decoration: none; white-space: nowrap; }
+.manual-link { min-height: 38px; border-radius: 6px; }
+.manual-link:hover, .login-manual-link:hover { color: #087f72; background: #eef7f5; }
+.mobile-manual-link { display: none; }
+:global(.sidebar-collapsed) .sidebar-footer { display: grid; padding: 18px 0 0; }
+:global(.sidebar-collapsed) .sidebar-footer > span, :global(.sidebar-collapsed) .manual-link span { display: none; }
+:global(.sidebar-collapsed) .manual-link { justify-content: center; }
+@media (max-width: 760px) { .mobile-manual-link { display: inline-flex; } :global(.sidebar-collapsed) .sidebar-footer { display: none; } }
+</style>

@@ -351,6 +351,8 @@ try {
   );
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.getByRole("button", { name: "退出", exact: true }).click();
+  await page.getByRole("dialog", { name: "确认退出", exact: true })
+    .getByRole("button", { name: "确认退出", exact: true }).click();
   await login("force");
   const password = page.getByRole("dialog", { name: "修改密码", exact: true });
   await password.getByLabel("当前密码", { exact: true }).fill("password-123");

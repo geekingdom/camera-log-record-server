@@ -1,6 +1,6 @@
 // 平台会话状态集中处理登录、恢复、改密和失效事件；领域数据刷新仍由装配层显式注入。
 import { ref } from "vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { confirmAction } from "../../shared/confirm";
 import {
   authApi,
@@ -30,6 +30,7 @@ export function usePlatformSession(options: SessionOptions) {
   let identityRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let identityRefreshing = false;
   let monitoringIdentity = false;
+  let logoutConfirmation: Promise<void> | undefined;
 
   const reportError = (value: unknown) =>
     ElMessage.error(value instanceof Error ? value.message : "请求失败");
@@ -140,7 +141,7 @@ export function usePlatformSession(options: SessionOptions) {
       await establish(restored.user, current);
     } catch (value) {
       if (current === generation.value) {
-        // 明确的认证失效会由 request() 触发 auth-required 并进入 logout()；
+        // 明确的认证失效会由 request() 触发 auth-required 并结束当前会话；
         // 其它网络或初始化问题必须保留为可重试状态，不能擅自清除会话。
         restoreError.value = recoveryMessage(value);
       }
@@ -155,19 +156,46 @@ export function usePlatformSession(options: SessionOptions) {
     await restore();
   }
 
-  /** 本地状态优先失效，确保退出后的延迟响应不能重新打开编辑器或污染列表。 */
-  async function logout() {
+  /** 认证失效只清除本地状态，不能再请求注销接口以免 401 事件递归。 */
+  function invalidateSession() {
     const current = ++generation.value;
     busy.value = false;
     passwordSaving.value = false;
     clearToken();
     clearLocalSession();
+    return current;
+  }
+
+  /** 人工退出先确认并单飞；确认期间代次变化表示已有新会话，不能再清除它。 */
+  async function logout() {
+    if (logoutConfirmation) return logoutConfirmation;
+    const confirmedGeneration = generation.value;
+    const confirmation = (async () => {
+      try {
+        await ElMessageBox.confirm("确认退出当前登录会话？", "确认退出", {
+          confirmButtonText: "确认退出",
+          cancelButtonText: "取消",
+          type: "warning",
+        });
+      } catch (value) {
+        if (value !== "cancel" && value !== "close") reportError(value);
+        return;
+      }
+      if (confirmedGeneration !== generation.value) return;
+      const current = invalidateSession();
+      try {
+        await authApi.logout();
+      } catch {
+        /* 会话已失效时仍完成本地退出。 */
+      }
+      if (current === generation.value) clearToken();
+    })();
+    logoutConfirmation = confirmation;
     try {
-      await authApi.logout();
-    } catch {
-      /* 会话已失效时仍完成本地退出。 */
+      await confirmation;
+    } finally {
+      if (logoutConfirmation === confirmation) logoutConfirmation = undefined;
     }
-    if (current === generation.value) clearToken();
   }
 
   /** 强制改密与手动改密共用相同校验和确认语义。 */
@@ -206,7 +234,7 @@ export function usePlatformSession(options: SessionOptions) {
 
   function start() {
     monitoringIdentity = true;
-    window.addEventListener("auth-required", logout);
+    window.addEventListener("auth-required", invalidateSession);
     void restore();
     document.addEventListener("visibilitychange", refreshIdentityWhenVisible);
   }
@@ -214,7 +242,7 @@ export function usePlatformSession(options: SessionOptions) {
     monitoringIdentity = false;
     if (identityRefreshTimer) clearTimeout(identityRefreshTimer);
     identityRefreshTimer = undefined;
-    window.removeEventListener("auth-required", logout);
+    window.removeEventListener("auth-required", invalidateSession);
     document.removeEventListener("visibilitychange", refreshIdentityWhenVisible);
   }
 

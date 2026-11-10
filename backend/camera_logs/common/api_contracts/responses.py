@@ -55,6 +55,12 @@ from camera_logs.common.api_contracts.response_schema import (
 )
 from camera_logs.common.api_contracts.response_tasks import COMMAND_HISTORY, COMMON, TASK, TEMPLATE
 from camera_logs.common.log_frames import DataFrame, GapFrame, StatusFrame
+from camera_logs.manuals.models import (
+    ManualAdminDetail,
+    ManualDetail,
+    ManualPage,
+    ManualUpload,
+)
 from camera_logs.node.history_api import NodeHistoryDates, NodeHistoryResponse
 from camera_logs.resource_metrics.models import ResourceMetricDates
 
@@ -222,6 +228,8 @@ def _mapping() -> dict[str, dict[str, Any]]:
     browser = obj("临时浏览会话。", {"url": field("string", "带临时授权的下载地址。"), "expiresInSeconds": field("integer", "链接有效秒数。")}, ("url", "expiresInSeconds"))
     add("POST", ("/api/v1/downloads/{identifier}/browser-session", "/api/v1/coredumps/{identifier}/browser-session", "/api/v1/coredump-exports/{identifier}/browser-session"), json(browser, NOT_FOUND))
     add("GET", ("/api/v1/downloads/{identifier}/content",), contract("binary", "下载产物字节流；Range 成功时为 206。", BINARY, PUBLIC + [(404, "制品不存在。"), (409, "制品尚未完成。"), (410, "制品已过期或清理。"), (416, "请求范围不可用。")]))
+    add("GET", ("/api/v1/manuals/{identifier}/content",), contract("binary", "已发布手册的原始 Markdown 或 HTML 字节流；HTML 正文会重定向至受沙箱保护的虚拟资源地址。", BINARY, PUBLIC + [(404, "手册不存在、未发布或源文件不可用。")]))
+    add("GET", ("/api/v1/manuals/{identifier}/assets/{path}",), contract("binary", "已发布手册的单个已验证配图或 HTML 虚拟正文的字节流。", BINARY, PUBLIC + [(404, "手册、配图或源文件不存在，或手册未发布。")]))
     add("GET", ("/api/v1/coredumps/{identifier}/content",), contract("binary", "稳定且仍存在的源 Coredump 字节流；Range 成功时为 206。", BINARY, PUBLIC + [(404, "文件不存在。"), (409, "源文件未稳定、不可读且无可用冻结副本。"), (416, "请求范围不可用。")], ["sourceState=STABLE 且 sourcePresent=true 时直接读取源文件。"] ))
     add("GET", ("/api/v1/coredump-exports/{identifier}/content",), contract("binary", "Coredump 导出制品字节流；Range 成功时为 206。", BINARY, PUBLIC + [(404, "导出不存在。"), (409, "导出尚未完成或已过期。"), (416, "请求范围不可用。")]))
     add("POST", ("/api/v1/coredump-exports",), json(EXPORT, MUTATE))
@@ -250,6 +258,15 @@ def _mapping() -> dict[str, dict[str, Any]]:
     add("GET", ("/api/v1/tasks/{task_id}/log-gap-catalog",), json(LOG_GAP, NOT_FOUND))
     add("GET", ("/api/v1/tasks/{task_id}/search-index-status",), json(INDEX_STATUS, NOT_FOUND))
     add("GET", ("/api/v1/dashboard",), json(DASHBOARD, AUTH, ["无 logs:read 时日志统计字段为 null；非管理员时 nodes 字段为 null。"] ))
+    # 手册列表只返回摘要；公开详情不含 Base64 图片或临时上传标识，管理员详情才可完整编辑。
+    add("GET", ("/api/v1/manuals",), json(ManualPage.model_json_schema(), []))
+    add("GET", ("/api/v1/admin/manuals",), json(ManualPage.model_json_schema()))
+    add("GET", ("/api/v1/manuals/{identifier}",), json(ManualDetail.model_json_schema(), PUBLIC + [(404, "手册不存在或尚未发布。")]))
+    add("GET", ("/api/v1/admin/manuals/{identifier}",), json(ManualAdminDetail.model_json_schema(), NOT_FOUND))
+    add("POST", ("/api/v1/admin/manuals/uploads",), json(ManualUpload.model_json_schema(), MUTATE + [(413, "原始文件超过128MiB。"), (415, "请求正文不是 application/octet-stream。")] ))
+    add("POST", ("/api/v1/admin/manuals",), json(ManualAdminDetail.model_json_schema(), MUTATE))
+    add("PUT", ("/api/v1/admin/manuals/{identifier}",), json(ManualAdminDetail.model_json_schema(), MUTATE + [(404, "手册不存在。")]))
+    add("DELETE", ("/api/v1/admin/manuals/{identifier}",), empty(MUTATE + [(404, "手册不存在。")]))
     # 历史列表只引用摘要模型，正文只能由单条详情接口传输，避免将大正文嵌入分页响应。
     add("GET", ("/api/v1/announcements/latest",), json(LatestAnnouncement.model_json_schema()))
     add("GET", ("/api/v1/announcements",), json(AnnouncementPage.model_json_schema()))

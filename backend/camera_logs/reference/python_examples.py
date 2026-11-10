@@ -83,6 +83,8 @@ def _request_headers(operation: Mapping[str, Any], *, session: bool) -> dict[str
               if key not in {"Authorization", "Cookie", "Content-Type", "Idempotency-Key"}}
     if session and operation["method"] in {"POST", "PATCH", "PUT", "DELETE"}:
         result["X-Requested-With"] = "XMLHttpRequest"
+    if operation.get("headers", {}).get("Content-Type") == "application/octet-stream":
+        result["Content-Type"] = "application/octet-stream"
     return result
 
 
@@ -99,6 +101,8 @@ def _is_prometheus_text(operation: Mapping[str, Any]) -> bool:
 def _environment_variables(operation: Mapping[str, Any], *, session: bool) -> list[tuple[str, str]]:
     """列出当前片段真实读取的环境变量，便于复制前一次性完成最小配置。"""
     values = [("CAMERA_LOGS_BASE_URL", "http://127.0.0.1:8000")]
+    if operation.get("headers", {}).get("Content-Type") == "application/octet-stream":
+        values.append(("CAMERA_LOGS_MANUAL_FILE", "manual.md"))
     if session:
         values.extend([("CAMERA_LOGS_USERNAME", "your-username"), ("CAMERA_LOGS_PASSWORD", "your-password")])
     elif "Authorization" in operation.get("headers", {}):
@@ -178,7 +182,7 @@ def _http_source(operation: Mapping[str, Any]) -> str:
         else:
             lines.append(f"    payload = {_expression(payload)}")
     lines.append("    session = requests.Session()")
-    lines.append("    login_response = response = None")
+    lines.append("    login_response = response = upload_file = None")
     lines.append("    try:")
     request_lines: list[str] = []
     if session and operation["path"] != "/api/v1/auth/login":
@@ -191,14 +195,23 @@ def _http_source(operation: Mapping[str, Any]) -> str:
             "login_response.close()",
             "login_response = None",
         ])
+    raw_upload = documented_headers.get("Content-Type") == "application/octet-stream"
+    if raw_upload:
+        request_lines.extend([
+            'source = Path(os.environ["CAMERA_LOGS_MANUAL_FILE"])',
+            'if source.stat().st_size > 128 * 1024 * 1024:',
+            '    raise ValueError("使用手册不能超过128MiB")',
+            'params["filename"] = source.name',
+            'upload_file = source.open("rb")',
+        ])
     request_lines.append("response = session.request(")
     request_lines.extend([
         f"    method={operation['method']!r},",
         "    url=url,",
         "    headers=headers,",
         "    params=params,",
-        "    json=" + ("payload," if payload is not None else "None,"),
-        "    timeout=30,",
+        "    data=upload_file," if raw_upload else "    json=" + ("payload," if payload is not None else "None,"),
+        "    timeout=300," if raw_upload else "    timeout=30,",
     ])
     if _is_binary(operation):
         request_lines.append("    stream=True,")
@@ -223,6 +236,8 @@ def _http_source(operation: Mapping[str, Any]) -> str:
     lines.extend("        " + line for line in request_lines)
     lines.extend([
         "    finally:",
+        "        if upload_file is not None:",
+        "            upload_file.close()",
         "        if response is not None:",
         "            response.close()",
         "        if login_response is not None:",

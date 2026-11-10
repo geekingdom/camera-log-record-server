@@ -172,6 +172,8 @@ def prepare_directories(values):
     root.chmod(0o755)
     optional_work_roots = ("ARCHIVE_SCRATCH_ROOT", "ARCHIVE_SPOOL_ROOT", "DOWNLOAD_TEMP_ROOT", "DOWNLOAD_OUTPUT_ROOT")
     paths = [root / "etc", *(Path(values[key]) for key in ("DATA_ROOT", "LOG_ROOT", "API_LOG_ROOT", "MONGO_DATA_ROOT", "NFS_ROOT")),
+             Path(values["API_LOG_ROOT"]) / "announcements",
+             Path(values["API_LOG_ROOT"]) / "manuals",
              *(Path(values[key]) for key in optional_work_roots if values.get(key)),
              Path(values["DATA_ROOT"]) / "nginx"]
     for directory in paths:

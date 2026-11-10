@@ -285,6 +285,8 @@ try {
   });
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.getByRole("button", { name: "退出", exact: true }).click();
+  await page.getByRole("dialog", { name: "确认退出", exact: true })
+    .getByRole("button", { name: "确认退出", exact: true }).click();
   await login("force");
   const passwordDialog = page.getByRole("dialog", { name: "修改密码" });
   await passwordDialog.getByLabel("当前密码", { exact: true }).fill("asdf!234");
@@ -304,6 +306,8 @@ try {
   await page.getByRole("tab", { name: "设备资源", exact: true }).click();
   await page.getByRole("heading", { name: "设备资源", exact: true }).waitFor();
   await page.getByRole("button", { name: "退出", exact: true }).click();
+  await page.getByRole("dialog", { name: "确认退出", exact: true })
+    .getByRole("button", { name: "确认退出", exact: true }).click();
   await login("reader");
   await page.getByRole("tab", { name: "设备资源", exact: true }).click();
   await page.getByRole("heading", { name: "设备资源", exact: true }).waitFor();

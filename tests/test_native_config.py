@@ -45,6 +45,8 @@ def test_native_units_keep_proxy_boundary_and_literal_secrets():
         assert "User=camera-logs" in unit
     assert "proxy_set_header X-Forwarded-For $remote_addr" in result["frontend"]["nginx.conf"]
     assert "MONGO_ADMIN_PASSWORD=" not in result["backend"]["api.env"]
+    assert f'API_DATA_ROOT="{values["API_LOG_ROOT"]}"' in result["backend"]["api.env"]
+    assert "API_DATA_ROOT=" not in result["worker"]["worker.env"]
     assert json.loads(result["database"]["mongod.conf"])["security"]["authorization"] == "enabled"
     assert environment({"PASSWORD": 'x"y\\z$abc'}) == 'PASSWORD="x\\"y\\\\z$abc"\n'
 
