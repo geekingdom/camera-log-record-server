@@ -1,11 +1,17 @@
 """SSH 名额恢复验证脚本的归档收尾顺序回归。"""
 
+import importlib.util
 import tempfile
 from pathlib import Path
 
 import pytest
 
-from scripts import verify_ssh_slot_recovery
+# 按测试文件定位验证器，兼容 pytest 控制台入口不把仓库根加入 sys.path。
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "verify_ssh_slot_recovery.py"
+_SPEC = importlib.util.spec_from_file_location("verify_ssh_slot_recovery", _SCRIPT)
+assert _SPEC and _SPEC.loader
+verify_ssh_slot_recovery = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(verify_ssh_slot_recovery)
 
 
 class TrackingTemporaryDirectory:

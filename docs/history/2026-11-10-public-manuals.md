@@ -51,3 +51,7 @@
 ## 首轮CI收尾修复
 
 功能提交9b67e47的CI42795880543中7项通过，backend与cross-worker-read均在独立验证脚本删除临时目录时报Directory not empty；完整后端、前端及各类部署作业本身已通过。定位为归档发布后的索引或归档子进程仍在使用目录，而verify_log_segment_resize与verify_ssh_slot_recovery过早退出TemporaryDirectory。修复只调整验证器收尾：先停运行实例/真实SSH，再等待既有压缩索引执行器收敛，最后删除临时根；不修改生产采集逻辑，不吞清理异常。分片脚本连续5轮真实35MiB校验通过，SSH脚本真实副本集4轮通过，新增成功/异常收尾顺序回归及相邻39项通过。最终交付必须等待修复后提交的全量CI，不以9b67e47的7项成功代替。
+
+第二轮6882235的CI42807971555已完成：8项通过，仅backend在收集新增验证器测试时失败。原因是新增测试直接from scripts导入，本机python -m pytest会带入仓库根，而CI的pytest控制台入口不会。已在本机用.venv/bin/pytest精确复现两处ModuleNotFoundError，改为按测试文件位置使用importlib加载验证器；同一控制台入口下3项回归转绿，Ruff通过。继续以该入口执行全量，避免只验证模块入口而漏掉CI导入差异。
+
+修正后以`.venv/bin/pytest -q -o faulthandler_timeout=60`完整运行：2412 passed，约299秒。测试脚本加载不再依赖当前工作目录被Python模块入口隐式加入sys.path。

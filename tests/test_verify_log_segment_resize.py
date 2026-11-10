@@ -1,9 +1,15 @@
 """日志分片尺寸验证脚本的资源收尾顺序回归。"""
 
+import importlib.util
 import tempfile
 from pathlib import Path
 
-from scripts import verify_log_segment_resize
+# 按测试文件定位验证器，兼容 pytest 控制台入口不把仓库根加入 sys.path。
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "verify_log_segment_resize.py"
+_SPEC = importlib.util.spec_from_file_location("verify_log_segment_resize", _SCRIPT)
+assert _SPEC and _SPEC.loader
+verify_log_segment_resize = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(verify_log_segment_resize)
 
 
 class TrackingTemporaryDirectory:
