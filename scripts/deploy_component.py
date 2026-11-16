@@ -198,6 +198,12 @@ def _recovery_journal(path, payload=None):
     return payload
 
 
+def _require_safe_supervisor_journal(completed):
+    """完成阶段发现别的 child 证明时，任何部署重放都不得继续启动。"""
+    if any(completed.get(reason, 0) for reason in ("supervisorJournalChanged", "supervisorJournalUnverified")):
+        raise RuntimeError("旧 Worker supervisor journal 已变化，保留现场且拒绝启动新容器")
+
+
 def deploy_worker_with_recovery(prefix, timeout, *, build=True, journal=None):
     """按准备、停止确认、完成的固定顺序替换 Worker，未知容器状态绝不完成恢复。"""
     if build:
@@ -217,6 +223,7 @@ def deploy_worker_with_recovery(prefix, timeout, *, build=True, journal=None):
                 raise RuntimeError("Worker 部署恢复记录不属于当前 Compose 项目或环境")
             _stopped_container(pending["container"], _phase_deadline(timeout, minimum=_WORKER_STOP_TIMEOUT_SECONDS))
             completed = _recovery_result(prefix, "complete", _phase_deadline(timeout), token=pending["token"])
+            _require_safe_supervisor_journal(completed)
             journal.unlink()
             started_deadline = _phase_deadline(timeout, minimum=30)
             started = _run([*prefix, "up", "--detach", "worker"], started_deadline,
@@ -235,7 +242,8 @@ def deploy_worker_with_recovery(prefix, timeout, *, build=True, journal=None):
     token = prepared.get("token")
     if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
         raise RuntimeError("Worker 部署恢复准备阶段未返回合法令牌")
-    unsafe = ("incompleteOwner", "missingRun", "runSessionConflict", "ownerChanged")
+    unsafe = ("incompleteOwner", "missingRun", "runSessionConflict", "ownerChanged",
+              "supervisorJournalUnverified", "supervisorJournalOwnerChanged")
     if any(prepared.get(reason, 0) for reason in unsafe):
         raise RuntimeError("Worker 部署恢复准备阶段存在无法证明的旧运行，未停止容器")
     if journal:
@@ -247,6 +255,7 @@ def deploy_worker_with_recovery(prefix, timeout, *, build=True, journal=None):
         raise RuntimeError(f"旧 Worker 容器停止失败 exit={stopped.returncode}；{_diagnostic(stopped)}")
     _stopped_container(old, _phase_deadline(timeout, minimum=_WORKER_STOP_TIMEOUT_SECONDS))
     completed = _recovery_result(prefix, "complete", _phase_deadline(timeout), token=token)
+    _require_safe_supervisor_journal(completed)
     if journal:
         journal.unlink(missing_ok=True)
     started_deadline = _phase_deadline(timeout, minimum=30)

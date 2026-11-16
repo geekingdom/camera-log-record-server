@@ -91,7 +91,26 @@ async def main():
         explain = await repo.db.command("explain", {"find": "files", "filter": {"deploymentClosedProof.nodeId": repo.settings.node_id,
             "deploymentClosedProof.token": {"$exists": True}, "status": "OPEN"}}, verbosity="executionStats")
         check("IXSCAN" in json.dumps(explain["queryPlanner"]["winningPlan"]), "文件 proof 查询未命中索引")
-        print(json.dumps({"passed": True, "realMongoReplicaSet": True, "fileSessionProof": True, "finalCasRollback": True, "pausedBudget": True}, ensure_ascii=False))
+        fenced_task, fenced_run = await seed(repo, "instance-fence")
+        await repo.db.nodes.insert_one({"id": repo.settings.node_id, "workerInstanceId": "old-instance"})
+        await prepare_deployment_recovery(repo, repo.settings.node_id, token="d"*32, expected_instance="old-instance")
+        await repo.db.nodes.update_one({"id": repo.settings.node_id}, {"$set": {"workerInstanceId": "new-instance"}})
+        for operation in (
+            lambda: prepare_deployment_recovery(repo, repo.settings.node_id, token="e"*32, expected_instance="old-instance"),
+            lambda: complete_deployment_recovery(repo, repo.settings.node_id, "d"*32, expected_instance="old-instance"),
+        ):
+            try:
+                await operation()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("旧实例恢复越过后继实例围栏")
+        fenced = await repo.db.runs.find_one({"id": fenced_run})
+        check(fenced["deploymentRecovery"]["token"] == "d"*32 and not fenced.get("deploymentClosedProof"),
+              "失权实例写入了后继运行证明")
+        check(await repo.db.endpoint_locks.find_one({"taskId": fenced_task}), "失权实例删除了后继端点锁")
+        print(json.dumps({"passed": True, "realMongoReplicaSet": True, "fileSessionProof": True,
+                          "finalCasRollback": True, "pausedBudget": True, "instanceFence": True}, ensure_ascii=False))
     finally:
         await client.drop_database(name)
         await client.close()

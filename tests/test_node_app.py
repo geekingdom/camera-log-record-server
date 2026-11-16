@@ -38,8 +38,14 @@ class Client:
 
 def settings(tmp_path):
     """提供不连接真实 Mongo 的最小节点配置。"""
-    return Settings(_env_file=None, encryption_key=Fernet.generate_key().decode(), log_root=tmp_path,
-                    node_id="node-test", start_background=False)
+    return Settings(
+        _env_file=None,
+        encryption_key=Fernet.generate_key().decode(),
+        internal_token="internal-test-token",
+        log_root=tmp_path,
+        node_id="node-test",
+        start_background=False,
+    )
 
 
 async def test_initialize_failure_closes_client_and_listener(tmp_path, monkeypatch):
@@ -209,6 +215,16 @@ async def test_health_rejects_worker_that_lost_instance_fence(tmp_path):
     with pytest.raises(Exception) as error:
         await endpoint()
     assert getattr(error.value, "status_code", None) == 503
+
+
+async def test_internal_ready_returns_only_the_exact_running_worker_instance(tmp_path):
+    """父监督器不能把代理到旧实例的一般 health 200 当作新 child 就绪。"""
+    app = node_app.create_worker_app(settings(tmp_path))
+    app.state.worker = SimpleNamespace(node_instance_lost=False, instance_id="fresh-instance")
+    endpoint = next(route.endpoint for route in app.routes if route.path == "/internal/worker-ready")
+    request = SimpleNamespace(headers={"authorization": "Bearer internal-test-token"})
+
+    assert await endpoint(request) == {"ready": True, "instanceId": "fresh-instance"}
 
 
 @pytest.mark.parametrize("failed_pool", [None, "compression", "write"])

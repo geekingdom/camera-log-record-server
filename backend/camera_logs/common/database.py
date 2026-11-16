@@ -36,7 +36,13 @@ def public(document):
             "leaseUntil",
             "executionToken",
             "workerInstanceId",
+            "deploymentSupervisorJournal",
+            "instanceRecoveryVersion",
             "instanceClaimedAt",
+            "restartShuttingDown",
+            "restartDrainAcknowledgedAt",
+            "cleanupProgressVersion",
+            "cleanupProgressUpdatedAt",
             "outputWriterToken",
             "outputReaders",
             "outputExecutionState",
@@ -103,8 +109,18 @@ class Repository:
             "coredump_export_reservations",
             "coredump_export_reservation_claims",
             "resource_metric_hours",
+            "worker_restart_requests",
         ):
             await self.db[name].create_index("id", unique=True)
+        # 每节点同时只允许一个未终态的受控重启，状态页按更新时间恢复轮询。
+        await self.db.worker_restart_requests.create_index(
+            [("nodeId", 1), ("status", 1), ("updatedAt", -1)], name="worker_restart_node_status_updated"
+        )
+        await self.db.worker_restart_requests.create_index(
+            "nodeId", unique=True, partialFilterExpression={"active": True}, name="worker_restart_one_active_node_v1"
+        )
+        await self.db.worker_restart_requests.create_index("expiresAt", expireAfterSeconds=0,
+                                                           name="worker_restart_expires_at")
         # 旧版本以 name_1 全局唯一，迁移时只替换该精确旧索引，不删除模板数据或其它索引。
         template_indexes = await self.db.templates.index_information()
         legacy_name = template_indexes.get("name_1")

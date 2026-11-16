@@ -41,6 +41,10 @@
 
 `ENCRYPTION_KEY`、`BOOTSTRAP_TOKEN`、`INTERNAL_TOKEN` 在同一平台的后端与所有采集节点之间必须一致。独立节点配置故意不自动生成另一套密钥。
 
+管理员发起的 Worker 受控重启只在目标 Worker 自己的容器或原生服务中执行：父监督进程会原样继承该服务已经生效的环境（完整部署主 Worker 使用 `.env`，独立 Worker 使用 `.env.worker`），并冻结父 Worker 的有效配置供子进程读取，只添加内部监督标记，不会读取 API 服务环境或改写 `NODE_ID`、`NODE_URL`、`MONGO_URI`、`LOG_ROOT`、工作目录、NFS 路径及共享密钥。该操作不会重启 API 或宿主机。
+
+通过 Docker Worker 入口更新已有容器时，部署器固定执行 `prepare -> docker stop -> inspect .State.Running=false -> complete -> up`。`prepare` 会把旧 supervisor journal 的完整摘要和旧实例绑定到同一个部署令牌；`complete` 只会在 journal 未被新 child 改写时退役该精确旧证明。任一阶段发现 journal 损坏、实例不符或已变化，入口保留部署恢复记录并拒绝启动新的 Worker，需先排查现场，不能手工删除 journal 或绕过 `inspect`。
+
 Docker 镜像构建默认使用公司 pip 制品库，可通过 `PIP_INDEX_URL` 与 `PIP_TRUSTED_HOST` 自定义；两项只用于构建依赖，不会进入运行容器环境。外部 CI 示例：`PIP_INDEX_URL=https://pypi.org/simple PIP_TRUSTED_HOST=pypi.org ./deploy-all.sh`。
 
 独立后端默认只监听 `127.0.0.1:18080`；分机部署将 `API_BIND_IP` 改为内网 IP 或 `0.0.0.0`。`FORWARDED_ALLOW_IPS` 填前端代理实际来源 IP/CIDR，支持逗号分隔。前端容器中的 `127.0.0.1` 指向自身，`BACKEND_UPSTREAM` 应使用后端可达地址。平台白名单限制浏览器/API 客户端来源，不限制设备或串口目标。
@@ -206,3 +210,13 @@ docker compose --env-file .env --project-name camera-log-record-server --file de
 节点保存报 HTTP 校验错误、`.env` 与 `.env.worker` 的使用区别、无心跳和目录共用排查，见 [节点部署排障](node-deployment-troubleshooting.md)。
 
 Docker与原生部署共用前端，均支持通过`http://服务器IP:端口`访问并操作。`crypto.randomUUID is not a function`已在前端统一幂等键生成器修复；已有Docker环境必须拉取代码后重新构建前端镜像，仅重启旧容器无效。完整部署使用原来的`deploy-all.sh`，独立前端使用`deploy-frontend.sh`，保留原配置文件参数。更新后强制刷新浏览器。
+
+## 平台内重启 Worker
+
+管理员在后台配置的节点准入表中点击“重启”，二次确认后可查询等待受理、准备、停止、启动、重试及完成状态。离线节点无法从浏览器提交重启，暂停准入的在线节点仍可重启。请求绑定原 Worker 实例且同节点只允许一个活动请求；浏览器超时会保留幂等键或请求号，可重新查询，不应重复创建操作。
+
+父监督器先停止新任务准入并获取子进程确认，再冻结精确旧运行。只有操作系统确认旧 child 已退出，才生成恢复证明、发布实例关闭收据并启动新 child。优雅收尾超过90秒才升级终止，仍要确认实际退出，不能以发送信号成功当成关闭。新实例需通过内部鉴权和精确实例健康校验才标记完成。强制终止不能承诺保留尚未持久化的用户态缓冲；持续磁盘/内核故障仍需现场处理。
+
+待回收对象按10至60秒退避持续重试；无活动采集且回收阶段连续5分钟未推进时，系统会创建有审计记录的恢复请求。不会为了清空等待回收数直接删除 SSH claims 或 endpoint locks。
+
+监督恢复记录位于各节点 LOG_ROOT 的 `.worker-restart-supervisor/<数据库与节点哈希>/state.json`，不要手动删除。父进程的结构化日志位于 LOG_ROOT 同级 `service-logs/worker-supervisor/<相同哈希>/`；请求编号可用于关联审计、重启状态与阶段。普通采集日志路径保持原配置。

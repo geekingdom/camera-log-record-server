@@ -34,7 +34,7 @@ from camera_logs.common.api_contracts.response_logs import (
     LOG_HOURS_PAGE,
     SEARCH_RESULTS_PAGE,
 )
-from camera_logs.common.api_contracts.response_nodes import NODE, NODE_CONFIG
+from camera_logs.common.api_contracts.response_nodes import NODE, NODE_CONFIG, WORKER_RESTART
 from camera_logs.common.api_contracts.response_reference import REFERENCE
 from camera_logs.common.api_contracts.response_resource_details import (
     AUTH_RECORD_PAGE,
@@ -307,6 +307,8 @@ def _mapping() -> dict[str, dict[str, Any]]:
     add("POST", ("/api/v1/admin/nodes",), json(NODE_CONFIG, MUTATE))
     add("PATCH", ("/api/v1/admin/nodes/{node_id}",), json(NODE_CONFIG, MUTATE + [(404, "节点不存在。")]))
     add("DELETE", ("/api/v1/admin/nodes/{node_id}",), empty(MUTATE + [(404, "节点不存在。")]))
+    add("POST", ("/api/v1/admin/nodes/{node_id}/worker-restarts",), json(WORKER_RESTART, MUTATE + [(404, "节点尚未登记。"), (409, "Worker 离线、实例变化或拒绝重启请求。")]))
+    add("GET", ("/api/v1/admin/nodes/{node_id}/worker-restarts/{request_id}",), json(WORKER_RESTART, NOT_FOUND))
     add("POST", ("/api/v1/nodes/{node_id}/confirm-isolation",), json(obj("隔离确认。", {"nodeId": field("string", "节点标识。"), "status": field("string", "固定为 ISOLATED。")}, ("nodeId", "status")), MUTATE))
     add("GET", ("/api/v1/admin/ip-policy",), json(IP_POLICY))
     add("PATCH", ("/api/v1/admin/ip-policy",), json(IP_POLICY, MUTATE))

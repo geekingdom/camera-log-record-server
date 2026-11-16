@@ -251,6 +251,28 @@ def test_worker_prepare_failure_preserves_safe_tail_diagnostic_and_never_stops(m
     assert not any(command[-2:] == ["stop", "worker"] for command in calls)
 
 
+def test_worker_deploy_does_not_start_after_supervisor_journal_changes(monkeypatch):
+    """complete 报告新 child 已替换旧 journal 时，停止事实不能授权再次启动。"""
+    calls = []
+
+    def fake_run(command, _deadline, **_kwargs):
+        calls.append(command)
+        if command[-3:] == ["ps", "-q", "worker"]:
+            return subprocess.CompletedProcess(command, 0, "old-worker\n", "")
+        if command[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(command, 0, "false\n", "")
+        if "camera_logs.node.deployment_recovery" in command:
+            phase = command[command.index("camera_logs.node.deployment_recovery") + 1]
+            payload = {"token": "a" * 32} if phase == "prepare" else {"supervisorJournalChanged": 1}
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(component, "_run", fake_run)
+    with pytest.raises(RuntimeError, match="journal 已变化"):
+        component.deploy_worker_with_recovery(["docker", "compose"], 10, build=False)
+    assert not any(command[-3:] == ["up", "--detach", "worker"] for command in calls)
+
+
 def test_deployment_diagnostic_redacts_quoted_prefixed_json_and_mongo_credentials_before_tail_cut():
     """诊断尾部不能泄漏带空格引号值、前缀密钥、JSON 密钥或 Mongo URI 凭据。"""
     secrets = ("two words", "api-secret", "debug-secret", "json-secret", "mongo-password")
@@ -288,6 +310,27 @@ def test_worker_deploy_replays_journal_only_after_inspect_confirms_stopped(monke
     monkeypatch.setattr(component, "_run", fake_run)
     assert component.deploy_worker_with_recovery(["docker", "compose"], 10, journal=journal)["proved"] == 1
     assert not journal.exists() and any(command[-3] == "complete" for command in calls)
+
+
+def test_worker_deploy_replay_does_not_start_after_supervisor_journal_changes(monkeypatch, tmp_path):
+    """中断后的 complete 重放也必须保留替换后的 child journal 并停止部署。"""
+    journal = tmp_path / ".worker-deployment-recovery.json"
+    journal.write_text(json.dumps({"token": "a" * 32, "container": "old", "compose": ["docker", "compose"]}))
+    calls = []
+
+    def fake_run(command, _deadline, **_kwargs):
+        calls.append(command)
+        if command[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(command, 0, "false\n", "")
+        if "camera_logs.node.deployment_recovery" in command:
+            return subprocess.CompletedProcess(command, 0, json.dumps({"supervisorJournalChanged": 1}), "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(component, "_run", fake_run)
+    with pytest.raises(RuntimeError, match="journal 已变化"):
+        component.deploy_worker_with_recovery(["docker", "compose"], 10, build=False, journal=journal)
+    assert journal.exists()
+    assert not any(command[-3:] == ["up", "--detach", "worker"] for command in calls)
 
 
 def test_worker_deploy_rejects_foreign_or_unconfirmed_journal(monkeypatch, tmp_path):

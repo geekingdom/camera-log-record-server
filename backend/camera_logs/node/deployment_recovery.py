@@ -21,10 +21,15 @@ from camera_logs.common import audited_mutations
 from camera_logs.common.config import Settings
 from camera_logs.common.database import Repository, now
 from camera_logs.common.models import new_id
+from camera_logs.node.deployment_supervisor_journal import (
+    prepare_supervisor_journal,
+    retire_supervisor_journal,
+)
 
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _IDENTITY = ("id", "taskId", "runId", "nodeId", "generation", "sessionId")
 _FILE_IDENTITY = ("id", "path", "sessionId")
+_SUPERVISOR_MARKER = "deploymentSupervisorJournal"
 
 
 def _task_identity(task: dict[str, Any]) -> dict[str, Any] | None:
@@ -49,7 +54,20 @@ def _run_owner_filter(identity: dict[str, Any]) -> dict[str, Any]:
             "generation": identity["generation"]}
 
 
-async def prepare_deployment_recovery(repo: Any, node_id: str, *, token: str | None = None) -> dict[str, Any]:
+async def _require_instance(repo, node_id, expected_instance, session):
+    """事务内实际写节点围栏，与并发实例接管形成写冲突，禁止只读检查后越权恢复。"""
+    if expected_instance is None:
+        return
+    changed = await repo.db.nodes.update_one(
+        {"id": node_id, "workerInstanceId": expected_instance},
+        {"$inc": {"instanceRecoveryVersion": 1}}, session=session,
+    )
+    if not changed.matched_count:
+        raise RuntimeError("恢复目标 Worker 实例已变化，禁止修改后继运行")
+
+
+async def prepare_deployment_recovery(repo: Any, node_id: str, *, token: str | None = None,
+                                      expected_instance: str | None = None) -> dict[str, Any]:
     """冻结目标节点所有精确旧 owner，返回部署脚本后续必须携带的随机令牌。"""
     token = token or new_id()
     if not _TOKEN.fullmatch(token):
@@ -61,10 +79,14 @@ async def prepare_deployment_recovery(repo: Any, node_id: str, *, token: str | N
         identity = _task_identity(task)
         if identity is None:
             if task.get("status") == "PENDING" and task.get("runId") is None and task.get("sessionId") is None:
-                released = await repo.db.tasks.update_one(
-                    {"id": task.get("id"), "nodeId": node_id, "status": "PENDING", "runId": None},
-                    {"$set": {"nodeId": None, "status": "STOPPED", "updatedAt": now()}},
-                )
+                pending_id = task.get("id")
+                async def release_pending(session, *, identifier=pending_id):
+                    await _require_instance(repo, node_id, expected_instance, session)
+                    return await repo.db.tasks.update_one(
+                        {"id": identifier, "nodeId": node_id, "status": "PENDING", "runId": None},
+                        {"$set": {"nodeId": None, "status": "STOPPED", "updatedAt": now()}}, session=session,
+                    )
+                released = await audited_mutations.mutation_transaction(repo, release_pending)
                 result["pendingReleased" if released.modified_count else "ownerChanged"] += 1
                 continue
             result["incompleteOwner"] += 1
@@ -77,6 +99,7 @@ async def prepare_deployment_recovery(repo: Any, node_id: str, *, token: str | N
 
         async def commit(session, *, snapshot=identity, recovery_marker=marker):
             """同一事务确认 run 身份和任务 owner，再写入两侧令牌标记。"""
+            await _require_instance(repo, node_id, expected_instance, session)
             run = await repo.db.runs.find_one(_run_owner_filter(snapshot), session=session)
             if run is None:
                 return "missingRun"
@@ -116,10 +139,23 @@ async def prepare_deployment_recovery(repo: Any, node_id: str, *, token: str | N
             return "prepared"
 
         result[await audited_mutations.mutation_transaction(repo, commit)] += 1
+    journal_state, journal_marker = prepare_supervisor_journal(repo.settings)
+    if journal_state == "prepared":
+        marker = {"token": token, **journal_marker}
+        changed = await repo.db.nodes.update_one(
+            {"id": node_id, "workerInstanceId": journal_marker["targetInstanceId"]},
+            {"$set": {_SUPERVISOR_MARKER: marker}},
+        )
+        result["supervisorJournalPrepared" if changed.matched_count else "supervisorJournalOwnerChanged"] += 1
+    elif journal_state == "absent":
+        result["supervisorJournalAbsent"] += 1
+    else:
+        result["supervisorJournalUnverified"] += 1
     return {"token": token, "nodeId": node_id, "candidates": len(candidates), **dict(result)}
 
 
-async def complete_deployment_recovery(repo: Any, node_id: str, token: str) -> dict[str, Any]:
+async def complete_deployment_recovery(repo: Any, node_id: str, token: str,
+                                       *, expected_instance: str | None = None) -> dict[str, Any]:
     """在容器停止已由外部确认后写关闭证明，并仅释放仍可重新调度的原 owner。"""
     if not _TOKEN.fullmatch(token):
         raise ValueError("部署恢复令牌格式无效")
@@ -127,12 +163,23 @@ async def complete_deployment_recovery(repo: Any, node_id: str, token: str) -> d
     cursor = repo.db.runs.find({"deploymentRecovery.token": token, "deploymentRecovery.nodeId": node_id})
     markers = [run async for run in cursor]
     for marker in markers:
-        outcome = await _complete_run(repo, node_id, token, marker)
+        outcome = await _complete_run(repo, node_id, token, marker, expected_instance=expected_instance)
         result.update(outcome)
+    node = await repo.db.nodes.find_one({"id": node_id, f"{_SUPERVISOR_MARKER}.token": token})
+    if node is not None:
+        journal_result = retire_supervisor_journal(repo.settings, node[_SUPERVISOR_MARKER])
+        result[f"supervisorJournal{journal_result.title()}"] += 1
+        if journal_result in {"retired", "absent"}:
+            await repo.db.nodes.update_one(
+                {"id": node_id, f"{_SUPERVISOR_MARKER}.token": token,
+                 f"{_SUPERVISOR_MARKER}.digest": node[_SUPERVISOR_MARKER].get("digest")},
+                {"$unset": {_SUPERVISOR_MARKER: ""}},
+            )
     return {"token": token, "nodeId": node_id, "preparedRuns": len(markers), **dict(result)}
 
 
-async def _complete_run(repo: Any, node_id: str, token: str, marker: dict[str, Any]) -> Counter[str]:
+async def _complete_run(repo: Any, node_id: str, token: str, marker: dict[str, Any],
+                        *, expected_instance: str | None = None) -> Counter[str]:
     """原子完成单个 run；证明写入和任务释放分别判断，避免用户控制意图被覆盖。"""
     prepared = marker.get("deploymentRecovery") or {}
     identity = {key: prepared.get(key) for key in _IDENTITY}
@@ -141,6 +188,7 @@ async def _complete_run(repo: Any, node_id: str, token: str, marker: dict[str, A
 
     async def commit(session):
         """先固化 immutable proof，再按当前 task 控制状态决定是否允许释放。"""
+        await _require_instance(repo, node_id, expected_instance, session)
         current_run = await repo.db.runs.find_one(_run_owner_filter(identity) | {"deploymentRecovery.token": token},
                                                   session=session)
         if current_run is None:

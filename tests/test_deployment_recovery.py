@@ -4,6 +4,7 @@ from camera_logs.common import audited_mutations
 from camera_logs.common.config import Settings
 from camera_logs.common.database import Repository
 from camera_logs.node.deployment_recovery import complete_deployment_recovery, prepare_deployment_recovery
+from camera_logs.node.worker_supervisor_process import _write_journal, supervisor_journal_path
 from cryptography.fernet import Fernet
 from mongomock_motor import AsyncMongoMockClient
 
@@ -156,3 +157,44 @@ async def test_complete_preserves_already_released_paused_run(tmp_path, monkeypa
     await complete_deployment_recovery(repo, "worker-old", "2" * 32)
     assert not (await repo.db.runs.find_one({"id": "run"})).get("endedAt")
     assert (await repo.db.tasks.find_one({"id": "task"}))["status"] == "PAUSED"
+
+
+async def test_controlled_deployment_retires_exact_old_supervisor_journal(tmp_path, monkeypatch):
+    """容器停止已获外部证明后，只退役 prepare 固化的旧 CHILD_RUNNING journal。"""
+    repo = repository(tmp_path)
+    monkeypatch.setattr(audited_mutations, "mutation_transaction", transactionless)
+    journal = {"phase": "CHILD_RUNNING", "targetInstanceId": "old-instance", "child": {
+        "pid": 42, "createTime": 10.0, "host": "old-container", "boot": "old-boot",
+    }}
+    _write_journal(repo.settings, journal)
+    await repo.db.nodes.insert_one({"id": "worker-old", "workerInstanceId": "old-instance"})
+
+    prepared = await prepare_deployment_recovery(repo, "worker-old", token="3" * 32)
+    assert prepared["supervisorJournalPrepared"] == 1
+    marker = (await repo.db.nodes.find_one({"id": "worker-old"}))["deploymentSupervisorJournal"]
+    assert marker["token"] == "3" * 32 and marker["targetInstanceId"] == "old-instance"
+
+    completed = await complete_deployment_recovery(repo, "worker-old", "3" * 32)
+    assert completed["supervisorJournalRetired"] == 1
+    assert not supervisor_journal_path(repo.settings).exists()
+    assert "deploymentSupervisorJournal" not in await repo.db.nodes.find_one({"id": "worker-old"})
+
+
+async def test_controlled_deployment_never_retires_replaced_supervisor_journal(tmp_path, monkeypatch):
+    """prepare 后出现新 child 时摘要不一致，complete 保留新启动证明并阻止后续启动。"""
+    repo = repository(tmp_path)
+    monkeypatch.setattr(audited_mutations, "mutation_transaction", transactionless)
+    _write_journal(repo.settings, {"phase": "CHILD_RUNNING", "targetInstanceId": "old-instance", "child": {
+        "pid": 42, "createTime": 10.0, "host": "old-container", "boot": "old-boot",
+    }})
+    await repo.db.nodes.insert_one({"id": "worker-old", "workerInstanceId": "old-instance"})
+    await prepare_deployment_recovery(repo, "worker-old", token="4" * 32)
+    replacement = {"phase": "CHILD_RUNNING", "targetInstanceId": "new-instance", "child": {
+        "pid": 43, "createTime": 11.0, "host": "new-container", "boot": "new-boot",
+    }}
+    _write_journal(repo.settings, replacement)
+
+    completed = await complete_deployment_recovery(repo, "worker-old", "4" * 32)
+    assert completed["supervisorJournalChanged"] == 1
+    assert supervisor_journal_path(repo.settings).read_text()
+    assert (await repo.db.nodes.find_one({"id": "worker-old"}))["deploymentSupervisorJournal"]["token"] == "4" * 32

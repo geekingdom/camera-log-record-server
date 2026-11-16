@@ -119,6 +119,8 @@ export interface NodeConfig {
   performance: PerformancePolicy;
   performanceStatus?: Record<string, unknown> | null;
   performanceRecommendation?: PerformanceRecommendation | null;
+  /** 服务端仅投影尚未结束的重启请求，供设置页刷新或重进页面后恢复观察。 */
+  workerRestart?: import("./nodeRestart").WorkerRestartRequest | null;
 }
 
 export interface NodeRegistration {
@@ -143,6 +145,11 @@ export const settingsApi = {
       body: JSON.stringify(body),
     }),
   nodes: () => request<{ items: NodeConfig[] }>("/admin/nodes"),
+  startWorkerRestart: (id: string, key = idempotencyKey(), signal?: AbortSignal) => request<import("./nodeRestart").WorkerRestartRequest>(`/admin/nodes/${encodeURIComponent(id)}/worker-restarts`, {
+    method: "POST", headers: { "Idempotency-Key": key }, signal,
+  }),
+  workerRestart: (nodeId: string, requestId: string, signal?: AbortSignal) =>
+    request<import("./nodeRestart").WorkerRestartRequest>(`/admin/nodes/${encodeURIComponent(nodeId)}/worker-restarts/${encodeURIComponent(requestId)}`, { signal }),
   deleteNode: (id: string, version: number) =>
     request<void>(`/admin/nodes/${encodeURIComponent(id)}?version=${version}`, { method: "DELETE" }),
   registerNode: (body: NodeRegistration) =>

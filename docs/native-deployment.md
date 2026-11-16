@@ -85,6 +85,8 @@ sudo bash ./deploy-native.sh worker --config /etc/camera-logs/native.env
 sudo bash ./deploy-native.sh frontend --config /etc/camera-logs/native.env
 ```
 
+原生 Worker 的常规更新由同一台主机上的 systemd 先停止父监督器，再启动新版本；持久 supervisor journal 仍由新父进程按精确子进程身份接管，不使用 Docker 的一次性 `prepare/complete` 命令。Linux 宿主机重启后，启动时仅在硬件 DMI 身份摘要一致且内核 boot 已变化时证明旧进程退出；缺少此硬件证据则保守阻断，不把同名主机当作同一机器。不要因看到 `FOREIGN_HOST` 手工删除 journal，也不要同时用同一个 `NODE_ID` 启动第二个原生 Worker。
+
 跨服务器部署时，数据库、后端和所有 worker 必须使用同一个 `MONGO_URI`、`ENCRYPTION_KEY`、`BOOTSTRAP_TOKEN` 与 `INTERNAL_TOKEN`。每个 worker 使用不同且稳定的节点 ID，并将 `NODE_URL` 写为后端可以访问的地址。前端的 `BACKEND_UPSTREAM` 指向后端实际可达地址；后端的 `FORWARDED_ALLOW_IPS` 只信任前端代理来源。组件入口只安装和重启对应的本机服务，外部依赖必须已经可达。
 
 ## A 平台与 B 独立 Worker

@@ -12,6 +12,7 @@ import ResourceMonitorSettings from "./ResourceMonitorSettings.vue";
 import RecordRetentionSettings from "./RecordRetentionSettings.vue";
 import NodePerformancePolicy from "./NodePerformancePolicy.vue";
 import CommonCommandsSettings from "./CommonCommandsSettings.vue";
+import NodeRestartControl from "./NodeRestartControl.vue";
 
 const DEFAULT_PERFORMANCE_POLICY: PerformancePolicy = {
   mode: "AUTO", bufferMiB: 64, writeConcurrency: 4, batchKiB: 256, flushIntervalMs: 100, readMiBPerSecond: 50,
@@ -247,7 +248,7 @@ onMounted(() => void load());
         <el-table-column label="性能策略" width="126"><template #default="{ row }"><el-tag type="info">{{ row.performance?.mode === "MANUAL" ? "手动参数" : "自动预算" }}</el-tag></template></el-table-column>
         <el-table-column label="资源准入" min-width="210"><template #default="{ row }"><el-tag :type="row.isGeneralNode === false ? 'warning' : 'info'">{{ row.isGeneralNode === false ? "专用节点" : "通用节点" }}</el-tag><span v-if="row.isGeneralNode === false" class="node-url">{{ (row.resourceNetworks || []).join('、') }}</span></template></el-table-column>
         <el-table-column label="心跳信息" min-width="180"><template #default="{ row }"><span v-if="row.reportedAt">{{ new Date(row.reportedAt).toLocaleString("zh-CN", { hour12: false }) }}</span><span v-else class="settings-muted">尚未收到心跳</span><span v-if="row.urlMismatch" class="settings-warning">地址与 Worker NODE_URL 不一致</span></template></el-table-column>
-        <el-table-column label="操作" width="148" fixed="right"><template #default="{ row }"><el-tooltip :content="row.registered ? '编辑节点准入与容量' : '使用此 Worker 心跳信息登记节点'"><el-button text :icon="row.registered ? Edit3 : Plus" :aria-label="row.registered ? '编辑节点配置' : '登记此节点'" @click="row.registered ? openEdit(row) : openRegister(row)">{{ row.registered ? "编辑" : "登记" }}</el-button></el-tooltip><el-tooltip :content="row.activeTasks ? '节点仍有活动采集任务' : '删除节点，保留历史日志'"><el-button text type="danger" :icon="Trash2" :loading="deletingNode === row.id" :disabled="Boolean(deletingNode) || Boolean(row.activeTasks)" :aria-label="`删除节点 ${row.id}`" @click="removeNode(row)" /></el-tooltip></template></el-table-column>
+        <el-table-column label="操作" width="220" fixed="right"><template #default="{ row }"><div class="node-row-actions"><el-tooltip :content="row.registered ? '编辑节点准入与容量' : '使用此 Worker 心跳信息登记节点'"><el-button text :icon="row.registered ? Edit3 : Plus" :aria-label="row.registered ? '编辑节点配置' : '登记此节点'" @click="row.registered ? openEdit(row) : openRegister(row)">{{ row.registered ? "编辑" : "登记" }}</el-button></el-tooltip><NodeRestartControl v-if="row.registered" :key="row.id" :node="row" /><el-tooltip :content="row.activeTasks ? '节点仍有活动采集任务' : '删除节点，保留历史日志'"><el-button text type="danger" :icon="Trash2" :loading="deletingNode === row.id" :disabled="Boolean(deletingNode) || Boolean(row.activeTasks)" :aria-label="`删除节点 ${row.id}`" @click="removeNode(row)" /></el-tooltip></div></template></el-table-column>
         </el-table>
       </section>
       <section v-show="activeModule === 'monitor'" class="settings-module"><ResourceMonitorSettings :settings="settings" :loading="loading" @saved="settings = $event" /></section>
@@ -282,6 +283,7 @@ onMounted(() => void load());
 .node-heading { margin-top: 18px; }
 .retention-control { flex-shrink: 0; }.settings-table { margin-top: 14px; }
 .node-url { display: block; margin-top: 5px; color: #829095; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.node-row-actions { display: flex; align-items: flex-start; gap: 4px; }
 .settings-muted, .node-help { color: #829095; }.settings-warning { display: block; margin-top: 5px; color: #b54708; font-size: 12px; }.node-help { margin: 7px 0 0; font-size: 12px; }.node-form-label { display: inline-flex; align-items: center; gap: 4px; }.node-form-label svg { color: #718084; vertical-align: middle; }.settings-forbidden { display: grid; min-height: 280px; place-items: center; text-align: center; color: #718084; }.settings-forbidden h2 { margin: 14px 0 6px; color: #354548; }.settings-forbidden p { margin: 0; }
 :global(.node-config-dialog .el-dialog__body) { max-height: min(62vh, 620px); overflow-y: auto; overscroll-behavior: contain; }
 @media (max-width: 700px) { .settings-band { align-items: flex-start; flex-direction: column; }.retention-control { width: 100%; }.retention-control .el-input-number { flex: 1; }.node-heading .el-button, .module-actions .el-button { align-self: stretch; }.module-actions .el-button { width: 100%; }.node-config-dialog :deep(.el-dialog__footer) { display: flex; flex-wrap: wrap; gap: 8px; }.node-config-dialog :deep(.el-dialog__footer .el-button) { flex: 1 1 120px; margin-left: 0; } }

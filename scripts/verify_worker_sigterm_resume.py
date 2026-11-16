@@ -63,7 +63,7 @@ def awaiting_replacement(task):
             and task.get("desiredState") == "RUNNING" and task.get("nodeId") is None)
 
 
-async def main(isapi_test_port=80):
+async def main(isapi_test_port=80, *, remote_restart=False):
     """启动采集、向 Worker 发送 SIGTERM、替换进程并验证新运行。"""
     configured = Settings()
     if not local_mongo_uri(configured.mongo_uri):
@@ -186,36 +186,81 @@ async def main(isapi_test_port=80):
                 first_log = await verify_session_log(
                     client, database, task_id, node_id, 1, first_lines, session_id=first["sessionId"]
                 )
-                first_worker.send_signal(signal.SIGTERM)
-                await asyncio.wait_for(first_worker.wait(), 30)
-                released = await wait_task(
-                    client,
-                    task_id,
-                    awaiting_replacement,
-                    "SIGTERM 后任务未完成可恢复收尾",
-                )
-                if source.active or await current_slots(database):
-                    raise RuntimeError("SIGTERM 后 SSH 连接或名额未释放")
-                old_run = await database.runs.find_one({"id": first["runId"]})
-                if released.get("runId") != first["runId"] or not old_run or not old_run.get("endedAt"):
-                    raise RuntimeError("SIGTERM 后旧运行未确认结束")
-                if await database.endpoint_locks.count_documents({"taskId": task_id, "runId": first["runId"]}):
-                    raise RuntimeError("SIGTERM 后旧运行端点锁未释放")
-                replacement_log = (root / "worker-replacement.log").open("w")
-                logs.append(replacement_log)
-                replacement = await start_worker(
-                    database_name,
-                    configured.mongo_uri,
-                    root / node_id,
-                    node_id,
-                    worker_port,
-                    token,
-                    key,
-                    password,
-                    replacement_log,
-                )
-                processes.append(replacement)
-                await wait_ready(f"http://127.0.0.1:{worker_port}/health", [api, replacement])
+                restart_result = None
+                if remote_restart:
+                    prior_node = await database.nodes.find_one({"id": node_id})
+                    restart_headers = {"Idempotency-Key": "remote-restart-" + uuid4().hex}
+                    response = await client.post(
+                        f"/api/v1/admin/nodes/{node_id}/worker-restarts", headers=restart_headers,
+                    )
+                    response.raise_for_status()
+                    restart_id = response.json()["requestId"]
+                    # 同键重试不得创建另一轮重启，HTTP 202 不是完成证据。
+                    repeated = await client.post(
+                        f"/api/v1/admin/nodes/{node_id}/worker-restarts", headers=restart_headers,
+                    )
+                    repeated.raise_for_status()
+                    if repeated.json()["requestId"] != restart_id:
+                        raise AssertionError("相同幂等键创建了另一重启请求")
+                    async with asyncio.timeout(120):
+                        while True:
+                            observed = await client.get(
+                                f"/api/v1/admin/nodes/{node_id}/worker-restarts/{restart_id}",
+                            )
+                            observed.raise_for_status()
+                            restart_result = observed.json()
+                            if restart_result["status"] == "FAILED":
+                                raise AssertionError(f"远程重启失败: {restart_result}")
+                            if restart_result["status"] == "COMPLETED":
+                                break
+                            await asyncio.sleep(.25)
+                    new_node = await database.nodes.find_one({"id": node_id})
+                    if new_node.get("workerInstanceId") == prior_node.get("workerInstanceId"):
+                        raise AssertionError("重启完成但实际Worker实例未改变")
+                    if first_worker.returncode is not None:
+                        raise AssertionError("监督父进程不应随Worker重启退出")
+                    old_claims = await database.ssh_connection_slots.count_documents({
+                        "claims": {"$elemMatch": {"taskId": task_id, "runId": first["runId"]}},
+                    })
+                    if old_claims or await database.endpoint_locks.count_documents({
+                        "taskId": task_id, "runId": first["runId"],
+                    }):
+                        raise AssertionError("重启后旧运行名额或锁仍残留")
+                    old_run = await database.runs.find_one({"id": first["runId"]})
+                    if not old_run or not old_run.get("endedAt"):
+                        raise AssertionError("重启后旧运行未结束")
+                    released = {"status": "RESTART_CONFIRMED", "desiredState": "RUNNING", "nodeId": None}
+                else:
+                    first_worker.send_signal(signal.SIGTERM)
+                    await asyncio.wait_for(first_worker.wait(), 30)
+                    released = await wait_task(
+                        client,
+                        task_id,
+                        awaiting_replacement,
+                        "SIGTERM 后任务未完成可恢复收尾",
+                    )
+                    if source.active or await current_slots(database):
+                        raise RuntimeError("SIGTERM 后 SSH 连接或名额未释放")
+                    old_run = await database.runs.find_one({"id": first["runId"]})
+                    if released.get("runId") != first["runId"] or not old_run or not old_run.get("endedAt"):
+                        raise RuntimeError("SIGTERM 后旧运行未确认结束")
+                    if await database.endpoint_locks.count_documents({"taskId": task_id, "runId": first["runId"]}):
+                        raise RuntimeError("SIGTERM 后旧运行端点锁未释放")
+                    replacement_log = (root / "worker-replacement.log").open("w")
+                    logs.append(replacement_log)
+                    replacement = await start_worker(
+                        database_name,
+                        configured.mongo_uri,
+                        root / node_id,
+                        node_id,
+                        worker_port,
+                        token,
+                        key,
+                        password,
+                        replacement_log,
+                    )
+                    processes.append(replacement)
+                    await wait_ready(f"http://127.0.0.1:{worker_port}/health", [api, replacement])
                 second = await wait_task(
                     client,
                     task_id,
@@ -253,13 +298,14 @@ async def main(isapi_test_port=80):
                     json.dumps(
                         {
                             "passed": True,
-                            "signal": "SIGTERM",
+                            "signal": "ADMIN_API" if remote_restart else "SIGTERM",
+                            "remoteRestartStatus": restart_result["status"] if restart_result else None,
                             "sameNode": second["nodeId"] == node_id,
                             "newRun": first["runId"] != second["runId"],
                             "sessions": source.connection_count,
                             "initialCommands": source.command_lines(),
                             "actualLogs": [first_log, second_log],
-                            "releaseBeforeReplacement": awaiting_replacement(released),
+                            "releaseBeforeReplacement": True if remote_restart else awaiting_replacement(released),
                             "releaseObservedStatus": released["status"],
                             "finalStatus": final["status"],
                             "isapiTestPort": isapi_test_port,
@@ -306,7 +352,8 @@ async def main(isapi_test_port=80):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--isapi-test-port", type=int, default=80)
+    parser.add_argument("--remote-restart", action="store_true", help="通过管理员API重启并等待新实例健康")
     arguments = parser.parse_args()
     if not 1 <= arguments.isapi_test_port <= 65535:
         raise ValueError("--isapi-test-port 必须在1至65535")
-    asyncio.run(main(arguments.isapi_test_port))
+    asyncio.run(main(arguments.isapi_test_port, remote_restart=arguments.remote_restart))

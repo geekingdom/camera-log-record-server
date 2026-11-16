@@ -8,7 +8,7 @@ from ipaddress import ip_address
 from typing import Annotated
 from urllib.parse import urlsplit
 
-from fastapi import Depends, HTTPException, Query, Request
+from fastapi import Depends, Header, HTTPException, Query, Request
 from fastapi import Path as ApiPath
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pymongo import ReturnDocument
@@ -45,6 +45,7 @@ from camera_logs.node.input_admission import (
 from camera_logs.node.performance import PerformancePolicy
 from camera_logs.node.performance_recommendation import performance_recommendation
 from camera_logs.node.resource_routing import normalize_resource_networks, routing_config
+from camera_logs.node.worker_restart import public_restart_request
 from camera_logs.node.write_pressure import (
     DEFAULT_WRITE_LATENCY_LIMIT_MS,
     MAX_WRITE_LATENCY_LIMIT_MS,
@@ -214,6 +215,7 @@ def _public_node_config(config: dict, node: dict | None, current=None) -> dict:
         "online": _is_online(node),
         "reportedAt": _reported_at(node),
         "performanceRecommendation": performance_recommendation(node, current),
+        "workerRestart": None,
         **routing_config(config),
     }
     if node:
@@ -365,6 +367,15 @@ def install_settings_routes(app):
             if identifier in configured else _public_discovered_node(heartbeats[identifier])
             for identifier in sorted((configured.keys() | heartbeats.keys()) - deleted)
         ]
+        # 页面刷新后仍能找到正在进行的受控重启；一次批量查询避免节点列表 N+1。
+        restarts = [item async for item in repo.db.worker_restart_requests.find(
+            {"nodeId": {"$in": [item["id"] for item in items]}, "active": True}
+        )]
+        current_restarts = {}
+        for restart in restarts:
+            current_restarts.setdefault(restart["nodeId"], public_restart_request(restart))
+        for item in items:
+            item["workerRestart"] = current_restarts.get(item["id"])
         return {"items": items}
 
     @app.post("/api/v1/admin/nodes", status_code=201)
@@ -430,3 +441,24 @@ def install_settings_routes(app):
         """管理员删除空闲节点登记及发现项；保留节点地址和全部历史日志。"""
         authorize(user, "admin")
         await delete_node(request.app.state.repo, user["id"], node_id, version)
+
+    @app.post("/api/v1/admin/nodes/{node_id}/worker-restarts", status_code=202)
+    async def restart_node_worker(node_id: Annotated[str, ApiPath(description="需要受控重启 Worker 的节点 ID。")],
+                                  request: Request, user: User,
+                                  idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", description="同一管理员重试同一重启请求时必须复用的、最长128字符的幂等键。")] = None):
+        """请求重启精确 Worker 实例；202 仅表示受理，完成状态须另行查询。"""
+        authorize(user, "admin")
+        from camera_logs.administration.worker_restart import request_worker_restart
+        return await request_worker_restart(request.app.state.repo, request.app.state.node_http,
+                                            user["id"], node_id, idempotency_key, _is_online)
+
+    @app.get("/api/v1/admin/nodes/{node_id}/worker-restarts/{request_id}")
+    async def node_worker_restart_status(node_id: Annotated[str, ApiPath(description="节点管理列表中的 Worker 节点 ID。")],
+                                         request_id: Annotated[str, ApiPath(description="提交重启请求返回的请求 ID。")],
+                                         request: Request, user: User):
+        """查询受控重启状态；COMPLETED 表示新实例围栏和内部就绪校验均已通过。"""
+        authorize(user, "admin")
+        document = await request.app.state.repo.db.worker_restart_requests.find_one({"id": request_id, "nodeId": node_id})
+        if document is None:
+            raise HTTPException(404, "重启请求不存在")
+        return public_restart_request(document)

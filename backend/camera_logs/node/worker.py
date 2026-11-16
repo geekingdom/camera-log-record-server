@@ -3,8 +3,10 @@
 长时间归档独立于心跳周期执行，避免心跳超时取消最后的落盘。释放失败保留
 归属并进入阻塞状态，不把超时当作旧连接已断开的证据。
 """
+
 import asyncio
 import logging
+import os
 import shutil  # noqa: F401 - 保留既有测试替身和第三方运维探针的稳定导入路径。
 import time
 import uuid
@@ -31,11 +33,13 @@ logger = logging.getLogger(__name__)
 
 class Worker:
     """单个节点的运行容器；active 与 releases 都以稳定任务 ID 为键。"""
+
     def __init__(self, repo):
         self.repo = repo
         # 归档写盘会进入线程和 spawn 子进程，先固定本 Worker 的目录快照，不能让
         # 后续环境读取覆盖 API/测试注入的 Settings。
         from camera_logs.logs.work_directories import configure_archive_directories
+
         configure_archive_directories(repo.settings)
         self.active = {}
         self.manual_jobs = {}
@@ -43,6 +47,7 @@ class Worker:
         self.jobs = set()
         self.last_database_ok = time.monotonic()
         from camera_logs.node.input_admission import InputRateMeter
+
         self.input_rate = InputRateMeter()
         self.last_maintenance = 0.0
         self.maintenance_task = None
@@ -52,6 +57,8 @@ class Worker:
         # 仅记录本实例亲自关闭过、但持久化收尾失败的运行；不能把任意 BLOCKED 当成可自动释放。
         self.failed_cleanups = {}
         self.cleanup_backoff = {}
+        # 仅待收尾对象或其阶段变化时上报；不能以每秒心跳伪造 cleanup 已推进。
+        self.cleanup_progress_signature = None
         self.self_fenced = {}
         # 数据库失联时自围栏的关闭失败必须由同一流程续做，不能落入普通 release。
         self.self_fence_pending = {}
@@ -63,7 +70,8 @@ class Worker:
         self.coredump_scanner = None
         self.coredump_scan_task = None
         self.last_coredump_scan = 0.0
-        self.instance_id = uuid.uuid4().hex
+        # 父监督器为子进程注入不可复用的随机实例围栏；直接启动仍兼容旧行为。
+        self.instance_id = os.environ.get("CAMERA_LOGS_WORKER_INSTANCE_ID") or uuid.uuid4().hex
         # app 生命周期领取成功后才要求每轮复核；保留直接构造 Worker 的既有单元
         # 测试兼容，但生产入口绝不允许跳过围栏。
         self.node_instance_acquired = False
@@ -74,12 +82,16 @@ class Worker:
         root = getattr(repo.settings, "log_root", None)
         if root is not None:
             from camera_logs.logs.work_directories import download_roots
+
             scratch = getattr(repo.settings, "archive_scratch_root", None) or root
             spool = getattr(repo.settings, "archive_spool_root", None) or root
             output, temporary = download_roots(repo.settings)
             self.telemetry.sampler.storage_paths = {
-                "log": root, "archiveScratch": scratch, "archiveSpool": spool,
-                "downloadTemp": temporary, "downloadOutput": output,
+                "log": root,
+                "archiveScratch": scratch,
+                "archiveSpool": spool,
+                "downloadTemp": temporary,
+                "downloadOutput": output,
             }
 
     def discard_closed(self, runtime):
@@ -94,6 +106,7 @@ class Worker:
     def track_background(self, task, label):
         """记录后台扫描/导出异常，已完成任务必须取回异常而不能静默丢失。"""
         self.jobs.add(task)
+
         def completed(future):
             self.jobs.discard(future)
             try:
@@ -102,6 +115,7 @@ class Worker:
                 pass
             except Exception:
                 logger.exception("节点后台任务失败 kind=%s", label)
+
         task.add_done_callback(completed)
         return task
 
@@ -117,10 +131,14 @@ class Worker:
             if action == "isolate":
                 if not already_stopped:
                     await runtime.stop()
-                if (getattr(runtime, "collector", None) is not None
-                        and not getattr(runtime, "preconnect_slot_reconciled", False)):
+                if getattr(runtime, "collector", None) is not None and not getattr(
+                    runtime, "preconnect_slot_reconciled", False
+                ):
                     await record_closed_receipt(
-                        self.repo, runtime.task, self.instance_id, runtime.collector.session_id,
+                        self.repo,
+                        runtime.task,
+                        self.instance_id,
+                        runtime.collector.session_id,
                     )
                 self.discard_closed(runtime)
             elif action == "pause":
@@ -130,9 +148,15 @@ class Worker:
         except Exception:
             defer_cleanup(self, runtime)
             if action != "isolate":
-                changed = await self.repo.db.tasks.update_one(ownership, {"$set": {
-                    "status": "BLOCKED", "error": "连接或日志关闭未完成，禁止重新连接",
-                }})
+                changed = await self.repo.db.tasks.update_one(
+                    ownership,
+                    {
+                        "$set": {
+                            "status": "BLOCKED",
+                            "error": "连接或日志关闭未完成，禁止重新连接",
+                        }
+                    },
+                )
                 if changed.matched_count:
                     # 当前控制请求的关闭结果已无法确认；即使本进程后续补齐资源收尾，
                     # 也不能把这次失败的用户操作改写为成功，更不能跨进程留下 PENDING。
@@ -151,6 +175,7 @@ class Worker:
         collector = getattr(runtime, "collector", None)
         if getattr(runtime, "preconnect_slot_reconciled", False) and collector is not None:
             from camera_logs.node.recovery import finalize_preconnect_closed_task
+
             if await finalize_preconnect_closed_task(self.repo, runtime.task, collector.session_id):
                 self.discard_closed(runtime)
                 return
@@ -183,8 +208,13 @@ class Worker:
                 self.failed_cleanups.pop(task_id, None)
             return False
         # 重试期间用户可能已停止或暂停；重新读取的意图优先于首次失败时的动作。
-        action = ("recover" if current.get("restartRequested") or current.get("desiredState") == "RUNNING"
-                  else "pause" if current.get("desiredState") == "PAUSED" else "release")
+        action = (
+            "recover"
+            if current.get("restartRequested") or current.get("desiredState") == "RUNNING"
+            else "pause"
+            if current.get("desiredState") == "PAUSED"
+            else "release"
+        )
         await self.finish_runtime(runtime, action)
         return True
 
@@ -228,38 +258,79 @@ class Worker:
                 continue
             total = tracker.snapshot()
             io_tracker = getattr(collector, "write_io_latency", None)
-            io = io_tracker.snapshot() if io_tracker is not None else {
-                "p99Ms": 0, "pendingMs": 0, "samples": 0, "windowSeconds": 60}
+            io = (
+                io_tracker.snapshot()
+                if io_tracker is not None
+                else {"p99Ms": 0, "pendingMs": 0, "samples": 0, "windowSeconds": 60}
+            )
             task = getattr(runtime, "task", {}) or {}
             total_value = max(float(total["pendingMs"]), float(total["p99Ms"]))
             if total_value > getattr(self, "_write_latency_limit", 200):
                 slow_sessions += 1
             elif int(total.get("samples", 0)) > 0:
                 normal_sessions += 1
-            candidates.append((total_value,
-                               max(float(io["pendingMs"]), float(io["p99Ms"])),
-                               str(task.get("id") or ""), task, collector, total, io))
+            candidates.append(
+                (
+                    total_value,
+                    max(float(io["pendingMs"]), float(io["p99Ms"])),
+                    str(task.get("id") or ""),
+                    task,
+                    collector,
+                    total,
+                    io,
+                )
+            )
         selected = max(candidates, default=None, key=lambda value: value[:3])
         if selected is None:
-            task, collector, total, io = {}, None, {"p99Ms": 0, "pendingMs": 0, "samples": 0, "windowSeconds": 60}, {"p99Ms": 0, "pendingMs": 0, "samples": 0, "windowSeconds": 60}
+            task, collector, total, io = (
+                {},
+                None,
+                {"p99Ms": 0, "pendingMs": 0, "samples": 0, "windowSeconds": 60},
+                {"p99Ms": 0, "pendingMs": 0, "samples": 0, "windowSeconds": 60},
+            )
         else:
             _, _, _, task, collector, total, io = selected
         return {
-            "task": {"taskId": task.get("id"), "runId": task.get("runId"),
-                     "sessionId": getattr(collector, "session_id", None)},
-            "endToEnd": dict(total), "io": dict(io), "buffer": buffering.snapshot(),
-            "writeExecutor": write_io.snapshot(), "eventLoop": self.event_loop_watchdog.snapshot(),
-            "sessions": {"activeSessions": len(candidates), "slowSessions": slow_sessions,
-                         "normalSessions": normal_sessions},
+            "task": {
+                "taskId": task.get("id"),
+                "runId": task.get("runId"),
+                "sessionId": getattr(collector, "session_id", None),
+            },
+            "endToEnd": dict(total),
+            "io": dict(io),
+            "buffer": buffering.snapshot(),
+            "writeExecutor": write_io.snapshot(),
+            "eventLoop": self.event_loop_watchdog.snapshot(),
+            "sessions": {
+                "activeSessions": len(candidates),
+                "slowSessions": slow_sessions,
+                "normalSessions": normal_sessions,
+            },
         }
 
     async def report_disk_pressure(self, percent):
         """仅在磁盘阈值级别变化时记录告警及恢复，避免每秒重复事件。"""
-        level = "CRITICAL" if percent >= 95 else "NO_ADMISSION" if percent >= 90 else "WARNING" if percent >= 80 else "NORMAL"
+        level = (
+            "CRITICAL"
+            if percent >= 95
+            else "NO_ADMISSION"
+            if percent >= 90
+            else "WARNING"
+            if percent >= 80
+            else "NORMAL"
+        )
         if level == self.disk_level:
             return
-        await self.repo.db.events.insert_one({"type": "DISK_PRESSURE_CHANGED", "nodeId": self.repo.settings.node_id,
-            "level": level, "previousLevel": self.disk_level, "diskPercent": percent, "createdAt": now()})
+        await self.repo.db.events.insert_one(
+            {
+                "type": "DISK_PRESSURE_CHANGED",
+                "nodeId": self.repo.settings.node_id,
+                "level": level,
+                "previousLevel": self.disk_level,
+                "diskPercent": percent,
+                "createdAt": now(),
+            }
+        )
         log = logger.info if level == "NORMAL" else logger.warning
         log("节点磁盘状态变化 node=%s level=%s used=%.2f%%", self.repo.settings.node_id, level, percent)
         self.disk_level = level
@@ -267,23 +338,31 @@ class Worker:
     async def stop_pending(self, task):
         """取消尚未建连的本机任务；无会话需要关闭，可直接结束运行并释放端点锁。"""
         changed = await self.repo.db.tasks.update_one(
-            {**owner_filter(task), "nodeId": self.repo.settings.node_id,
-             "status": "PENDING", "desiredState": "STOPPED"},
-            {"$set": {"status": "STOPPED", "nodeId": None, "updatedAt": now()}})
+            {
+                **owner_filter(task),
+                "nodeId": self.repo.settings.node_id,
+                "status": "PENDING",
+                "desiredState": "STOPPED",
+            },
+            {"$set": {"status": "STOPPED", "nodeId": None, "updatedAt": now()}},
+        )
         if not changed.matched_count:
             return
         await self.repo.db.endpoint_locks.delete_one({"taskId": task["id"], "runId": task["runId"]})
         await self.repo.db.runs.update_one({"id": task["runId"]}, {"$set": {"endedAt": now()}})
         await self.repo.db.operations.update_many(
             {"taskId": task["id"], "desiredState": "STOPPED", "status": "PENDING"},
-            {"$set": {"status": "SUCCEEDED", "completedAt": now()}})
+            {"$set": {"status": "SUCCEEDED", "completedAt": now()}},
+        )
         await self.repo.db.operations.update_many(
             {"taskId": task["id"], "desiredState": "RUNNING", "status": "PENDING"},
-            {"$set": {"status": "FAILED", "error": "启动前已停止", "completedAt": now()}})
+            {"$set": {"status": "FAILED", "error": "启动前已停止", "completedAt": now()}},
+        )
         # 编辑排队任务也沿用受控重启语义；显式停止已由 API 清除 restartRequested。
         await self.repo.db.tasks.update_one(
             {**owner_filter(task), "nodeId": None, "status": "STOPPED", "restartRequested": True},
-            {"$set": {"desiredState": "RUNNING", "restartRequested": False}})
+            {"$set": {"desiredState": "RUNNING", "restartRequested": False}},
+        )
 
     async def pause(self, runtime, *, already_stopped=False):
         """等待连接关闭和日志排空，保留运行预算与端点锁；并发停止优先完成释放。"""
@@ -292,14 +371,24 @@ class Worker:
             await runtime.stop()
         changed = await self.repo.db.tasks.update_one(
             {**owner_filter(task), "desiredState": "PAUSED"},
-            {"$set": {"status": "PAUSED", "nodeId": None, "pausedAt": now()}})
+            {"$set": {"status": "PAUSED", "nodeId": None, "pausedAt": now()}},
+        )
         if not changed.matched_count:
             await self.release(runtime)
             return
-        await self.repo.db.operations.update_many({"taskId": task["id"], "desiredState": "PAUSED", "status": "PENDING"},
-            {"$set": {"status": "SUCCEEDED", "completedAt": now()}})
-        await self.repo.db.events.insert_one({"taskId": task["id"], "runId": task["runId"], "nodeId": self.repo.settings.node_id,
-            "type": "USER_PAUSED", "createdAt": now()})
+        await self.repo.db.operations.update_many(
+            {"taskId": task["id"], "desiredState": "PAUSED", "status": "PENDING"},
+            {"$set": {"status": "SUCCEEDED", "completedAt": now()}},
+        )
+        await self.repo.db.events.insert_one(
+            {
+                "taskId": task["id"],
+                "runId": task["runId"],
+                "nodeId": self.repo.settings.node_id,
+                "type": "USER_PAUSED",
+                "createdAt": now(),
+            }
+        )
         self.discard_closed(runtime)
 
     async def pause_pending(self, task):
@@ -315,8 +404,13 @@ class Worker:
             {"$set": {"status": "SUCCEEDED", "completedAt": now()}},
         )
         await self.repo.db.events.insert_one(
-            {"taskId": task["id"], "runId": task["runId"], "nodeId": self.repo.settings.node_id,
-             "type": "USER_PAUSED", "createdAt": now()}
+            {
+                "taskId": task["id"],
+                "runId": task["runId"],
+                "nodeId": self.repo.settings.node_id,
+                "type": "USER_PAUSED",
+                "createdAt": now(),
+            }
         )
 
     async def release(self, runtime, *, already_stopped=False):
@@ -324,10 +418,17 @@ class Worker:
         task = runtime.task
         if not already_stopped:
             await runtime.stop()
-        if getattr(runtime, "collector", None) is not None and not getattr(runtime, "preconnect_slot_reconciled", False):
+        if getattr(runtime, "collector", None) is not None and not getattr(
+            runtime, "preconnect_slot_reconciled", False
+        ):
             await record_closed_receipt(self.repo, task, self.instance_id, runtime.collector.session_id)
         failed = runtime.error or runtime.background_failure()
-        update = {"nodeId": None, "status": "ERROR" if failed else "STOPPED", "error": str(failed) if failed else None, "updatedAt": now()}
+        update = {
+            "nodeId": None,
+            "status": "ERROR" if failed else "STOPPED",
+            "error": str(failed) if failed else None,
+            "updatedAt": now(),
+        }
         if failed:
             # 已知运行故障不能兑现编辑重启；清除标记并保持停止，等待明确的新启动操作。
             update.update(desiredState="STOPPED", restartRequested=False)
@@ -338,23 +439,36 @@ class Worker:
         if not changed.matched_count:
             # 物理连接已确认关闭，但数据库归属已改变；不得释放后继的锁或结束其操作。
             self.discard_closed(runtime)
-            logger.info("旧运行实例已关闭，跳过过期归属回写 task=%s run=%s generation=%s",
-                        task["id"], task["runId"], task.get("generation"))
+            logger.info(
+                "旧运行实例已关闭，跳过过期归属回写 task=%s run=%s generation=%s",
+                task["id"],
+                task["runId"],
+                task.get("generation"),
+            )
             return
         await self.repo.db.endpoint_locks.delete_one({"taskId": task["id"], "runId": task["runId"]})
         await self.repo.db.runs.update_one({"id": task["runId"]}, {"$set": {"endedAt": now()}})
-        await self.repo.db.operations.update_many({"taskId": task["id"], "desiredState": "STOPPED", "status": "PENDING"},
-            {"$set": {"status": "FAILED" if failed else "SUCCEEDED", "completedAt": now()}})
+        await self.repo.db.operations.update_many(
+            {"taskId": task["id"], "desiredState": "STOPPED", "status": "PENDING"},
+            {"$set": {"status": "FAILED" if failed else "SUCCEEDED", "completedAt": now()}},
+        )
         if failed:
-            await self.repo.db.operations.update_many({"taskId": task["id"], "desiredState": "RUNNING", "status": "PENDING"},
-                {"$set": {"status": "FAILED", "completedAt": now()}})
-        await self.repo.db.tasks.update_one(owner_filter(task), {
-            "$set": update,
-            "$unset": {"plannedRestart": "", "plannedRestartNodeId": "", "plannedRestartToken": ""},
-        })
+            await self.repo.db.operations.update_many(
+                {"taskId": task["id"], "desiredState": "RUNNING", "status": "PENDING"},
+                {"$set": {"status": "FAILED", "completedAt": now()}},
+            )
+        await self.repo.db.tasks.update_one(
+            owner_filter(task),
+            {
+                "$set": update,
+                "$unset": {"plannedRestart": "", "plannedRestartNodeId": "", "plannedRestartToken": ""},
+            },
+        )
         await self.repo.db.tasks.find_one_and_update(
             {**owner_filter(task), "nodeId": None, "status": update["status"], "restartRequested": True},
-            {"$set": {"desiredState": "RUNNING", "restartRequested": False}}, return_document=ReturnDocument.AFTER)
+            {"$set": {"desiredState": "RUNNING", "restartRequested": False}},
+            return_document=ReturnDocument.AFTER,
+        )
         self.discard_closed(runtime)
 
     async def isolate_active_sessions(self):
@@ -364,6 +478,7 @@ class Worker:
         周期可继续隔离，端点锁也不会被本节点错误删除。
         """
         from camera_logs.node.failover import self_fence_active_sessions
+
         await self_fence_active_sessions(self)
 
     async def isolate_lost_node_instance(self):
@@ -382,8 +497,13 @@ class Worker:
 
     def cancel_background_work(self):
         """取消本机后台副作用；调用方随后统一等待，避免泄漏失权协程。"""
-        for task in [*self.jobs, *self.manual_jobs.values(), self.maintenance_task,
-                     self.archive_pump_task, self.coredump_scan_task]:
+        for task in [
+            *self.jobs,
+            *self.manual_jobs.values(),
+            self.maintenance_task,
+            self.archive_pump_task,
+            self.coredump_scan_task,
+        ]:
             if task is not None:
                 task.cancel()
 
@@ -440,12 +560,18 @@ class Worker:
             def liveness_check(instant, eligible=eligible, task=runtime.task, runtime=runtime):
                 """未知运行时替身没有本机接收状态时保持保守，不发起系统停止。"""
                 return callable(eligible) and eligible(
-                    task, getattr(runtime, "collector", None), stopping=getattr(runtime, "stopping", False),
-                    retired=getattr(runtime, "retired", False), current_monotonic=instant,
+                    task,
+                    getattr(runtime, "collector", None),
+                    stopping=getattr(runtime, "stopping", False),
+                    retired=getattr(runtime, "retired", False),
+                    current_monotonic=instant,
                 )
+
             if liveness_check(current_monotonic):
                 stopped = await stop_unresponsive_task(
-                    self.repo, task, liveness_check=lambda: liveness_check(time.monotonic()),
+                    self.repo,
+                    task,
+                    liveness_check=lambda: liveness_check(time.monotonic()),
                 )
                 if stopped:
                     # 同一 tick 后续仍使用该快照；立即反映事务已提交的停止意图，不能
@@ -468,43 +594,76 @@ class Worker:
             """主机保持原端口直连；仅从机进入共享扩展端口和嵌套SSH握手。"""
             if config.get("protocol") == "SSH" and config.get("sshTarget", "HOST") != "HOST":
                 from camera_logs.collection.slave_ssh import connect_slave
+
                 return await connect_slave(self, config, direct_connect)
             return await direct_connect(config)
+
         root = self.repo.settings.log_root
         root.mkdir(parents=True, exist_ok=True)
         self.telemetry.start_if_idle()
         # NFS 扫描与采集会话完全分离，且最多一个后台任务；扫描慢不能阻塞心跳或写入。
         if self.coredump_scanner is None:
             from camera_logs.coredumps.scanner import CoredumpScanner
+
             self.coredump_scanner = CoredumpScanner(self.repo)
         interval = float(self.repo.settings.coredump_scan_interval_seconds)
-        if (self.coredump_scan_task is None or self.coredump_scan_task.done()) and time.monotonic() - self.last_coredump_scan >= interval:
+        if (
+            self.coredump_scan_task is None or self.coredump_scan_task.done()
+        ) and time.monotonic() - self.last_coredump_scan >= interval:
             self.last_coredump_scan = time.monotonic()
             self.coredump_scan_task = asyncio.create_task(self.coredump_scanner.scan_once())
-            self.coredump_scan_task.add_done_callback(lambda future: future.exception() if not future.cancelled() else None)
+            self.coredump_scan_task.add_done_callback(
+                lambda future: future.exception() if not future.cancelled() else None
+            )
         # 不在监督循环直接 statvfs 外置/NFS 目录；遥测线程完成有界采样后才读取结果。
-        storage = (self.telemetry.value.get("storage") or [])
+        storage = self.telemetry.value.get("storage") or []
         required_storage_roles = {"log", "archiveScratch", "archiveSpool", "downloadTemp", "downloadOutput"}
         reported_storage_roles = {role for point in storage for role in point.get("roles", ())}
         storage_fresh = self.telemetry.age_seconds() is not None and self.telemetry.age_seconds() <= 15
         storage_complete = storage_fresh and required_storage_roles <= reported_storage_roles
-        collecting_storage = [point for point in storage if set(point.get("roles", ())) & {"log", "archiveScratch", "archiveSpool"}]
+        collecting_storage = [
+            point
+            for point in storage
+            if set(point.get("roles", ())) & {"log", "archiveScratch", "archiveSpool"}
+        ]
         log_storage = [point for point in storage if "log" in point.get("roles", ())]
-        download_storage = [point for point in storage if set(point.get("roles", ())) & {"downloadTemp", "downloadOutput"}]
-        disk_percent = max((float(point.get("percent", 100)) for point in collecting_storage
-                            if point.get("status") == "OK" and point.get("percent") is not None), default=0.0)
-        disk_free = min((int(point.get("freeBytes", 0)) for point in collecting_storage
-                         if point.get("status") == "OK"), default=0)
-        collecting_disk_blocked = not storage_complete or not all(point.get("status") == "OK" for point in collecting_storage) or disk_percent >= 90
+        download_storage = [
+            point for point in storage if set(point.get("roles", ())) & {"downloadTemp", "downloadOutput"}
+        ]
+        disk_percent = max(
+            (
+                float(point.get("percent", 100))
+                for point in collecting_storage
+                if point.get("status") == "OK" and point.get("percent") is not None
+            ),
+            default=0.0,
+        )
+        disk_free = min(
+            (int(point.get("freeBytes", 0)) for point in collecting_storage if point.get("status") == "OK"),
+            default=0,
+        )
+        collecting_disk_blocked = (
+            not storage_complete
+            or not all(point.get("status") == "OK" for point in collecting_storage)
+            or disk_percent >= 90
+        )
         # 既有正文日志盘达到 95% 的保护语义保持不变；新外置归档盘压力不得借此
         # 断开采集连接，防止破坏接收顺序和可恢复归档链路。
-        log_disk_critical = any(point.get("status") == "OK" and float(point.get("percent", 0)) >= 95
-                                for point in log_storage)
+        log_disk_critical = any(
+            point.get("status") == "OK" and float(point.get("percent", 0)) >= 95 for point in log_storage
+        )
         download_disk_blocked = (
             not storage_complete
             or not all(point.get("status") == "OK" for point in download_storage)
-            or max((float(point.get("percent", 100)) for point in download_storage
-                    if point.get("status") == "OK" and point.get("percent") is not None), default=0) >= 90
+            or max(
+                (
+                    float(point.get("percent", 100))
+                    for point in download_storage
+                    if point.get("status") == "OK" and point.get("percent") is not None
+                ),
+                default=0,
+            )
+            >= 90
         )
         await self.report_disk_pressure(disk_percent)
         # 管理员登记的节点容量是运行时权威配置；环境变量只为首次未登记节点
@@ -512,19 +671,34 @@ class Worker:
         config = await self.repo.db.node_configs.find_one({"id": self.repo.settings.node_id}) or {}
         self._write_latency_limit = write_latency_limit(config)
         capacity = config.get("capacity", self.repo.settings.node_capacity)
-        mismatch = bool(config.get("url") and config["url"].rstrip("/") != self.repo.settings.node_url.rstrip("/"))
+        mismatch = bool(
+            config.get("url") and config["url"].rstrip("/") != self.repo.settings.node_url.rstrip("/")
+        )
         reported = await self.repo.db.nodes.find_one({"id": self.repo.settings.node_id}) or {}
+        # 父监督器把精确实例置为 PREPARING 后，本 tick 先确认撤销准入；确认写回前
+        # 不得再领取任何任务，令 prepare 的 owner 快照与真实停止边界一致。
+        draining_for_restart = bool(
+            reported.get("restartShuttingDown") and reported.get("workerInstanceId") == self.instance_id
+        )
         write_latency = self.write_latency()
         write_diagnostic = self.write_diagnostic_snapshot()
         admission = write_admission(write_latency, write_diagnostic, config)
         from camera_logs.node.performance_runtime import update_performance
+
         performance_status = await update_performance(self, config, write_latency, disk_percent)
-        await self.write_pressure.report(self.repo.db, self.repo.settings.node_id, write_latency, config, admission)
+        await self.write_pressure.report(
+            self.repo.db, self.repo.settings.node_id, write_latency, config, admission
+        )
         self.write_diagnostics.report(
-            self.repo.settings.node_id, write_latency, self._write_latency_limit, write_diagnostic, admission,
+            self.repo.settings.node_id,
+            write_latency,
+            self._write_latency_limit,
+            write_diagnostic,
+            admission,
         )
         accepting = (
-            not collecting_disk_blocked
+            not draining_for_restart
+            and not collecting_disk_blocked
             and config.get("accepting", True)
             and not config.get("deletedAt")
             and not reported.get("deletedAt")
@@ -537,27 +711,68 @@ class Worker:
         rate = self.input_rate.sample(self.active.values())
         # 管理配置每周期重读；已分配但尚未建连的任务也必须等吞吐恢复。
         accepting = accepting and not input_rate_blocked({"inputBytesPerSecond": rate}, config)
-        heartbeat = await self.repo.db.nodes.update_one({"id": self.repo.settings.node_id, "workerInstanceId": self.instance_id} if self.node_instance_acquired else {"id": self.repo.settings.node_id}, {"$set": {
-            "id": self.repo.settings.node_id, "url": self.repo.settings.node_url, "workerReportedAt": now(),
-            "telemetryAgeSeconds": self.telemetry.age_seconds(),
-            "capacity": capacity, **runtime_counts(self),
-            "performanceStatus": performance_status,
-            "inputRateLimitMiB": input_rate_limit(config),
-            "writeLatencyLimitMs": write_latency_limit(config),
-            "writeAdmission": admission,
-            "diskPercent": disk_percent, "diskFreeBytes": disk_free, "storage": storage,
-            "storageAdmission": {"collectingBlocked": collecting_disk_blocked, "downloadBlocked": download_disk_blocked},
-            "inputBytesPerSecond": rate,
-            **write_latency,
-            "configurationMismatch": mismatch,
-            "configuredUrl": config.get("url"), "telemetry": self.telemetry.value,
-            "capabilities": {"coredumpNfs": bool(self.repo.settings.nfs_server_ip)},
-            # 心跳由平台数据库接收时生成，禁止将节点墙上时间作为在线依据。
-            "accepting": accepting}, "$currentDate": {"heartbeat": True},
-            "$unset": {"shuttingDownAt": ""}}, upsert=not self.node_instance_acquired)
+        counts = runtime_counts(self)
+        from camera_logs.node.cleanup import cleanup_progress_signature
+
+        cleanup_signature = cleanup_progress_signature(self)
+        cleanup_progress = {}
+        if cleanup_signature != self.cleanup_progress_signature:
+            self.cleanup_progress_signature = cleanup_signature
+            cleanup_progress = {
+                "cleanupProgressVersion": cleanup_signature,
+                "cleanupProgressUpdatedAt": now(),
+            }
+        heartbeat = await self.repo.db.nodes.update_one(
+            {"id": self.repo.settings.node_id, "workerInstanceId": self.instance_id}
+            if self.node_instance_acquired
+            else {"id": self.repo.settings.node_id},
+            {
+                "$set": {
+                    "id": self.repo.settings.node_id,
+                    "url": self.repo.settings.node_url,
+                    "workerReportedAt": now(),
+                    "telemetryAgeSeconds": self.telemetry.age_seconds(),
+                    "capacity": capacity,
+                    **counts,
+                    **cleanup_progress,
+                    "performanceStatus": performance_status,
+                    "inputRateLimitMiB": input_rate_limit(config),
+                    "writeLatencyLimitMs": write_latency_limit(config),
+                    "writeAdmission": admission,
+                    "diskPercent": disk_percent,
+                    "diskFreeBytes": disk_free,
+                    "storage": storage,
+                    "storageAdmission": {
+                        "collectingBlocked": collecting_disk_blocked,
+                        "downloadBlocked": download_disk_blocked,
+                    },
+                    "inputBytesPerSecond": rate,
+                    **write_latency,
+                    "configurationMismatch": mismatch,
+                    "configuredUrl": config.get("url"),
+                    "telemetry": self.telemetry.value,
+                    "capabilities": {"coredumpNfs": bool(self.repo.settings.nfs_server_ip)},
+                    # 心跳由平台数据库接收时生成，禁止将节点墙上时间作为在线依据。
+                    "accepting": accepting,
+                },
+                "$currentDate": {"heartbeat": True},
+                "$unset": {"shuttingDownAt": ""},
+            },
+            upsert=not self.node_instance_acquired,
+        )
         if self.node_instance_acquired and not heartbeat.matched_count:
             await self.require_node_instance()
+        if draining_for_restart:
+            await self.repo.db.nodes.update_one(
+                {
+                    "id": self.repo.settings.node_id,
+                    "workerInstanceId": self.instance_id,
+                    "restartShuttingDown": True,
+                },
+                {"$set": {"restartDrainAcknowledgedAt": now()}},
+            )
         from camera_logs.node.failover import persist_self_fenced_receipts, retry_self_fence_pending
+
         await persist_self_fenced_receipts(self)
         for task_id, future in list(self.releases.items()):
             if future.done():
@@ -593,18 +808,30 @@ class Worker:
             ):
                 self.releases[task_id] = asyncio.create_task(self.retry_blocked_cleanup(runtime))
                 continue
-            if task_id not in self.releases and current is not None and current["status"] == "BLOCKED" \
-                    and owner_filter(runtime.task) == owner_filter(current) and not reported.get("isolated", False):
+            if (
+                task_id not in self.releases
+                and current is not None
+                and current["status"] == "BLOCKED"
+                and owner_filter(runtime.task) == owner_filter(current)
+                and not reported.get("isolated", False)
+            ):
                 # 本机仍持有同一运行时，stop 成功就是关闭证据；普通停止和受控重启都可收尾。
                 if not cleanup_due(self, runtime):
                     continue
-                action = ("recover" if current.get("restartRequested") or current.get("desiredState") == "RUNNING"
-                          else "pause" if current.get("desiredState") == "PAUSED" else "release")
+                action = (
+                    "recover"
+                    if current.get("restartRequested") or current.get("desiredState") == "RUNNING"
+                    else "pause"
+                    if current.get("desiredState") == "PAUSED"
+                    else "release"
+                )
                 self.releases[task_id] = asyncio.create_task(self.finish_runtime(runtime, action))
                 continue
             if task_id not in self.releases and (
-                current is None or owner_filter(runtime.task) != owner_filter(current)
-                or current["status"] == "BLOCKED" or reported.get("isolated", False)
+                current is None
+                or owner_filter(runtime.task) != owner_filter(current)
+                or current["status"] == "BLOCKED"
+                or reported.get("isolated", False)
             ):
                 runtime.retired = True
                 runtime.stopping = True
@@ -620,9 +847,14 @@ class Worker:
                 if runtime is None:
                     # 调度器的有界持久退避负责消费关闭收据；Worker 不每秒绕过该节流。
                     await self.repo.db.operations.update_many(
-                        {"taskId": task["id"], "status": "PENDING", "$or": [
-                            {"action": "restart-blocked"}, {"desiredState": "STOPPED"},
-                        ]},
+                        {
+                            "taskId": task["id"],
+                            "status": "PENDING",
+                            "$or": [
+                                {"action": "restart-blocked"},
+                                {"desiredState": "STOPPED"},
+                            ],
+                        },
                         {"$set": {"phase": "ISOLATION_REQUIRED", "updatedAt": now()}},
                     )
                 continue
@@ -636,7 +868,9 @@ class Worker:
             if runtime is None and task["desiredState"] == "STOPPED" and task["status"] == "PENDING":
                 await self.stop_pending(task)
                 continue
-            if runtime and (task["desiredState"] == "STOPPED" or log_disk_critical or runtime.background.done()):
+            if runtime and (
+                task["desiredState"] == "STOPPED" or log_disk_critical or runtime.background.done()
+            ):
                 if log_disk_critical:
                     runtime.error = "日志正文磁盘空间不足，已停止采集"
                 self.releases[task["id"]] = asyncio.create_task(self.finish_runtime(runtime, "release"))
@@ -648,8 +882,10 @@ class Worker:
                 await self.require_node_instance()
                 self.active[task["id"]] = SessionRuntime(self.repo, task, admitted_connect)
             elif runtime is None and task["status"] not in ("STOPPED", "BLOCKED"):
-                await self.repo.db.tasks.update_one(owner_filter(task),
-                    {"$set": {"status": "BLOCKED", "error": "运行实例已丢失，等待隔离确认"}})
+                await self.repo.db.tasks.update_one(
+                    owner_filter(task),
+                    {"$set": {"status": "BLOCKED", "error": "运行实例已丢失，等待隔离确认"}},
+                )
             if runtime and not runtime.stopping and task["status"] == "COLLECTING":
                 manual = self.manual_jobs.get(task["id"])
                 if manual is None or manual.done():
@@ -658,18 +894,29 @@ class Worker:
         if len(self.jobs) < 2:
             await self.require_node_instance()
             from camera_logs.logs.job_lease import claim_job
+
             job = await claim_job(self.repo, self.instance_id)
             if job:
                 from camera_logs.logs.job_execution import run_leased_job
+
                 self.track_background(asyncio.create_task(run_leased_job(self.repo, job)), "日志查询与导出")
         if len(self.jobs) < 2:
             await self.require_node_instance()
             export = await self.repo.db.coredump_exports.find_one_and_update(
                 {"coordinatorNodeId": self.repo.settings.node_id, "status": "QUEUED"},
-                {"$set": {"status": "RUNNING", "startedAt": now(), "workerInstanceId": self.instance_id,
-                          "leaseUntil": now() + timedelta(seconds=90)}}, return_document=ReturnDocument.AFTER)
+                {
+                    "$set": {
+                        "status": "RUNNING",
+                        "startedAt": now(),
+                        "workerInstanceId": self.instance_id,
+                        "leaseUntil": now() + timedelta(seconds=90),
+                    }
+                },
+                return_document=ReturnDocument.AFTER,
+            )
             if export:
                 from camera_logs.coredumps.jobs import run_export
+
                 self.track_background(asyncio.create_task(run_export(self.repo, export)), "coredump 导出")
         if time.monotonic() - self.last_maintenance >= 60:
             await self.require_node_instance()
@@ -727,8 +974,12 @@ class Worker:
             async with self.manual_query_slots:
                 async with asyncio.timeout(3):
                     command = await next_manual_command(self.repo, runtime)
-            if command and self.active.get(runtime.task["id"]) is runtime \
-                    and not runtime.stopping and not getattr(runtime, "retired", False):
+            if (
+                command
+                and self.active.get(runtime.task["id"]) is runtime
+                and not runtime.stopping
+                and not getattr(runtime, "retired", False)
+            ):
                 await runtime.manual(command)
         except asyncio.CancelledError:
             raise
@@ -748,11 +999,13 @@ class Worker:
         await cleanup_expired_exports(self.repo)
         from camera_logs.logs.search_index_maintenance import backfill_search_indexes
         from camera_logs.node.performance_runtime import background_settings
+
         if background_settings()[1]:
             await backfill_search_indexes(self.repo)
         if not self.repo.settings.nfs_server_ip:
             return
         from camera_logs.coredumps.snapshots import reconcile_snapshots
+
         await reconcile_snapshots(self.repo)
 
     async def run(self):
@@ -774,11 +1027,18 @@ class Worker:
                 return
             except Exception:
                 control_age = time.monotonic() - self.last_database_ok
-                logger.exception("节点周期失败 node=%s control_snapshot_age_seconds=%.3f active_tasks=%d",
-                                 self.repo.settings.node_id, control_age, len(self.active))
+                logger.exception(
+                    "节点周期失败 node=%s control_snapshot_age_seconds=%.3f active_tasks=%d",
+                    self.repo.settings.node_id,
+                    control_age,
+                    len(self.active),
+                )
                 if control_age > 15:
-                    logger.error("控制面归属超过15秒未确认，主动关闭本节点采集连接 node=%s active_tasks=%d",
-                                 self.repo.settings.node_id, len(self.active))
+                    logger.error(
+                        "控制面归属超过15秒未确认，主动关闭本节点采集连接 node=%s active_tasks=%d",
+                        self.repo.settings.node_id,
+                        len(self.active),
+                    )
                     await self.isolate_active_sessions()
             await asyncio.sleep(1)
 
@@ -811,13 +1071,18 @@ class Worker:
             if task is not None:
                 background.append(task)
         results = await asyncio.gather(*background, return_exceptions=True)
-        if any(isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)
-               for result in results):
+        if any(
+            isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)
+            for result in results
+        ):
             allow_release = False
         # 只有本 Worker 的所有运行和收尾都完成后，新的 Worker 才能消费计划重启
         # 标记。超时或异常退出不会写完成标记，旧归属继续走隔离证明流程。
-        self.shutdown_ready = allow_release and not self.active and not self.releases and not any(
-            not task.done() for task in background
+        self.shutdown_ready = (
+            allow_release
+            and not self.active
+            and not self.releases
+            and not any(not task.done() for task in background)
         )
         await self.telemetry.close()
 
@@ -826,8 +1091,12 @@ class Worker:
         if not self.shutdown_ready:
             return
         await self.repo.db.nodes.update_one(
-            {"id": self.repo.settings.node_id, "workerInstanceId": self.instance_id,
-             "shutdownToken": self.instance_id, "accepting": False},
+            {
+                "id": self.repo.settings.node_id,
+                "workerInstanceId": self.instance_id,
+                "shutdownToken": self.instance_id,
+                "accepting": False,
+            },
             {"$set": {"shutdownCompletedAt": now()}},
         )
 
@@ -835,6 +1104,7 @@ class Worker:
 def create_worker_app(settings=None):
     """兼容原节点入口；内部服务装配已迁至独立 app 模块。"""
     from camera_logs.node.app import create_worker_app as build_worker_app
+
     return build_worker_app(settings)
 
 
@@ -842,4 +1112,5 @@ if __name__ == "__main__":
     import os
 
     import uvicorn
+
     uvicorn.run(create_worker_app(), host="0.0.0.0", port=int(os.getenv("NODE_PORT", "18081")))

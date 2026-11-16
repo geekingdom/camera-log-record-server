@@ -294,3 +294,13 @@ WRITING 即使执行租约过期也不能视为物理关闭证明；仍有引用
 文件写入先登记 WRITING，完成后 STAGED，事务绑定为 BOUND。未绑定上传24小时后可回收；替换/删除的旧对象 RELEASE_PENDING 保留24小时。清理按候选索引有限领取 CLEANING 租约，禁止按目录名称或无引用推测直接删除；进程中断由登记的写入/回收租约恢复。维护只在API运行，独立Worker无需文件目录。多API实例必须使用同一共享持久目录，备份恢复需要同步保存数据库引用与对应文件。
 
 手册默认列表索引为 `manuals_published_updated_id`、`manuals_updated_id`，文件使用 `*_id_unique`、`*_cleanup_candidates`、写入租约和清理租约索引。新增索引使用独立名称，重复初始化验证覆盖升级；公告图片旧 `expiresAt_1` 仅在确认其为原有零秒TTL时移除，改由引用状态清理。图片/正文数量与管理员操作频率相关，不随日志行数增长。保留失败回收记录以便重试，不以TTL删除恢复依据。标题子串搜索仍可能扫描匹配集合，接口限制分页大小；真实Mongo脚本验证默认列表、文件回收的Explain及事务，MongoMock不作为该证据。
+
+## Worker 受控重启请求
+
+`worker_restart_requests` 保存管理员/系统请求的精确目标实例、阶段、审计关联和恢复令牌，不存日志正文或凭据。`id` 唯一；`nodeId` 上 `active:true` 的部分唯一索引保证每节点至多一个活动请求，并服务节点列表与监督器高频查询。新增索引均使用独立名称，不改变旧集合索引。
+
+活动请求不设置 TTL，避免尚在确认进程退出或补写恢复证明时丢失引用。仅在 COMPLETED/FAILED 终态设置 `expiresAt=终态时间+90天`；`expiresAt` TTL 索引精确清理。幂等映射仍按工程现有7天策略保留，90天内请求可按ID查询。系统自动恢复必须满足无活跃采集、连续5分钟无回收进展；即使按每5分钟一条的极端上界，90天约25920条/节点，正常使用显著低于此数。审计记录按独立审计保留策略处理。
+
+验证器 `scripts/verify_worker_restart_mongo.py` 使用随机真实Mongo副本集验证12管理员并发只产生一个活动请求、同键与终态重放不重启、重复初始化及500条历史请求后的活动查询Explain（扫描1条）。
+
+节点文档仅覆盖更新 `cleanupProgressVersion/cleanupProgressUpdatedAt`、排空确认和 `instanceRecoveryVersion`；每节点固定一份，不追加采样或新历史集合。`deploymentSupervisorJournal` 是受控部署期间绑定精确摘要和令牌的单一临时标记，旧journal成功退役后删除；未确认时保留恢复引用，不能按时间盲删。以上内部字段均不进入公开节点响应。父监督器磁盘journal仅保存当前阶段及原/新child身份，正常阶段也保留用于父崩接管，不记录配置凭据或日志正文。

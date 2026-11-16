@@ -7,7 +7,8 @@ on:
 jobs:
   cross-worker-read:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # 增加父/子进程故障注入与真实重启链路，保留各验证脚本内部的单阶段截止时间。
+    timeout-minutes: 15
     env:
       MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0
     steps:
@@ -56,7 +57,15 @@ jobs:
       - name: 验证阻塞任务自动恢复与到期扫描索引
         run: python scripts/verify_blocked_recovery.py
       - name: 验证真实SSH关闭后名额未知的自动回收
-        run: python scripts/verify_ssh_slot_recovery.py
+        run: |
+          python scripts/verify_ssh_slot_recovery.py
+          python scripts/verify_ssh_slot_recovery.py --bootstrap
+      - name: 验证管理员重启请求并发幂等与活动索引
+        run: python scripts/verify_worker_restart_mongo.py
+      - name: 验证管理员远程重启和SSH日志完整恢复
+        run: python scripts/verify_worker_sigterm_resume.py --isapi-test-port 18089 --remote-restart
+      - name: 验证监督父进程崩溃接管与持久重启
+        run: python scripts/verify_worker_supervisor_recovery.py
       - name: 验证同节点实例竞争与旧版本受控交接
         run: python scripts/verify_worker_instance_guard.py
       - name: 验证受控部署文件证明与原子回收

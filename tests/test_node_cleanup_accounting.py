@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from camera_logs.node.cleanup import cleanup_due, defer_cleanup, runtime_counts
+from camera_logs.node.cleanup import cleanup_due, cleanup_progress_signature, defer_cleanup, runtime_counts
 
 
 def test_cleanup_backoff_increases_by_ten_and_retries_forever(monkeypatch):
@@ -26,7 +26,36 @@ def test_closed_or_stopping_handles_are_not_reported_as_running():
     stopped = SimpleNamespace(background=SimpleNamespace(done=Mock(return_value=True)))
     stopping = SimpleNamespace(stopping=True)
     unknown = SimpleNamespace()
-    worker = SimpleNamespace(active={"a": running, "b": stopped, "c": stopping, "d": unknown},
-                             cleanup_backoff={id(unknown): (1, 100)})
+    worker = SimpleNamespace(
+        active={"a": running, "b": stopped, "c": stopping, "d": unknown},
+        cleanup_backoff={id(unknown): (1, 100)},
+    )
     assert runtime_counts(worker) == {"activeTasks": 1, "cleanupTasks": 3}
     assert len(worker.active) == 4
+
+
+def test_cleanup_progress_signature_changes_only_when_cleanup_identity_or_phase_changes():
+    """心跳不能每 tick 伪造进展；同一待收尾对象的签名必须稳定。"""
+    runtime = SimpleNamespace(
+        task={"id": "task-a", "runId": "run-a", "generation": 3}, stopping=True, retired=False
+    )
+    worker = SimpleNamespace(active={"task-a": runtime}, cleanup_backoff={})
+
+    stable = cleanup_progress_signature(worker)
+    assert cleanup_progress_signature(worker) == stable
+    runtime.retired = True
+    assert cleanup_progress_signature(worker) != stable
+
+
+def test_cleanup_physical_close_advances_without_changing_queue_count():
+    """同一回收对象已关闭传输或发布尾部目录也要重置停滞时间。"""
+    collector = SimpleNamespace(_connection_closed=False)
+    runtime = SimpleNamespace(task={"runId": "run"}, stopping=True, collector=collector,
+                              catalog_dirty={"file": 1})
+    worker = SimpleNamespace(active={"task": runtime}, cleanup_backoff={})
+    previous = cleanup_progress_signature(worker)
+    collector._connection_closed = True
+    advanced = cleanup_progress_signature(worker)
+    assert advanced != previous
+    runtime.catalog_dirty.clear()
+    assert cleanup_progress_signature(worker) != advanced

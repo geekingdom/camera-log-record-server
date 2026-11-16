@@ -150,6 +150,8 @@ Linux 主机使用完整入口部署前端、API、Worker 与三成员 MongoDB �
 
 `deploy-all.sh` 兼容 `deploy.sh`。独立组件入口为 `deploy-frontend.sh`、`deploy-backend.sh`、`deploy-worker.sh` 与 `deploy-database.sh`；跨机拓扑由 `--multi-host` 和部署配置共同约束。脚本保留已有环境、数据卷、日志与已修改的管理员信息，不会初始化时清空数据。完整步骤、端口、TLS、反向代理和跨机注意事项见 [Docker 部署](docs/deployment.md)。
 
+Docker Worker 更新使用受控停机协议：先冻结旧运行与旧 supervisor journal，再确认旧容器已停止，最后只退役完全匹配的旧 journal 后启动新容器。journal 被替换、损坏或不能绑定当前旧实例时部署会停止并保留现场，不应通过删除日志文件强行启动。原生 systemd 更新和宿主机重启的恢复边界见 [原生部署](docs/native-deployment.md)。
+
 ### 原生部署
 
 Ubuntu/Debian 上可由 systemd、Nginx 与本机依赖运行：

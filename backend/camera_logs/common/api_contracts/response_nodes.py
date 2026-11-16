@@ -177,12 +177,20 @@ NODE_CONFIG_FIELDS = {
     "diskPercent": field("number", "日志存储所在磁盘使用率百分比。", nullable=True),
     "performanceStatus": PERFORMANCE_STATUS,
     "writeAdmission": WRITE_ADMISSION,
+    "workerRestart": obj("当前未终态 Worker 受控重启请求；为空表示没有待跟踪请求。", {
+        "requestId": field("string", "重启请求标识，用于查询精确状态。"),
+        "nodeId": field("string", "重启目标节点标识。"),
+        "status": field("string", "PENDING、ACCEPTED、PREPARING、STOPPING、STARTING、COMPLETED、RETRYING 或 FAILED；仅 COMPLETED 表示新实例已就绪。"),
+        "error": field("string", "最近失败或重试原因；无错误时为 null。", nullable=True),
+        "updatedAt": field("string", "该请求状态最近更新时间。", nullable=True),
+    }, ("requestId", "nodeId", "status", "error", "updatedAt")) | {"nullable": True},
 }
 NODE_CONFIG = obj(
     "管理节点配置；缺少心跳的运行字段省略。",
     NODE_CONFIG_FIELDS,
     ("id", "url", "capacity", "accepting", "version", "registered"),
 )
+WORKER_RESTART = NODE_CONFIG_FIELDS["workerRestart"] | {"nullable": False}
 NODE_FIELDS = {
     "id": NODE_CONFIG_FIELDS["id"],
     "name": field("string", "节点展示名称，历史记录可能没有。"),
