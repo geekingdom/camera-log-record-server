@@ -87,3 +87,56 @@ def test_child_uses_effective_worker_settings_not_a_new_dotenv(tmp_path, monkeyp
     assert received[0].node_id == "original-worker"
     assert received[0].database_name == "original-db"
     assert received[0].log_root == original.log_root
+
+
+def test_graceful_exit_proof_survives_container_pid_namespace_change(tmp_path, monkeypatch):
+    """旧父确证退出才写proof；新namespace既不误证旧PID，也不会丢弃合法停机收据。"""
+    from types import SimpleNamespace
+
+    from camera_logs.node import worker_supervisor
+    from camera_logs.node.deployment_supervisor_journal import (
+        prepare_supervisor_journal,
+        retire_supervisor_journal,
+    )
+
+    settings = SimpleNamespace(log_root=tmp_path, database_name="probe", node_id="node")
+    supervisor = Supervisor(SimpleNamespace(), settings)
+    child = {"pid": 12, "createTime": 1., "host": "container", "boot": "boot", "pidNamespace": 123}
+    supervisor.persist(phase="CHILD_RUNNING", child=child, targetInstanceId="old", exitConfirmed=None)
+    state, snapshot = prepare_supervisor_journal(settings)
+    assert state == "prepared"
+    monkeypatch.setattr(worker_supervisor, "child_process_state", lambda _: "UNKNOWN")
+    supervisor.confirm_shutdown_exit()
+    assert supervisor.journal["exitConfirmed"] is None
+    monkeypatch.setattr(worker_supervisor, "child_process_state", lambda _: "EXITED")
+    supervisor.confirm_shutdown_exit()
+    replacement = Supervisor(SimpleNamespace(), settings)
+    monkeypatch.setattr(worker_supervisor, "child_process_state", lambda _: "FOREIGN_HOST")
+    assert replacement.state() == "EXITED"
+    # 受控更新仍可退役同一旧child；停机追加证明不应误报journal被新child替换。
+    assert retire_supervisor_journal(settings, snapshot) == "retired"
+    replacement.journal["child"] = child | {"createTime": 2.}
+    assert replacement.state() == "FOREIGN_HOST"
+
+
+@pytest.mark.asyncio
+async def test_unclaimed_startup_exit_retries_without_touching_current_owner(tmp_path, monkeypatch):
+    """child启动尚未取得节点身份时失败，不制造属于错误实例的永久恢复请求。"""
+    from types import SimpleNamespace
+
+    from camera_logs.node import worker_supervisor
+
+    settings = SimpleNamespace(log_root=tmp_path, database_name="probe", node_id="node")
+    repo = SimpleNamespace(db=SimpleNamespace(nodes=SimpleNamespace(find_one=AsyncMock(
+        return_value={"workerInstanceId": "other-active-instance"}))))
+    supervisor = Supervisor(repo, settings)
+    supervisor.journal = {"phase": "CHILD_RUNNING", "targetInstanceId": "unclaimed", "child": {"pid": 12}}
+    monkeypatch.setattr(worker_supervisor, "child_process_state", lambda _: "EXITED")
+    monkeypatch.setattr(worker_supervisor.asyncio, "sleep", AsyncMock())
+    spawned = []
+    monkeypatch.setattr(supervisor, "spawn", lambda *, restarting: spawned.append(restarting))
+    request = AsyncMock()
+    monkeypatch.setattr(worker_supervisor, "_system_request", request)
+    await supervisor.running()
+    assert spawned == [False]
+    request.assert_not_awaited()

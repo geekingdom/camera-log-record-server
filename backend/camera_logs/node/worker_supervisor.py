@@ -111,17 +111,28 @@ class Supervisor:
         self.journal = updated
 
     def state(self):
+        proof = (self.journal or {}).get("exitConfirmed")
+        if (isinstance(proof, dict) and isinstance(self.journal.get("child"), dict)
+                and isinstance(proof.get("confirmedAt"), str) and proof.get("child") == self.journal["child"]):
+            # 普通容器 restart 会改变 PID namespace。旧父实际等待退出后留下的
+            # 精确证明可跨 namespace 使用，不能仅因新 namespace 看不到 PID 放行。
+            return "EXITED"
         if self.child is not None:
             # Popen.poll 回收本父的僵尸；接管对象则只用精确 OS 身份判定。
             self.child.poll()
         return child_process_state(self.journal)
+
+    def confirm_shutdown_exit(self):
+        """外部停止也持久保存已观察到的退出事实，供同容器下一次启动恢复。"""
+        if self.journal and self.state() in {"EXITED", "PID_REUSED"}:
+            self.persist(exitConfirmed={"child": self.journal["child"], "confirmedAt": now().isoformat()})
 
     def spawn(self, *, restarting):
         """新进程先等待 journal 授权，避免 spawn 与落盘间父崩产生无记录采集实例。"""
         child, instance, identity = start_child(self.settings)
         self.child = child
         try:
-            self.persist(child=identity, targetInstanceId=instance,
+            self.persist(child=identity, targetInstanceId=instance, exitConfirmed=None,
                          phase="STARTING" if restarting else "CHILD_RUNNING", startedAt=now().isoformat())
         except BaseException:
             # 尚未获得 journal 放行，不会创建采集连接；仅清理本次确切子进程。
@@ -142,6 +153,15 @@ class Supervisor:
         if state not in {"LIVE", "EXITED", "PID_REUSED"}:
             raise RuntimeError("无法确认原 Worker 本机进程身份，禁止启动重复实例")
         instance = self.journal["targetInstanceId"]
+        if state != "LIVE":
+            owner = await self.repo.db.nodes.find_one({"id": self.settings.node_id})
+            if not owner or owner.get("workerInstanceId") != instance:
+                # 启动被已有实例围栏拒绝或Mongo尚未就绪：这个child从未取得当前
+                # owner，不能替它制造恢复请求并永远等待错误目标。重试新child，
+                # acquire仍会拒绝健康的其他实例，绝不释放其任务/名额。
+                await asyncio.sleep(2)
+                self.spawn(restarting=False)
+                return
         request = await self.repo.db.worker_restart_requests.find_one({
             "nodeId": self.settings.node_id, "active": True, "targetWorkerInstanceId": instance,
         })
@@ -358,12 +378,19 @@ async def supervise(settings):
                 except TimeoutError:
                     pass
         finally:
-            # 不在 finally 无界 waitpid。保留 journal，停止未完成的 child 由接班父继续核验。
-            # 外部容器/服务停止机制仍可施加其自己的强制终止期限。
+            # 留在 Docker 120 秒停止宽限内：先90秒优雅关闭，再精确升级终止并核验。
+            # 不让父先退出而由容器杀死尚存 child，否则无法留下可跨 namespace 的证明。
             journal = supervisor.journal
             if journal and supervisor.state() == "LIVE":
                 _terminate_exact(journal)
-                deadline = time.monotonic()+15
+                deadline = time.monotonic()+90
                 while supervisor.state() == "LIVE" and time.monotonic() < deadline:
                     await asyncio.sleep(.2)
+                if supervisor.state() == "LIVE":
+                    logger.warning("外部停止时Worker收尾超过90秒，升级终止并等待精确退出")
+                    _terminate_exact(journal, kill=True)
+                    deadline = time.monotonic()+5
+                    while supervisor.state() == "LIVE" and time.monotonic() < deadline:
+                        await asyncio.sleep(.2)
+            supervisor.confirm_shutdown_exit()
             await client.close()

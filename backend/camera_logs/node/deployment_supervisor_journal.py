@@ -21,8 +21,9 @@ from camera_logs.node.worker_supervisor_process import (
 
 
 def _digest(value: dict[str, Any]) -> str:
-    """使用稳定 JSON 摘要绑定所有 journal 字段，而不仅仅是可重用的 PID。"""
-    encoded = json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
+    """绑定阶段及完整身份；允许旧父停机后追加绑定同child的物理退出证明。"""
+    stable = {key: item for key, item in value.items() if key != "exitConfirmed"}
+    encoded = json.dumps(stable, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 

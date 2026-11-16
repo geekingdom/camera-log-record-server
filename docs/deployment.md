@@ -43,7 +43,7 @@
 
 管理员发起的 Worker 受控重启只在目标 Worker 自己的容器或原生服务中执行：父监督进程会原样继承该服务已经生效的环境（完整部署主 Worker 使用 `.env`，独立 Worker 使用 `.env.worker`），并冻结父 Worker 的有效配置供子进程读取，只添加内部监督标记，不会读取 API 服务环境或改写 `NODE_ID`、`NODE_URL`、`MONGO_URI`、`LOG_ROOT`、工作目录、NFS 路径及共享密钥。该操作不会重启 API 或宿主机。
 
-通过 Docker Worker 入口更新已有容器时，部署器固定执行 `prepare -> docker stop -> inspect .State.Running=false -> complete -> up`。`prepare` 会把旧 supervisor journal 的完整摘要和旧实例绑定到同一个部署令牌；`complete` 只会在 journal 未被新 child 改写时退役该精确旧证明。任一阶段发现 journal 损坏、实例不符或已变化，入口保留部署恢复记录并拒绝启动新的 Worker，需先排查现场，不能手工删除 journal 或绕过 `inspect`。
+通过 Docker Worker 入口更新已有容器时，部署器固定执行 `prepare -> docker stop -> inspect .State.Running=false -> complete -> up`。`prepare` 会把旧 supervisor journal 的阶段/完整实例身份摘要和旧实例绑定到同一个部署令牌；`complete` 只会在 journal 未被新 child 改写时退役该精确旧证明。任一阶段发现 journal 损坏、实例不符或已变化，入口保留部署恢复记录并拒绝启动新的 Worker，需先排查现场，不能手工删除 journal 或绕过 `inspect`。
 
 Docker 镜像构建默认使用公司 pip 制品库，可通过 `PIP_INDEX_URL` 与 `PIP_TRUSTED_HOST` 自定义；两项只用于构建依赖，不会进入运行容器环境。外部 CI 示例：`PIP_INDEX_URL=https://pypi.org/simple PIP_TRUSTED_HOST=pypi.org ./deploy-all.sh`。
 
@@ -220,3 +220,5 @@ Docker与原生部署共用前端，均支持通过`http://服务器IP:端口`�
 待回收对象按10至60秒退避持续重试；无活动采集且回收阶段连续5分钟未推进时，系统会创建有审计记录的恢复请求。不会为了清空等待回收数直接删除 SSH claims 或 endpoint locks。
 
 监督恢复记录位于各节点 LOG_ROOT 的 `.worker-restart-supervisor/<数据库与节点哈希>/state.json`，不要手动删除。父进程的结构化日志位于 LOG_ROOT 同级 `service-logs/worker-supervisor/<相同哈希>/`；请求编号可用于关联审计、重启状态与阶段。普通采集日志路径保持原配置。
+
+普通 `docker compose restart` 不走镜像替换的prepare命令；父监督器会在实际等待旧child退出后，把绑定其完整身份的退出事实持久化，供容器新PID命名空间恢复使用。命名空间变化本身绝不作为退出证明。
