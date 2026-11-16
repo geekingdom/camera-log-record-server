@@ -28,10 +28,13 @@ from uuid import uuid4
 import asyncssh
 from camera_logs.collection.connections import connect
 from camera_logs.collection.runtime import SessionRuntime
+from camera_logs.collection.slave_shell import ShellBootstrap
+from camera_logs.collection.slave_ssh import close_bootstrap
 from camera_logs.collection.ssh_admission import SshAdmission, normalize_ssh_endpoint
 from camera_logs.common.config import Settings
 from camera_logs.common.database import Repository
 from camera_logs.logs import compression
+from camera_logs.node.cleanup import runtime_counts
 from camera_logs.node.worker import Worker
 from cryptography.fernet import Fernet
 from pymongo import AsyncMongoClient
@@ -117,7 +120,7 @@ def task(identifier: str, port: int, node_id: str, *, run_id: str | None = None)
     }
 
 
-async def verify(uri: str | None = None) -> dict[str, object]:
+async def verify(uri: str | None = None, *, bootstrap: bool = False) -> dict[str, object]:
     """驱动真实 close/reconcile/release，并核验只删除目标 token。"""
     uri = uri or Settings().mongo_uri
     if not local_mongo_uri(uri):
@@ -190,6 +193,9 @@ async def verify(uri: str | None = None) -> dict[str, object]:
             )
             port = server.get_port()
             target = task("slot-recovery-target", port, settings.node_id)
+            if bootstrap:
+                # 模拟从机任务保存22端口，而工厂实际连接共享服务的动态端口。
+                target["port"] = 22
             target["resourceId"] = "slot-recovery-resource"
             target["passwordEncrypted"] = repo.encrypt("verify-password")
             same_endpoint = task("slot-recovery-other", port, "other-worker")
@@ -240,14 +246,25 @@ async def verify(uri: str | None = None) -> dict[str, object]:
             collection_type.update_one = cancel_first_release
 
             async def admitted_connect(config: dict[str, Any]) -> Any:
-                admission = SshAdmission(repo, config)
-                return await connect(dict(config) | {"_sshAdmission": admission})
+                actual = dict(config) | ({"port": port} if bootstrap else {})
+                admission = SshAdmission(repo, actual)
+                connection = await connect(actual | {"_sshAdmission": admission})
+                if bootstrap:
+                    # 真实临时引导连接先关闭，Mongo 删除未知必须经外层包装保真到运行时。
+                    await close_bootstrap(ShellBootstrap(connection, config), config)
+                    raise AssertionError("故障注入应阻止引导工厂正常返回")
+                return connection
 
             try:
                 runtime = SessionRuntime(repo, target, admitted_connect)
                 worker = Worker(repo)
                 worker.active[target["id"]] = runtime
-                await wait_for(lambda: tracker.active, 1)
+                if bootstrap:
+                    await asyncio.wait_for(asyncio.shield(runtime.background), timeout=15)
+                    if runtime.connection_uncertain is None:
+                        raise AssertionError("bootstrap关闭未知未到达运行时")
+                else:
+                    await wait_for(lambda: tracker.active, 1)
 
                 # 每次失败都先由 Worker 标 BLOCKED 并记录同一 runtime；不得把 Mongo
                 # 结果未知伪装成成功。退避到期后，真实 retry_blocked_cleanup 根据 RUNNING
@@ -266,6 +283,9 @@ async def verify(uri: str | None = None) -> dict[str, object]:
                         or target["id"] not in worker.active):
                     raise AssertionError(f"首次未知收尾未保留可恢复状态 task={blocked!r}")
 
+                if runtime_counts(worker)["cleanupTasks"] != 1:
+                    raise AssertionError("未知收尾应计入等待回收")
+
                 # reader 与控制收尾会竞争同一个 close 锁。第二次注入可能由 reader
                 # 消费，随后同一 Worker 的重试应以关闭收据完成恢复，而非无限 BLOCKED。
                 worker.cleanup_backoff[id(runtime)] = (2, 0)
@@ -282,6 +302,8 @@ async def verify(uri: str | None = None) -> dict[str, object]:
                 raise AssertionError(f"Mongo $pull 注入次数应为2，实际为{injection_count}")
             if saved is None or saved.get("status") == "BLOCKED" or saved.get("nodeId") is not None:
                 raise AssertionError(f"目标任务未完成正常收尾 task={saved!r}")
+            if runtime_counts(worker)["cleanupTasks"] != 0:
+                raise AssertionError("成功收尾后等待回收没有归零")
             if target["id"] in worker.active:
                 raise AssertionError("Worker active 残留目标运行")
             if await repo.db.endpoint_locks.count_documents({"taskId": target["id"]}) != 0:
@@ -309,6 +331,10 @@ async def verify(uri: str | None = None) -> dict[str, object]:
                 "temporaryDatabase": database_name,
                 "mongoUri": uri,
                 "releaseConfirmed": True,
+                "bootstrapClosePath": bootstrap,
+                "configuredPort": target["port"],
+                "actualPort": port,
+                "cleanupTasks": runtime_counts(worker)["cleanupTasks"],
                 "injectedPullCancellationCount": injection_count,
                 "finalTaskStatus": saved.get("status"),
                 "activeRuntimes": len(worker.active),
@@ -337,8 +363,9 @@ def main() -> None:
     """提供可审计 CLI；默认只访问用户授权的回环 Mongo7 容器。"""
     parser = argparse.ArgumentParser(description="验证 SSH release_confirmed 名额恢复")
     parser.add_argument("--mongo-uri", default=Settings().mongo_uri)
+    parser.add_argument("--bootstrap", action="store_true", help="经过真实从机引导关闭包装路径")
     args = parser.parse_args()
-    print(json.dumps(asyncio.run(verify(args.mongo_uri)), ensure_ascii=False, sort_keys=True))
+    print(json.dumps(asyncio.run(verify(args.mongo_uri, bootstrap=args.bootstrap)), ensure_ascii=False, sort_keys=True))
 
 
 if __name__ == "__main__":

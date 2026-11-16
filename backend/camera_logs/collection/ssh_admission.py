@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from ipaddress import ip_address
 from typing import Any
 
@@ -30,8 +31,11 @@ class SshSlotUncertain(RuntimeError):
     """Mongo 提交结果未知，调用方不得建立 socket 或主动重试占位。"""
 
     def __init__(self, address: str, token: str, *, preconnect: bool = False,
-                 admission_epoch: int | None = None, release_confirmed: bool = False) -> None:
-        super().__init__(f"SSH 连接名额占位结果未知 address={address}")
+                 admission_epoch: int | None = None, release_confirmed: bool = False,
+                 retry_close: Callable[[], Awaitable[None]] | None = None,
+                 detail: str | None = None) -> None:
+        message = f"SSH 连接名额占位结果未知 address={address}"
+        super().__init__(f"{message}: {detail}" if detail else message)
         self.address = address
         self.token = token
         # 仅 acquire 在建立 socket 前设置。release 的未知结果绝不能据此推断连接不存在。
@@ -41,6 +45,9 @@ class SshSlotUncertain(RuntimeError):
         # 仅在 SSH 传输 wait_closed 已成功后，由连接适配器标记。此时未知的是 Mongo
         # $pull 的提交结果而非设备连接，可用代次围栏精确补齐；其他未知一律保持隔离。
         self.release_confirmed = release_confirmed
+        # 仅工厂未交接给 Collector 时保留的进程内收尾能力；stop 必须实际调用成功，
+        # 或取得新的关闭收据后才可协调名额，不能把该回调当作释放证明。
+        self.retry_close = retry_close
 
 
 def normalize_ssh_address(value: Any) -> str:
@@ -209,8 +216,19 @@ async def reconcile_confirmed_closed_slot(repo: Any, task: dict[str, Any], uncer
 
 async def _reconcile_uncertain_slot(repo: Any, task: dict[str, Any], uncertainty: SshSlotUncertain) -> bool:
     """用端点代次围栏和精确身份删除已证明不会对应活连接的未知占位。"""
-    endpoint = normalize_ssh_endpoint(task.get("ip"), task.get("port", 22))
-    claim = _owner(task, uncertainty.token, uncertainty.admission_epoch)
+    # 从机工厂会把配置端口22切换至实际服务端口，任务快照不能代替已申请的端点。
+    # 证据中的 address 来自 SshAdmission.endpoint；严格解析并核对IP，禁止跨设备回收。
+    try:
+        address, port = str(ip_address(uncertainty.address)), 22
+    except ValueError:
+        host, separator, port_text = uncertainty.address.rpartition(":")
+        if not separator:
+            raise ValueError("SSH 收尾证据端点格式无效") from None
+        address, port = normalize_ssh_address(host.strip("[]")), int(port_text)
+    endpoint = normalize_ssh_endpoint(address, port)
+    if address != normalize_ssh_address(task.get("ip")) or endpoint != uncertainty.address:
+        raise ValueError("SSH 收尾证据端点与本任务不匹配")
+    claim = _owner(dict(task) | {"port": port}, uncertainty.token, uncertainty.admission_epoch)
     # claimedAt 是调用本地时间，协调时不能重建后要求相等；其余身份和 token 不可省略。
     exact = {key: value for key, value in claim.items() if key != "claimedAt"}
     try:

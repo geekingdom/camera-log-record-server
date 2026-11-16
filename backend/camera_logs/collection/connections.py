@@ -26,6 +26,14 @@ MAX_SSH_CONNECTIONS_PER_ENDPOINT = 5
 _ssh_limiters: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]] = weakref.WeakKeyDictionary()
 
 
+class ConnectionCloseUncertain(RuntimeError):
+    """非 SSH 名额连接的关闭未确认；停止时必须重试同一传输，不能抢先重连。"""
+
+    def __init__(self, retry_close) -> None:
+        super().__init__("连接关闭结果未知")
+        self.retry_close = retry_close
+
+
 class Connection(Protocol):
     async def read(self, size: int = 65536) -> bytes: ...
     async def write(self, data: bytes) -> None: ...
@@ -232,6 +240,29 @@ async def _connect_ssh(task: Mapping[str, Any], host: str, port: int) -> Connect
     except BaseException as error:
         # create_process 失败或取消时，连接已经由本函数取得，必须主动回收。
         if client:
+            retry_lock = asyncio.Lock()
+            retry_finished = False
+
+            async def retry_close() -> None:
+                nonlocal retry_finished
+                async with retry_lock:
+                    if retry_finished:
+                        return
+                    if not await _cleanup_failed_ssh_client(client):
+                        raise SshSlotUncertain(host, "", retry_close=retry_close)
+                    if admission is not None:
+                        try:
+                            await admission.release()
+                        except SshSlotUncertain as release_error:
+                            raise SshSlotUncertain(
+                                release_error.address, release_error.token,
+                                admission_epoch=release_error.admission_epoch,
+                                release_confirmed=True,
+                            ) from release_error
+                    if slot is not None:
+                        slot.release()
+                    retry_finished = True
+
             if isinstance(error, asyncio.CancelledError):
                 # 独立收尾不受原建连取消传播；确认失败不能提前释放任何名额。
                 cleanup = asyncio.create_task(_cleanup_failed_ssh_client(client))
@@ -242,9 +273,8 @@ async def _connect_ssh(task: Mapping[str, Any], host: str, port: int) -> Connect
             else:
                 closed = await _cleanup_failed_ssh_client(client)
             if not closed:
-                if admission is not None:
-                    raise SshSlotUncertain(host, "") from error
-                raise
+                # client 仍在本函数所有权内；不得丢句柄后另开连接或永久耗尽本地 slot。
+                raise SshSlotUncertain(host, "", retry_close=retry_close) from error
             transport_closed = True
         if admission_acquired:
             try:
@@ -310,27 +340,29 @@ def _observed_telnet_client(holder: dict[str, Any]):
     return factory
 
 
-async def _cleanup_failed_telnet_connection(writer: Any | None, error: BaseException) -> None:
+async def _cleanup_failed_telnet_connection(writer: Any | None, error: BaseException) -> bool:
     """尽力收尾建连或登录失败的 Telnet writer，始终保留原始异常。"""
     if writer is None:
-        return
-    async def close_safely() -> None:
+        return True
+    async def close_safely() -> bool:
         try:
             await _close_telnet_writer(writer)
+            return True
         except BaseException:
             # 后台收尾必须自行消费异常，避免二次取消后遗留未读取 Task exception。
             logger.exception("Telnet 建连失败后的连接收尾异常")
+            return False
 
     if not isinstance(error, asyncio.CancelledError):
-        await close_safely()
-        return
+        return await close_safely()
     # 当前调用已取消时，独立收尾不能再次被同一取消信号中断。
     cleanup = asyncio.create_task(close_safely())
     try:
-        await asyncio.shield(cleanup)
+        return await asyncio.shield(cleanup)
     except asyncio.CancelledError:
         # 二次取消立即中止底层传输；后台任务仍会有界结束并自行消费其异常。
         _abort_transport(writer)
+        return False
 
 
 async def _connect_telnet(task: Mapping[str, Any], host: str, port: int) -> Connection:
@@ -351,7 +383,11 @@ async def _connect_telnet(task: Mapping[str, Any], host: str, port: int) -> Conn
             prefix = await _telnet_login(reader, writer, str(username), str(password), task)
         return _TelnetConnection(reader, writer, prefix=prefix, interval=float(task.get("telnetKeepaliveInterval", 30)))
     except BaseException as error:
-        await _cleanup_failed_telnet_connection(writer or observed.get("writer"), error)
+        failed_writer = writer or observed.get("writer")
+        if not await _cleanup_failed_telnet_connection(failed_writer, error):
+            async def retry_close() -> None:
+                await _close_telnet_writer(failed_writer)
+            raise ConnectionCloseUncertain(retry_close) from error
         raise
 
 

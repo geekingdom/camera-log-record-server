@@ -333,7 +333,20 @@ async def connect_slave(worker, config, direct_connect):
 
 async def close_bootstrap(shell, config):
     """工厂返回前的连接关闭不明也必须阻塞运行，不能以Collector尚无连接伪造释放证据。"""
+    async def retry_close():
+        # 重试同一 ShellBootstrap，不能另建连接或用新 token 覆盖旧运行的占位身份。
+        await close_bootstrap(shell, config)
+
     try:
         await shell.close()
+    except SshSlotUncertain as error:
+        if error.preconnect or error.release_confirmed:
+            # 连接适配器已携带真实 token、准入代次及关闭收据；重建为占位异常会使运行时
+            # 无法精确协调本运行的占位，或把已确认关闭错误降级为永久隔离。
+            raise
+        raise SshSlotUncertain(
+            error.address, error.token, admission_epoch=error.admission_epoch,
+            retry_close=retry_close,
+        ) from error
     except BaseException as error:
-        raise SshSlotUncertain(config["ip"], "bootstrap-close") from error
+        raise SshSlotUncertain(config["ip"], "bootstrap-close", retry_close=retry_close) from error

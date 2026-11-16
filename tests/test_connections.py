@@ -15,6 +15,7 @@ from camera_logs.collection.connections import (
     _SshConnection,
     _TelnetConnection,
 )
+from camera_logs.collection.ssh_admission import SshSlotUncertain
 
 
 class Writer:
@@ -159,8 +160,9 @@ def test_telnet_login_failure_preserves_original_error_after_forced_cleanup(monk
     monkeypatch.setattr(connections, "CLOSE_TIMEOUT_SECONDS", .01)
     monkeypatch.setattr(connections, "_telnet_login", fail_login)
     monkeypatch.setitem(sys.modules, "telnetlib3", SimpleNamespace(open_connection=open_connection))
-    with pytest.raises(RuntimeError, match="login rejected"):
+    with pytest.raises(connections.ConnectionCloseUncertain) as raised:
         asyncio.run(_connect_telnet({"username": "u", "password": "p"}, "host", 23))
+    assert isinstance(raised.value.__cause__, RuntimeError)
     assert writer.closed and writer.aborted
 
 
@@ -205,8 +207,9 @@ def test_ssh_shell_setup_failure_aborts_when_client_close_fails(monkeypatch, tmp
     monkeypatch.setitem(sys.modules, "asyncssh", SimpleNamespace(connect=connect))
     known_hosts = tmp_path / "known_hosts"
     known_hosts.write_text("host ssh-ed25519 AAAA")
-    with pytest.raises(RuntimeError, match="shell unavailable"):
+    with pytest.raises(SshSlotUncertain) as raised:
         asyncio.run(_connect_ssh({"username": "u", "password": "p", "knownHosts": known_hosts}, "host", 22))
+    assert isinstance(raised.value.__cause__, RuntimeError)
     assert client.aborted
 
 

@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 from pymongo.errors import ConnectionFailure, DuplicateKeyError, ExecutionTimeout, PyMongoError
 
 from camera_logs.collection.collector import Collector, CommandChannelBlocked
+from camera_logs.collection.connections import ConnectionCloseUncertain
 from camera_logs.collection.coredump_lease import (
     guard_coredump_monitor,
     record_coredump_status,
@@ -55,6 +56,7 @@ class SessionRuntime:
     def __init__(self, repo, task, connection_factory):
         self.repo, self.task, self.factory = repo, dict(task), connection_factory
         self.collector = None
+        self.close_uncertain = None
         self.stopping = False
         self.retired = False
         self.frames = deque()
@@ -504,7 +506,13 @@ class SessionRuntime:
                 self.connection_uncertain = SshSlotUncertain(
                     exc.address, exc.token, preconnect=exc.preconnect,
                     admission_epoch=exc.admission_epoch, release_confirmed=exc.release_confirmed,
+                    retry_close=exc.retry_close,
                 )
+                self.error = str(exc)
+                break
+            except ConnectionCloseUncertain as exc:
+                # Telnet 等非名额传输也必须保留原句柄，停止前禁止建立第二条未知连接。
+                self.close_uncertain = ConnectionCloseUncertain(exc.retry_close)
                 self.error = str(exc)
                 break
             except SshCapacityError as exc:
@@ -593,10 +601,46 @@ class SessionRuntime:
             await asyncio.gather(self.background, return_exceptions=True)
         if failure:
             raise failure
+        if getattr(self, "close_uncertain", None) is not None:
+            uncertainty = self.close_uncertain
+            try:
+                await uncertainty.retry_close()
+            except ConnectionCloseUncertain as error:
+                self.close_uncertain = error
+                raise
+            except BaseException as error:
+                raise ConnectionCloseUncertain(uncertainty.retry_close) from error
+            else:
+                self.close_uncertain = None
+                if self.error == str(uncertainty):
+                    self.error = None
         if getattr(self, "connection_uncertain", None):
             # acquire 阶段尚未返回 socket；只按同一 token 和运行身份精确协调占位。
             # 非预建连异常不能据此推断物理连接不存在，仍由关闭/隔离证明路径处理。
             uncertainty = self.connection_uncertain
+            if uncertainty.retry_close is not None:
+                try:
+                    await uncertainty.retry_close()
+                except SshSlotUncertain as error:
+                    # 本次重试可能取得 wait_closed 证明；保留新收据而非沿用第一次未知结果。
+                    uncertainty = self.connection_uncertain = SshSlotUncertain(
+                        error.address, error.token, preconnect=error.preconnect,
+                        admission_epoch=error.admission_epoch,
+                        release_confirmed=error.release_confirmed,
+                        retry_close=error.retry_close or uncertainty.retry_close,
+                    )
+                except BaseException as error:
+                    # 取消和二次关闭异常都不能丢弃同一连接的后续重试机会，更不能释放名额。
+                    raise SshSlotUncertain(
+                        uncertainty.address, uncertainty.token, preconnect=uncertainty.preconnect,
+                        admission_epoch=uncertainty.admission_epoch, retry_close=uncertainty.retry_close,
+                    ) from error
+                else:
+                    # 同一连接的 close 已完整返回，底层适配器已完成传输及名额收尾。
+                    self.connection_uncertain = None
+                    if self.error == str(uncertainty):
+                        self.error = None
+                    return
             from camera_logs.collection.ssh_admission import (
                 reconcile_confirmed_closed_slot,
                 reconcile_preconnect_uncertain_slot,
