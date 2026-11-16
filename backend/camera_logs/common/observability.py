@@ -29,6 +29,10 @@ from starlette.requests import Request
 
 from camera_logs.common.database import now
 from camera_logs.common.request_context import request_context
+from camera_logs.common.request_persistence_diagnostics import (
+    RequestPersistenceDiagnostic,
+    RequestPersistenceDiagnostics,
+)
 from camera_logs.common.request_targets import request_target
 from camera_logs.common.response_validation import response_validation_details
 from camera_logs.common.websocket_logging import track_websocket
@@ -566,6 +570,7 @@ def log_request(
     request_event_error: BaseException | None = None,
     response_duration_ms: float | None = None,
     event_persist_duration_ms: float | None = None,
+    request_persistence_diagnostic: RequestPersistenceDiagnostic | None = None,
 ) -> None:
     """写入不含 query、header、body 的访问日志；异常仅保留安全说明与结构化定位帧。"""
     logger = logger or logging.getLogger("camera_logs.access")
@@ -591,6 +596,11 @@ def log_request(
         context["requestEventErrorFrames"] = _error_frames(request_event_error)
     if event_persist_duration_ms is not None:
         context["requestEventPersistDurationMs"] = event_persist_duration_ms
+    if request_persistence_diagnostic is not None:
+        context["requestEventPersistenceDiagnostic"] = request_persistence_diagnostic.kind
+        context["requestEventPersistenceFailureCount"] = request_persistence_diagnostic.failure_count
+        if request_persistence_diagnostic.suppressed_count:
+            context["requestEventPersistenceSuppressedCount"] = request_persistence_diagnostic.suppressed_count
     if error is not None:
         context["error"] = {
             "type": type(error).__name__, "message": error_reason or "请求处理异常",
@@ -599,7 +609,15 @@ def log_request(
         }
         logger.error("request failed", extra={"context": context})
     elif request_event_error is not None:
-        logger.warning("request completed with event persistence failure", extra={"context": context})
+        if request_persistence_diagnostic is None or request_persistence_diagnostic.kind == "first_failure":
+            logger.warning("request completed with event persistence failure", extra={"context": context})
+        elif request_persistence_diagnostic.kind == "continued_failure":
+            logger.warning("request event persistence failure continues", extra={"context": context})
+        else:
+            # 请求事件本身未能入库，仍保留 INFO 访问记录与 requestId；只聚合重复告警。
+            logger.info("request completed", extra={"context": context})
+    elif request_persistence_diagnostic is not None and request_persistence_diagnostic.kind == "recovered":
+        logger.info("request event persistence recovered", extra={"context": context})
     elif response_complete:
         logger.info("request completed", extra={"context": context})
     else:
@@ -611,6 +629,7 @@ class RequestLoggingMiddleware:
 
     def __init__(self, app: Any):
         self.app = app
+        self._persistence_diagnostics = RequestPersistenceDiagnostics()
 
     async def _persist_request_event(self, repo: Any, document: dict[str, Any]) -> None:
         """在很短的独立等待窗口内写入排障事件，故障不得改变原请求结果。"""
@@ -657,6 +676,7 @@ class RequestLoggingMiddleware:
             response_duration_ms = round((time.perf_counter() - started_at) * 1000, 3)
             event_persisted, event_error = None, None
             event_persist_duration_ms = None
+            persistence_diagnostic = None
             event_started = None
             repo = None
             path = request.url.path
@@ -704,11 +724,17 @@ class RequestLoggingMiddleware:
                     event_persisted = True
                 elif event_error is not None:
                     event_persisted = False
+                route = getattr(scope.get("route"), "path", None) or path
+                if event_error is not None:
+                    persistence_diagnostic = self._persistence_diagnostics.record_failure(route, event_error)
+                elif event_persisted:
+                    persistence_diagnostic = self._persistence_diagnostics.record_success(route)
                 log_request(request, status=final_status, started_at=started_at, error=failure,
                             response_complete=complete, response_bytes=sent_bytes, error_reason=reason,
                             request_event_persisted=event_persisted, request_event_error=event_error,
                             response_duration_ms=response_duration_ms,
-                            event_persist_duration_ms=event_persist_duration_ms)
+                            event_persist_duration_ms=event_persist_duration_ms,
+                            request_persistence_diagnostic=persistence_diagnostic)
                 request_context.reset(context_token)
 
 

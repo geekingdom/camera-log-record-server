@@ -9,6 +9,7 @@ import pytest
 from camera_logs.common import observability
 from camera_logs.common.config import Settings
 from camera_logs.common.request_context import current_request_context
+from camera_logs.common.request_persistence_diagnostics import RequestPersistenceDiagnostics
 from camera_logs.main import create_app
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
@@ -160,6 +161,62 @@ async def test_request_event_persistence_failure_does_not_mask_business_failure(
     assert final.context["requestId"] == request_scope["state"]["request_id"]
     assert final.context["route"] == "/api/v1/write" and final.context["method"] == "GET"
     assert private_error not in observability.JsonLineFormatter().format(final)
+
+
+async def test_request_event_persistence_failures_are_suppressed_summarized_and_recovered():
+    """每个请求仍尝试写入，重复超时仅收敛运行日志并在成功后记录恢复计数。"""
+    clock = [0.0]
+    insert = AsyncMock(side_effect=[TimeoutError(), TimeoutError(), TimeoutError(), None])
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    access_logger = logging.getLogger("camera_logs.access")
+    capture = Capture()
+    previous_level = access_logger.level
+    access_logger.setLevel(logging.INFO)
+    access_logger.addHandler(capture)
+    event_store = SimpleNamespace(insert_one=insert)
+    request_scope = scope() | {"path": "/api/v1/tasks", "raw_path": b"/api/v1/tasks",
+        "app": SimpleNamespace(state=SimpleNamespace(repo=SimpleNamespace(db=SimpleNamespace(request_events=event_store))))}
+    middleware = observability.RequestLoggingMiddleware(_successful_response_app)
+    middleware._persistence_diagnostics = RequestPersistenceDiagnostics(
+        summary_seconds=60, monotonic=lambda: clock[0])
+    try:
+        await middleware(request_scope, None, _discard_send)
+        clock[0] = 1
+        await middleware(request_scope, None, _discard_send)
+        clock[0] = 61
+        await middleware(request_scope, None, _discard_send)
+        clock[0] = 122
+        await middleware(request_scope, None, _discard_send)
+    finally:
+        access_logger.removeHandler(capture)
+        access_logger.setLevel(previous_level)
+
+    assert insert.await_count == 4
+    assert len(records) == 4  # 失败事件也必须保留逐请求访问日志，不能与入库事件一起丢失。
+    warnings = [record for record in records if record.levelno == logging.WARNING]
+    assert [record.getMessage() for record in warnings] == [
+        "request completed with event persistence failure", "request event persistence failure continues",
+    ]
+    assert warnings[1].context["requestEventPersistenceFailureCount"] == 3
+    assert warnings[1].context["requestEventPersistenceSuppressedCount"] == 2
+    recovered = next(record for record in records if record.getMessage() == "request event persistence recovered")
+    assert recovered.context["status"] == 200
+    assert recovered.context["requestEventPersisted"] is True
+    assert recovered.context["requestEventPersistenceFailureCount"] == 3
+
+
+async def _successful_response_app(request_scope, receive, send):
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
+async def _discard_send(message):
+    return None
 
 
 def test_rejected_requests_keep_http_status_and_request_id(monkeypatch):
