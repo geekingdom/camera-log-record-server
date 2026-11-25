@@ -43,8 +43,8 @@ async def test_initialize_does_not_change_existing_task_state(tmp_path):
     assert task["error"] == "采集端点已被活动任务占用"
 
 
-async def test_initialize_replaces_legacy_template_name_index_with_owner_name_index(tmp_path):
-    """模板索引迁移不删除文档，允许不同创建者同名并拒绝同创建者重复名称。"""
+async def test_initialize_replaces_legacy_template_name_indexes_with_active_owner_name_index(tmp_path):
+    """模板索引迁移保留历史软删除项，仅约束同一创建者的活动名称。"""
     database = AsyncMongoMockClient().db
     await database.templates.create_index("name", unique=True)
     await database.templates.insert_one({"id": "legacy-template", "name": "同名", "createdBy": "owner-a"})
@@ -54,10 +54,30 @@ async def test_initialize_replaces_legacy_template_name_index_with_owner_name_in
 
     indexes = await database.templates.index_information()
     assert "name_1" not in indexes
-    assert indexes["createdBy_1_name_1"]["unique"] is True
+    active_index = indexes["templates_active_owner_name_v1"]
+    assert active_index["key"] == [("createdBy", 1), ("name", 1)]
+    assert active_index["unique"] is True
+    assert active_index["partialFilterExpression"] == {"deletedAt": None}
     await database.templates.insert_one({"id": "other-owner-template", "name": "同名", "createdBy": "owner-b"})
     with pytest.raises(DuplicateKeyError):
         await database.templates.insert_one({"id": "duplicate-owner-template", "name": "同名", "createdBy": "owner-a"})
+    await database.templates.update_one({"id": "legacy-template"}, {"$set": {"deletedAt": "deleted"}})
+    await database.templates.insert_one({"id": "recreated-template", "name": "同名", "createdBy": "owner-a"})
+
+
+async def test_initialize_replaces_legacy_owner_name_index_after_creating_active_index(tmp_path):
+    """旧无条件 owner/name 索引迁移后，软删除历史不阻止同名重建。"""
+    database = AsyncMongoMockClient().db
+    await database.templates.create_index([("createdBy", 1), ("name", 1)], unique=True)
+    await database.templates.insert_one({"id": "deleted-template", "name": "重建", "createdBy": "owner-a", "deletedAt": "deleted"})
+    repo = Repository(database, Settings(encryption_key=Fernet.generate_key().decode(), log_root=tmp_path))
+
+    await repo.initialize()
+
+    indexes = await database.templates.index_information()
+    assert "createdBy_1_name_1" not in indexes
+    assert indexes["templates_active_owner_name_v1"]["partialFilterExpression"] == {"deletedAt": None}
+    await database.templates.insert_one({"id": "recreated-template", "name": "重建", "createdBy": "owner-a"})
 
 
 async def test_initialize_creates_due_network_health_index(tmp_path):

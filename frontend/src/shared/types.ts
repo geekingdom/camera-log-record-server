@@ -224,6 +224,17 @@ export interface Template {
   createdAt?: string;
   deletedAt?: string | null;
 }
+/** 平台唯一默认模板快照；version 用于管理员切换时的乐观并发控制。 */
+export interface DefaultTemplateSnapshot {
+  template: Template | null;
+  version: number;
+}
+/** 设置或取消平台默认模板的条件更新请求。 */
+export interface DefaultTemplateUpdate {
+  templateId: string | null;
+  version: number;
+  templateVersion: number | null;
+}
 export interface Node {
   assessedAt?: string;
   id: string;

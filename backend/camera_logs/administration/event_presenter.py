@@ -18,6 +18,8 @@ ACTION_SUMMARIES = {
     "delete_resource": "删除设备资源", "create_template": "创建命令模板",
     "system_resource_expired_delete": "系统按资源到期策略自动删除设备资源",
     "edit_template": "修改命令模板", "delete_template": "删除命令模板",
+    "set_default_template": "设置平台默认命令模板",
+    "clear_default_template": "取消平台默认命令模板",
     "create_common_command": "创建常用命令", "update_common_command": "修改常用命令",
     "delete_common_command": "删除常用命令", "batch_enable_common_commands": "批量启用常用命令",
     "batch_disable_common_commands": "批量禁用常用命令", "batch_delete_common_commands": "批量删除常用命令",

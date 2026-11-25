@@ -212,6 +212,12 @@ def _mapping() -> dict[str, dict[str, Any]]:
     add("POST", ("/api/v1/admin/common-commands/batch",), json(obj("批量命令操作结果。", {"action": field("string", "ENABLE、DISABLE 或 DELETE。"), "affected": field("integer", "原子影响记录数。")}, ("action", "affected")), MUTATE + [(503, "事务结果未知，请以相同幂等键重试。")]))
     add("GET", ("/api/v1/command-templates",), json(page(TEMPLATE)))
     add("POST", ("/api/v1/command-templates",), json(TEMPLATE, MUTATE))
+    default_template = obj("全平台新建任务表单默认命令模板。", {
+        "template": {**TEMPLATE, "description": "当前默认模板完整快照；未设置、已取消或已删除时为 null。", "nullable": True},
+        "version": field("integer", "默认模板指针的乐观锁版本；首次未设置时为 0，PUT 必须原样提交。", minimum=0),
+    }, ("template", "version"))
+    add("GET", ("/api/v1/command-templates/default",), json(default_template))
+    add("PUT", ("/api/v1/command-templates/default",), json(default_template, MUTATE))
     add("GET", ("/api/v1/command-templates/{identifier}",), json(TEMPLATE, NOT_FOUND))
     add(
         "PATCH", ("/api/v1/command-templates/{identifier}",), json(TEMPLATE, MUTATE + [(404, "模板不存在。")])

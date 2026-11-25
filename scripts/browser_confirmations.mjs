@@ -42,6 +42,8 @@ async function json(route, body, status = 200) {
 }
 function page(items, pageSize = 100) { return { items, total: items.length, page: 1, pageSize }; }
 await context.route("**/api/v1/**", async route => {
+  if (route.request().method() === "GET" && new URL(route.request().url()).pathname === "/api/v1/command-templates/default")
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ template: null, version: 0 }) });
     if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request();
   const method = request.method();

@@ -30,6 +30,8 @@ async function json(route, body, status = 200) {
   await route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
 }
 await context.route("**/api/v1/**", async route => {
+  if (route.request().method() === "GET" && new URL(route.request().url()).pathname === "/api/v1/command-templates/default")
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ template: null, version: 0 }) });
     if (new URL(route.request().url()).pathname === "/api/v1/announcements/latest") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ item: null }) });
   const request = route.request(); const url = new URL(request.url()); const path = url.pathname; const method = request.method();
   const payload = request.postDataJSON?.() ?? {};

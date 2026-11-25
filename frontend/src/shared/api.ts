@@ -18,6 +18,8 @@ import type {
   ResourceAuthentication,
   AuthenticationRecord,
   AuthenticationRecordResult,
+  DefaultTemplateSnapshot,
+  DefaultTemplateUpdate,
   DashboardSnapshot,
   CursorPage,
   ResourceAuthType,
@@ -378,6 +380,36 @@ export const api = {
     request<CommandExecutionPage>(`/tasks/${id}/command-executions${query(page, 50, filters)}`),
   templates: (page?: number, pageSize?: number, filters: Record<string, string | undefined> = {}) =>
     request<Page<Template>>(`/command-templates${query(page, pageSize, filters)}`),
+  /** 默认模板不受当前分页影响，创建任务和模板管理均读取同一服务端快照。 */
+  defaultTemplate: async () => {
+    const controller = new AbortController();
+    const timeout = globalThis.setTimeout(() => controller.abort(), 10_000);
+    try {
+      return await request<DefaultTemplateSnapshot>("/command-templates/default", { signal: controller.signal });
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error("读取平台默认模板超时，请重试");
+      throw error;
+    } finally {
+      globalThis.clearTimeout(timeout);
+    }
+  },
+  updateDefaultTemplate: async (body: DefaultTemplateUpdate) => {
+    const controller = new AbortController();
+    const timeout = globalThis.setTimeout(() => controller.abort(), 10_000);
+    try {
+      return await request<DefaultTemplateSnapshot>("/command-templates/default", {
+        method: "PUT",
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      // 服务端可能已完成 CAS 写入但响应丢失；调用方必须刷新当前快照，不能将其当作确定失败。
+      if (controller.signal.aborted) throw new Error("更新平台默认模板超时，结果未确认，正在刷新当前状态。");
+      throw error;
+    } finally {
+      globalThis.clearTimeout(timeout);
+    }
+  },
   template: (id: string) => request<Template>(`/command-templates/${id}`),
   createTemplate: (template: Omit<Template, "id" | "version">) =>
     request<Template>("/command-templates", {

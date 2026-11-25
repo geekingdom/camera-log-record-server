@@ -220,6 +220,21 @@ class TemplatePatch(TemplateCreate):
     version: int = Field(ge=1, description='当前配置版本号，用于乐观锁并发修改校验。')
 
 
+class DefaultTemplateUpdate(Model):
+    """管理员以平台默认指针的版本号切换或取消新建任务表单的命令模板。"""
+
+    templateId: str | None = Field(default=None, min_length=1, max_length=64, description='要作为全平台新建任务表单默认值的命令模板标识；null 表示取消默认模板。')
+    version: int = Field(ge=0, description='当前平台默认模板指针版本；首次设置时传 0，后续更新必须使用 GET 返回的版本。')
+    templateVersion: int | None = Field(default=None, ge=1, description='选择模板时必须提交其当前版本，用于拒绝选择期间被编辑或删除的旧快照；取消默认时必须为 null。')
+
+    @model_validator(mode="after")
+    def template_version_matches_selection(self):
+        """选择和取消的版本字段必须成对出现，避免客户端误以旧模板已生效。"""
+        if (self.templateId is None) != (self.templateVersion is None):
+            raise ValueError("选择默认模板时必须同时提供 templateId 和 templateVersion；取消时两者均为 null")
+        return self
+
+
 class DownloadCreate(Model):
     """请求为指定任务和小时分片或上海时间范围创建可下载日志会话。"""
     taskId: str = Field(description='目标日志采集任务的稳定唯一标识。')

@@ -105,6 +105,43 @@ def test_template_soft_delete_is_hidden_by_default_and_owner_can_filter_history(
     assert all(item["id"] != first["id"] for item in client.get("/api/v1/command-templates", headers=other_headers).json()["items"])
 
 
+def test_template_name_can_be_reused_after_soft_delete_but_active_duplicate_is_explicit(client):
+    """同一创建者可保留软删除历史并重建同名模板，活动名称仍返回明确冲突。"""
+    _owner, headers = user_token(client, "template-reuse-owner", ["templates:write"])
+    first = client.post(
+        "/api/v1/command-templates",
+        headers=headers | {"Idempotency-Key": "template-reuse-first"},
+        json={"name": "可重建模板"},
+    )
+    assert first.status_code == 201, first.text
+    assert client.delete(
+        f"/api/v1/command-templates/{first.json()['id']}?version={first.json()['version']}", headers=headers,
+    ).status_code == 204
+
+    recreated = client.post(
+        "/api/v1/command-templates",
+        headers=headers | {"Idempotency-Key": "template-reuse-second"},
+        json={"name": "可重建模板"},
+    )
+    assert recreated.status_code == 201, recreated.text
+    assert recreated.json()["id"] != first.json()["id"]
+    duplicate = client.post(
+        "/api/v1/command-templates",
+        headers=headers | {"Idempotency-Key": "template-reuse-duplicate"},
+        json={"name": "可重建模板"},
+    )
+    assert duplicate.status_code == 409
+    assert duplicate.json()["error"]["message"] == "当前用户已存在同名未删除模板"
+
+    reused_key = client.post(
+        "/api/v1/command-templates",
+        headers=headers | {"Idempotency-Key": "template-reuse-second"},
+        json={"name": "不同请求"},
+    )
+    assert reused_key.status_code == 409
+    assert reused_key.json()["error"]["message"] == "幂等键已用于不同请求"
+
+
 def test_template_public_sharing_requires_admin_and_targets_enabled_users(client):
     """公开共享只能由管理员设置，定向共享拒绝不存在、禁用和已删除用户。"""
     _owner, owner_headers = user_token(client, "template-owner", ["templates:write"])
@@ -141,3 +178,154 @@ def test_legacy_template_reads_include_unshared_defaults(client):
     assert detail.status_code == 200, detail.text
     assert detail.json()["sharedWith"] == []
     assert detail.json()["sharedWithAll"] is False
+
+
+def test_platform_default_template_is_public_versioned_and_never_overwrites_task_input(client):
+    """默认模板仅供创建表单读取；任务 API 始终保存调用者提交的两类命令。"""
+    template = client.post(
+        "/api/v1/command-templates",
+        headers={"Idempotency-Key": "default-template"},
+        json={
+            "name": "平台默认巡检",
+            "initialCommands": [{"command": "show default"}],
+            "scheduledCommands": [{"command": "uptime default", "totalExecutions": 2, "intervalSeconds": 5}],
+        },
+    )
+    assert template.status_code == 201, template.text
+    template = template.json()
+    empty = client.get("/api/v1/command-templates/default")
+    assert empty.status_code == 200 and empty.json() == {"template": None, "version": 0}
+
+    selected = client.put(
+        "/api/v1/command-templates/default",
+        json={
+            "templateId": template["id"],
+            "templateVersion": template["version"],
+            "version": 0,
+        },
+    )
+    assert selected.status_code == 200, selected.text
+    selected = selected.json()
+    assert selected["version"] == 1 and selected["template"]["sharedWithAll"] is True
+    assert selected["template"]["version"] == template["version"] + 1
+    assert (
+        client.portal.call(
+            client.app.state.repo.db.audit.count_documents,
+            {"action": "set_default_template", "targetId": template["id"]},
+        )
+        == 1
+    )
+    assert (
+        client.put(
+            "/api/v1/command-templates/default",
+            json={
+                "templateId": template["id"],
+                "templateVersion": selected["template"]["version"],
+                "version": 0,
+            },
+        ).status_code
+        == 409
+    )
+
+    _creator, creator_headers = user_token(client, "default-task-creator", ["tasks:create"])
+    assert client.get("/api/v1/command-templates/default", headers=creator_headers).json() == selected
+    assert (
+        client.put(
+            "/api/v1/command-templates/default",
+            headers=creator_headers,
+            json={
+                "templateId": template["id"],
+                "templateVersion": selected["template"]["version"],
+                "version": 1,
+            },
+        ).status_code
+        == 403
+    )
+    assert (
+        client.put(
+            "/api/v1/command-templates/default",
+            json={
+                "templateId": template["id"],
+                "templateVersion": selected["template"]["version"],
+            },
+        ).status_code
+        == 422
+    )
+
+    seed_resource(client)
+    for suffix, initial, scheduled, source in (
+        ("empty", [], [], None),
+        (
+            "custom",
+            [{"command": "show custom"}],
+            [{"command": "uptime custom", "totalExecutions": 3, "intervalSeconds": 7}],
+            None,
+        ),
+        (
+            "source",
+            [{"command": "show source custom"}],
+            [{"command": "uptime source custom", "totalExecutions": 4, "intervalSeconds": 9}],
+            template["id"],
+        ),
+    ):
+        body = {
+            "name": "默认模板任务" + suffix,
+            "protocol": "SSH",
+            "ip": "192.0.2.88",
+            "port": 22,
+            "username": "root",
+            "password": "device-password",
+            "resourceId": "template-sharing-device",
+            "initialCommands": initial,
+            "scheduledCommands": scheduled,
+        }
+        if source:
+            body |= {"sourceTemplateId": source, "sourceTemplateVersion": selected["template"]["version"]}
+        response = client.post(
+            "/api/v1/tasks",
+            headers=creator_headers | {"Idempotency-Key": "default-task-" + suffix},
+            json=body,
+        )
+        assert response.status_code == 201, response.text
+        assert [item["command"] for item in response.json()["initialCommands"]] == [
+            item["command"] for item in initial
+        ]
+        assert [item["command"] for item in response.json()["scheduledCommands"]] == [
+            item["command"] for item in scheduled
+        ]
+
+    assert (
+        client.patch(
+            f"/api/v1/command-templates/{template['id']}",
+            headers=creator_headers,
+            json={
+                "version": selected["template"]["version"],
+                "name": "越权修改",
+                "sharedWithAll": True,
+            },
+        ).status_code
+        == 403
+    )
+    assert (
+        client.delete(
+            f"/api/v1/command-templates/{template['id']}?version={selected['template']['version']}",
+            headers=creator_headers,
+        ).status_code
+        == 403
+    )
+    cleared = client.put(
+        "/api/v1/command-templates/default",
+        json={
+            "templateId": None,
+            "templateVersion": None,
+            "version": selected["version"],
+        },
+    )
+    assert cleared.status_code == 200 and cleared.json() == {"template": None, "version": 2}
+    assert (
+        client.portal.call(
+            client.app.state.repo.db.audit.count_documents,
+            {"action": "clear_default_template", "targetId": "command-template-default"},
+        )
+        == 1
+    )

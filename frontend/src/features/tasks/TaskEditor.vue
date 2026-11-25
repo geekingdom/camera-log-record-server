@@ -29,6 +29,7 @@ const blank = (): Task => ({
   username: "",
   password: "",
   useResourceCredentials: true,
+  // 未配置平台默认模板时，新建任务从空命令配置开始。
   initialCommands: [],
   scheduledCommands: [],
   resourceId: "",
@@ -49,6 +50,8 @@ const autoStart = ref(false),
   savingTemplate = ref(false),
   saving = ref(false),
   loading = ref(false);
+const defaultTemplateLoading = ref(false);
+const defaultTemplateError = ref("");
 const resources = ref<Resource[]>([]), resourceLoading = ref(false),
   resourceQuery = ref(""), resourcePage = ref(1), resourceTotal = ref(0);
 const serialServerMode = ref<"custom" | "resource">("custom");
@@ -66,6 +69,7 @@ const resourceLocked = computed(() => Boolean(props.task?.resourceId || (!props.
 const networkResourceUnavailable = computed(() => linkedResource.value?.kind === "HIKVISION_NETWORK" &&
   linkedResource.value.healthStatus !== "ONLINE");
 let generation = 0;
+let commandRevision = 0;
 let templateGeneration = 0;
 let resourceGeneration = 0;
 let credentialGeneration = 0;
@@ -74,6 +78,54 @@ let resourceAbort: AbortController | undefined;
 const resourceKind = ref<ResourceKind>();
 const credentialLoading = ref(false);
 const usingSavedResourceCredentials = computed(() => !serial.value && form.value.useResourceCredentials !== false && Boolean(linkedResource.value));
+// 新建任务仅在打开时采用默认模板快照；generation 防止迟到响应覆盖重开后的草稿或既有任务。
+function copyDefaultTemplate(target: Task, template: Template | null) {
+  target.initialCommands = structuredClone(template?.initialCommands ?? []);
+  target.scheduledCommands = structuredClone(template?.scheduledCommands ?? []);
+  target.sourceTemplateId = template?.id ?? null;
+  target.sourceTemplateVersion = template?.version ?? null;
+}
+async function applyDefaultTemplate(current: number, revision: number) {
+  if (props.task) return;
+  defaultTemplateLoading.value = true;
+  defaultTemplateError.value = "";
+  try {
+    const snapshot = await api.defaultTemplate();
+    if (current !== generation || !open.value || props.task) return;
+    // 新草稿已先挂载；默认回包只能补入未被用户触碰的命令字段，绝不能重设连接信息。
+    if (commandRevision !== revision) return;
+    copyDefaultTemplate(form.value, snapshot.template);
+  } catch (error) {
+    if (current !== generation || !open.value || props.task) return;
+    defaultTemplateError.value = "读取平台默认模板失败，请重试。";
+    ElMessage.error(error instanceof Error ? error.message : defaultTemplateError.value);
+  } finally {
+    if (current === generation) defaultTemplateLoading.value = false;
+  }
+}
+async function retryDefaultTemplate() {
+  if (props.task || defaultTemplateLoading.value) return;
+  const current = generation;
+  const revision = commandRevision;
+  defaultTemplateLoading.value = true;
+  defaultTemplateError.value = "";
+  try {
+    const snapshot = await api.defaultTemplate();
+    if (current !== generation || !open.value || props.task) return;
+    // 用户触发重试后仍可能编辑并再次清空命令；revision 保留该操作事实，不能据空数组覆盖。
+    if (commandRevision !== revision) {
+      defaultTemplateError.value = "命令配置已修改，未覆盖；关闭后重新打开可再次加载默认模板。";
+      return;
+    }
+    copyDefaultTemplate(form.value, snapshot.template);
+  } catch (error) {
+    if (current !== generation || !open.value || props.task) return;
+    defaultTemplateError.value = "读取平台默认模板失败，请重试。";
+    ElMessage.error(error instanceof Error ? error.message : defaultTemplateError.value);
+  } finally {
+    if (current === generation) defaultTemplateLoading.value = false;
+  }
+}
 // 模板选择器独立分页；序号保证抽屉关闭、重开或翻页时旧响应不会覆盖当前页。
 async function loadTemplatePage(page: number) {
   if (!permissions.can("templates:read")) return;
@@ -197,6 +249,8 @@ watch(
     ++credentialGeneration;
     if (!visible) {
       templateLoading.value = false;
+      defaultTemplateLoading.value = false;
+      defaultTemplateError.value = "";
       savingTemplate.value = false;
       ++resourceGeneration;
       resourceAbort?.abort();
@@ -218,6 +272,7 @@ watch(
     templateItems.value = [];
     templatePage.value = 1;
     templateTotal.value = 0;
+    defaultTemplateError.value = "";
     void loadTemplatePage(1);
     resourceKind.value = task?.protocol === "TELNET_SERIAL" || props.initialResource?.kind === "SERIAL_SERVER" ? undefined : "HIKVISION_NETWORK";
     void loadResources(1, "");
@@ -236,9 +291,11 @@ watch(
       loaded.sshTarget = normalizeSshTarget(loaded.protocol, loaded.sshTarget);
       form.value = structuredClone(loaded);
       original.value = structuredClone(loaded);
+      const defaultPromise = task ? Promise.resolve() : applyDefaultTemplate(current, commandRevision);
       // 已关联资源可能不在首屏或搜索结果中；按标识回填，不把整目录下载到浏览器。
       const selectedIds = [...new Set([loaded.resourceId, loaded.serialServerResourceId].filter((id): id is string => Boolean(id)))];
       const selected = await Promise.all(selectedIds.map(id => resources.value.find(item => item.id === id) ?? api.resource(id)));
+      await defaultPromise;
       if (current !== generation || !open.value) return;
       resources.value = [...selected, ...resources.value.filter(item => !selectedIds.includes(item.id))];
     } catch (error) {
@@ -258,6 +315,12 @@ watch(
     if (protocol !== "TELNET_SERIAL") clearPassword.value = false;
     form.value.sshTarget = normalizeSshTarget(protocol, form.value.sshTarget);
   },
+);
+// 重试默认模板只能覆盖未被用户触碰的命令区域，不能按“当前是否为空”猜测用户意图。
+watch(
+  () => [form.value.initialCommands, form.value.scheduledCommands],
+  () => { commandRevision += 1; },
+  { deep: true, flush: "sync" },
 );
 watch([linkedResource, serial], ([resource]) => {
   if (resource?.kind === "SERIAL_SERVER") {
@@ -349,6 +412,10 @@ async function quickSaveTemplate() {
 // 仅提交与初始快照不同的字段，保留编辑密码为空时“不覆盖原密码”的后端语义。
 async function save() {
   if (!canSave.value) return;
+  if (!props.task && (defaultTemplateLoading.value || defaultTemplateError.value)) {
+    ElMessage.warning(defaultTemplateLoading.value ? "正在读取平台默认模板，请稍后保存。" : "平台默认模板读取失败，请重试后再保存。");
+    return;
+  }
   if (autoStart.value && !permissions.can("tasks:control")) return;
   const current = generation;
   if (
@@ -532,6 +599,11 @@ async function save() {
                 />
               </template></el-select>
             </div>
+            <el-alert v-if="!props.task && defaultTemplateError" type="error" :closable="false" class="default-template-error">
+              <template #title>{{ defaultTemplateError }}</template>
+              <template #default><el-button text type="primary" :loading="defaultTemplateLoading" @click="retryDefaultTemplate">重试加载默认模板</el-button></template>
+            </el-alert>
+            <p v-else-if="!props.task && defaultTemplateLoading" class="inline-option" aria-live="polite">正在加载平台默认模板…</p>
             <CommandEditor
               ref="editorRef"
               v-model:initial-commands="form.initialCommands"
@@ -561,7 +633,7 @@ async function save() {
         v-if="workspace === 'config'"
         type="primary"
         :loading="saving"
-        :disabled="loading || resourceLoading"
+        :disabled="loading || resourceLoading || defaultTemplateLoading"
         @click="save"
         >保存任务</el-button
       ></template

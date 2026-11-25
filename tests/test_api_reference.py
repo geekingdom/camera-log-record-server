@@ -542,3 +542,17 @@ def test_batch_resource_creation_documents_input_and_device_authentication_422_v
     business = next(item for item in variants if item["properties"]["error"]["properties"]["code"].get("const") == "BATCH_AUTHENTICATION_FAILED")
     failure = business["properties"]["error"]["properties"]["details"]["properties"]["items"]["items"]
     assert set(failure["properties"]) == {"index", "ip", "code"}
+
+
+def test_default_template_reference_matches_creation_and_admin_permissions(client):
+    """默认快照允许任务创建者读取，配置修改不能误标为普通模板写权限。"""
+    reference = client.get("/api/v1/api-reference").json()
+    operations = {item["id"]: item for item in reference["operations"]}
+    read = operations["GET /api/v1/command-templates/default"]
+    update = operations["PUT /api/v1/command-templates/default"]
+    assert read["permission"] == "tasks:create 或 templates:read（满足任一即可）"
+    assert "仅管理员或超级管理员" in update["permission"]
+    assert read["title"] == "查询平台默认命令模板"
+    assert update["title"] == "设置或取消平台默认命令模板"
+    schema_name = update["requestSchema"]["$ref"].rsplit("/", 1)[-1]
+    assert "templateVersion" in reference["schemas"][schema_name]["properties"]

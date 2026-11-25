@@ -121,17 +121,28 @@ class Repository:
         )
         await self.db.worker_restart_requests.create_index("expiresAt", expireAfterSeconds=0,
                                                            name="worker_restart_expires_at")
-        # 旧版本以 name_1 全局唯一，迁移时只替换该精确旧索引，不删除模板数据或其它索引。
+        # 模板历史保留软删除记录和任务快照引用；只有 deletedAt 为 null 或缺失的活动模板
+        # 需要在同一创建者范围内保持名称唯一。先建立独立命名的新索引，才精确移除两种
+        # 已知旧约束，避免多 API/Worker 并发初始化期间短暂无唯一性或重建旧索引。
+        await self.db.templates.create_index(
+            [("createdBy", 1), ("name", 1)],
+            unique=True,
+            name="templates_active_owner_name_v1",
+            partialFilterExpression={"deletedAt": None},
+        )
         template_indexes = await self.db.templates.index_information()
-        legacy_name = template_indexes.get("name_1")
-        # 新索引先完成，避免迁移窗口失去唯一约束；多 API/Worker 并发初始化可安全复用它。
-        await self.db.templates.create_index([("createdBy", 1), ("name", 1)], unique=True)
-        if legacy_name and legacy_name.get("key") == [("name", 1)]:
-            try:
-                await self.db.templates.drop_index("name_1")
-            except OperationFailure as error:
-                if error.code != 27:
-                    raise
+        for legacy_name, legacy_key in (
+            ("createdBy_1_name_1", [("createdBy", 1), ("name", 1)]),
+            ("name_1", [("name", 1)]),
+        ):
+            legacy_index = template_indexes.get(legacy_name)
+            if legacy_index and legacy_index.get("key") == legacy_key and legacy_index.get("unique") is True:
+                try:
+                    await self.db.templates.drop_index(legacy_name)
+                except OperationFailure as error:
+                    # 另一实例已完成同一精确旧索引的迁移时，重复初始化仍成功。
+                    if error.code != 27:
+                        raise
         # 全局快捷命令按文本唯一，普通用户读取只扫描启用记录并按命令稳定排序。
         await self.db.common_commands.create_index("command", unique=True)
         await self.db.common_commands.create_index(

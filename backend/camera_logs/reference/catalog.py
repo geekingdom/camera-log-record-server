@@ -87,6 +87,8 @@ _OPERATION_TITLES = {
     ('POST', '/api/v1/resources/{identifier}/authenticate'): '立即重新认证已有设备资源',
     ('GET', '/api/v1/command-templates'): '分页查询命令模板列表',
     ('GET', '/api/v1/command-templates/{identifier}'): '查询单个命令模板详情',
+    ("GET", "/api/v1/command-templates/default"): "查询平台默认命令模板",
+    ("PUT", "/api/v1/command-templates/default"): "设置或取消平台默认命令模板",
     ('GET', '/api/v1/common-commands'): '查询启用的常用命令',
     ('GET', '/api/v1/admin/common-commands'): '查询常用命令管理列表',
     ('POST', '/api/v1/admin/common-commands'): '创建常用命令',
@@ -196,10 +198,12 @@ def permission(path, method):
             return "resources:create"
         return ("resources:write + tasks:control + 仅创建者或admin；权限到期用户可删除本人资源" if method == "DELETE"
                 else "resources:write + 创建者、admin或指定共享用户；权限到期用户可编辑本人资源")
+    if path == "/api/v1/command-templates/default":
+        return "tasks:create 或 templates:read（满足任一即可）" if method == "GET" else "仅管理员或超级管理员；按配置版本原子切换或取消默认模板"
     if "/command-templates" in path:
         if method == "GET":
             return "templates:read"
-        return "templates:write" if method == "POST" else "templates:write + 仅创建者或admin"
+        return "templates:write" if method == "POST" else "templates:write + 仅创建者或admin；当前平台默认模板仅管理员可改删，编辑时须保持公开共享"
     if "/downloads" in path:
         return "logs:read（取消本人作业；他人作业另需admin）" if method == "DELETE" else "logs:download"
     if "/log-searches" in path and method == "DELETE":

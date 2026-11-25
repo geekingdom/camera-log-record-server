@@ -30,6 +30,63 @@ describe("当前会话恢复 API", () => {
   });
 });
 
+describe("平台默认命令模板 API", () => {
+  it("读取默认模板快照，并用版本条件更新或取消默认模板", async () => {
+    vi.stubGlobal("sessionStorage", { getItem: () => null });
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ template: null, version: 3 })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ template: null, version: 4 })));
+    vi.stubGlobal("fetch", fetch);
+
+    await api.defaultTemplate();
+    await api.updateDefaultTemplate({ templateId: null, version: 3, templateVersion: null });
+
+    expect(fetch.mock.calls[0][0]).toBe("/api/v1/command-templates/default");
+    expect(fetch.mock.calls[1][0]).toBe("/api/v1/command-templates/default");
+    expect(fetch.mock.calls[1][1]).toMatchObject({ method: "PUT" });
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({
+      templateId: null, version: 3, templateVersion: null,
+    });
+  });
+
+  it("默认模板读取十秒无响应时取消请求，并提供可重试错误", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("sessionStorage", { getItem: () => null });
+      const fetch = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      }));
+      vi.stubGlobal("fetch", fetch);
+
+      const pending = expect(api.defaultTemplate()).rejects.toThrow("读取平台默认模板超时，请重试");
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("默认模板条件更新超时后说明结果未确认", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("sessionStorage", { getItem: () => null });
+      const fetch = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      }));
+      vi.stubGlobal("fetch", fetch);
+
+      const pending = expect(api.updateDefaultTemplate({ templateId: null, version: 3, templateVersion: null }))
+        .rejects.toThrow("更新平台默认模板超时，结果未确认，正在刷新当前状态。");
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("常用命令补全 API", () => {
   it("以字面输入构造启用命令查询，并保留请求的取消信号", async () => {
     vi.stubGlobal("sessionStorage", { getItem: () => null });

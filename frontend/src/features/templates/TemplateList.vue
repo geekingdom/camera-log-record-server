@@ -1,17 +1,24 @@
 <script setup lang="ts">
 // 模板列表区分创建者与共享只读模板；批量删除逐项串行并保留失败结果。
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { Edit3, Trash2 } from "lucide-vue-next";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { api } from "../../shared/api";
 import { runSequentially, type BulkOperationEntry } from "../../shared/bulkOperations";
 import { confirmAction } from "../../shared/confirm";
-import type { Template } from "../../shared/types";
+import type { DefaultTemplateSnapshot, Template } from "../../shared/types";
 import { canManageOwnedRecord } from "../../shared/ownership";
 import CreatorFilter from "../../shared/CreatorFilter.vue";
 const props = defineProps<{ items: Template[]; canWrite?: boolean; userId?: string; isAdmin?: boolean; createdBy?: string; showAll?: boolean; includeDeleted?: boolean; selectionKey?: string }>();
 const emit = defineEmits<{ edit: [Template]; changed: []; filters: [filters: { createdBy: string; showAll: boolean; includeDeleted: boolean }] }>();
-const canManage = (template: Template) => Boolean(!template.deletedAt && props.canWrite && canManageOwnedRecord(props.userId, props.isAdmin, template.createdBy));
+const defaultSnapshot = ref<DefaultTemplateSnapshot | null>(null);
+const defaultLoading = ref(false);
+const defaultSaving = ref(false);
+const defaultLoadError = ref("");
+const isDefault = (template: Template) => defaultSnapshot.value?.template?.id === template.id;
+// 默认模板会被平台公开，普通创建者只能在管理员取消默认后再自行修改或删除。
+const canManage = (template: Template) => Boolean(!template.deletedAt && props.canWrite &&
+  canManageOwnedRecord(props.userId, props.isAdmin, template.createdBy) && (!isDefault(template) || props.isAdmin));
 const selected = ref<Template[]>([]);
 const deleting = ref(false);
 const results = ref<BulkOperationEntry[]>([]);
@@ -20,6 +27,58 @@ const failureResults = computed(() => results.value.filter((item) => item.status
 const skippedResults = computed(() => results.value.filter((item) => item.status === "skipped"));
 let pageGeneration = 0;
 let mounted = true;
+let defaultGeneration = 0;
+
+async function loadDefaultTemplate() {
+  const current = ++defaultGeneration;
+  defaultLoading.value = true;
+  defaultLoadError.value = "";
+  try {
+    const snapshot = await api.defaultTemplate();
+    if (mounted && current === defaultGeneration) defaultSnapshot.value = snapshot;
+  } catch (error) {
+    if (mounted && current === defaultGeneration) {
+      defaultSnapshot.value = null;
+      defaultLoadError.value = "读取平台默认模板失败，请重试。";
+      ElMessage.error(error instanceof Error ? error.message : "读取平台默认模板失败");
+    }
+  } finally {
+    if (current === defaultGeneration) defaultLoading.value = false;
+  }
+}
+
+async function setDefaultTemplate(template: Template | null) {
+  if (!props.isAdmin || defaultSaving.value || !defaultSnapshot.value) return;
+  const current = ++defaultGeneration;
+  const snapshot = defaultSnapshot.value;
+  const message = template
+    ? `设为平台默认模板后，所有新建任务将加载“${template.name}”的命令配置，并向全部用户公开该模板。`
+    : "取消平台默认模板后，后续新建任务将使用空命令配置。";
+  defaultSaving.value = true;
+  try {
+    await ElMessageBox.confirm(message, template ? "设为平台默认模板" : "取消平台默认模板", {
+      type: "warning", confirmButtonText: "确认", cancelButtonText: "取消",
+    });
+    if (!mounted || current !== defaultGeneration || !props.isAdmin || defaultSnapshot.value !== snapshot) return;
+    const updatedSnapshot = await api.updateDefaultTemplate({
+      templateId: template?.id ?? null,
+      version: defaultSnapshot.value.version,
+      templateVersion: template?.version ?? null,
+    });
+    if (!mounted || current !== defaultGeneration) return;
+    defaultSnapshot.value = updatedSnapshot;
+    emit("changed");
+    ElMessage.success(template ? "已设为平台默认模板" : "已取消平台默认模板");
+  } catch (error) {
+    if (error !== "cancel" && error !== "close" && mounted && current === defaultGeneration) {
+      ElMessage.error(error instanceof Error ? error.message : "更新平台默认模板失败");
+      await loadDefaultTemplate();
+    }
+  } finally {
+    // 失败后会主动重新读取快照而递增 generation；单飞锁仍必须释放。
+    defaultSaving.value = false;
+  }
+}
 
 function updateSelection(items: Template[]) {
   selected.value = items.filter(canManage);
@@ -66,7 +125,16 @@ watch(() => props.items, async (items) => {
   table.value?.clearSelection();
   current.forEach((item) => table.value?.toggleRowSelection(item, true));
 });
-onBeforeUnmount(() => { mounted = false; });
+watch(defaultSnapshot, async () => {
+  const selectedIds = new Set(selected.value.map((item) => item.id));
+  const current = props.items.filter((item) => selectedIds.has(item.id) && canManage(item));
+  selected.value = current;
+  await nextTick();
+  table.value?.clearSelection();
+  current.forEach((item) => table.value?.toggleRowSelection(item, true));
+});
+onMounted(() => { void loadDefaultTemplate(); });
+onBeforeUnmount(() => { mounted = false; ++defaultGeneration; });
 
 async function remove(template: Template) {
   if (!canManage(template)) return;
@@ -113,6 +181,21 @@ async function removeSelected() {
     <el-button type="danger" :icon="Trash2" :disabled="!selected.length || deleting" :loading="deleting" @click="removeSelected"
       >删除已选 {{ selected.length ? `(${selected.length})` : "" }}</el-button>
   </div>
+  <div v-loading="defaultLoading" class="default-template-notice" aria-live="polite">
+    <template v-if="defaultLoadError">
+      <strong>{{ defaultLoadError }}</strong>
+      <el-button text type="primary" :disabled="defaultSaving" @click="loadDefaultTemplate">重试读取默认模板</el-button>
+    </template>
+    <template v-else-if="defaultSnapshot?.template">
+      <strong>当前平台默认模板：{{ defaultSnapshot.template.name }}</strong>
+      <span>新建任务将加载该模板，并已向全部用户公开。</span>
+      <el-button v-if="props.isAdmin" text type="danger" :loading="defaultSaving" @click="setDefaultTemplate(null)">取消默认</el-button>
+    </template>
+    <template v-else>
+      <strong>当前未设置平台默认模板</strong>
+      <span>新建任务将使用空命令配置。<template v-if="props.isAdmin">保存模板后，可在名称右侧的“平台默认”列点击“设为默认”。</template></span>
+    </template>
+  </div>
   <p v-if="results.length" class="bulk-delete-result" aria-live="polite">
     <template v-if="failureResults.length">
       删除失败：{{ failureResults.map((item) => `“${item.name}”${item.error ? `（${item.error}）` : ""}`).join("、") }}
@@ -135,7 +218,15 @@ async function removeSelected() {
     <el-table-column
       prop="name"
       label="名称"
-      min-width="180" /><el-table-column
+      min-width="180" /><el-table-column label="平台默认" min-width="120">
+      <template #default="{ row }">
+        <el-tag v-if="isDefault(row)" type="warning" effect="plain">平台默认</el-tag>
+        <el-button v-else-if="props.isAdmin && !row.deletedAt" text type="primary"
+          :loading="defaultSaving" :disabled="defaultLoading || !defaultSnapshot"
+          aria-label="设为平台默认模板" @click="setDefaultTemplate(row)">设为默认</el-button>
+        <span v-else>-</span>
+      </template>
+    </el-table-column><el-table-column
       prop="description"
       label="说明"
       min-width="220" /><el-table-column label="创建用户" min-width="130"><template #default="{ row }">{{ row.createdByName || row.createdBy || "历史模板" }}</template></el-table-column><el-table-column label="共享范围" min-width="130"><template #default="{ row }"><el-tag v-if="row.sharedWithAll" type="success" effect="plain">全部用户</el-tag><span v-else-if="row.sharedWith?.length">已共享 {{ row.sharedWith.length }} 人</span><span v-else>仅创建者</span></template></el-table-column><el-table-column
@@ -151,3 +242,9 @@ async function removeSelected() {
           @click="remove(row)" /></template></el-table-column
   ></el-table>
  </template>
+
+<style scoped>
+.default-template-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0 0 12px; }
+.default-template-notice strong { min-width: 0; overflow-wrap: anywhere; }
+.default-template-notice span { color: var(--el-text-color-secondary); }
+</style>
