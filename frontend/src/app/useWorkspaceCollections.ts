@@ -107,12 +107,13 @@ export function useWorkspaceCollections(options: WorkspaceCollectionOptions) {
   }
 
   watch(templatePage, () => void loadTemplates().catch(options.onError));
+  // 会话恢复会在赋值身份后立即 loadTemplates；同步重置筛选，避免首包因范围变化被丢弃后等到五秒轮询。
   watch(() => [options.user.value?.id, options.user.value?.isAdmin], () => {
     templateShowAll.value = Boolean(options.user.value?.isAdmin);
     templateCreatedBy.value = "";
     templateIncludeDeleted.value = false;
     templatePage.value = 1;
-  }, { immediate: true });
+  }, { immediate: true, flush: "sync" });
 
   return {
     tasks, templates, nodes, totals, page, pageSize, templatePage,

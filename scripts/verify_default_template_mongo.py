@@ -11,6 +11,7 @@ from camera_logs.commands.templates import DEFAULT_TEMPLATE_ID, install_template
 from camera_logs.common.config import Settings
 from camera_logs.common.database import Repository, now, public
 from camera_logs.common.security import actor
+from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError
@@ -51,7 +52,11 @@ class AuditFailureDatabase:
 async def verify(mongo_uri: str) -> dict:
     """通过实际 ASGI 路由验证竞争、读取、编辑、删除和审计回滚。"""
     name = f"default_template_verify_{uuid4().hex}"
-    settings = Settings(mongo_uri=mongo_uri, database_name=name, start_background=False)
+    # 验收库使用独立临时密钥，不能依赖开发机 .env 或 CI 的业务密钥配置。
+    settings = Settings(
+        mongo_uri=mongo_uri, database_name=name, start_background=False,
+        encryption_key=Fernet.generate_key().decode(),
+    )
     mongo = AsyncMongoClient(
         mongo_uri, serverSelectionTimeoutMS=5000, tz_aware=True, w="majority", journal=True
     )

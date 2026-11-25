@@ -19,6 +19,28 @@ function template(id: string): Template {
 const page = <T>(items: T[]): Page<T> => ({ items, total: items.length, page: 1, pageSize: 20 });
 
 describe("useWorkspaceCollections", () => {
+  it.each([true, false])("恢复身份后首次模板请求直接使用正确范围，管理员=%s", async (isAdmin) => {
+    const user = ref<{ id: string; isAdmin: boolean }>();
+    const requests: Array<Record<string, string | undefined>> = [];
+    const subject = useWorkspaceCollections({
+      user, sessionGeneration: ref(1), can: () => Boolean(user.value),
+      api: {
+        tasks: async () => page([]), nodes: async () => page([]),
+        templates: async (_page, _size, filters) => {
+          requests.push(filters ?? {});
+          return page([template("first-response")]);
+        },
+      }, onError: () => {},
+    });
+    // 与会话 establish 一致：赋值身份后立即读取初始列表，不等待 Vue 下一帧。
+    user.value = { id: "restored-user", isAdmin };
+    await subject.loadTemplates();
+    await nextTick();
+    expect(requests).toEqual([{ createdBy: isAdmin ? undefined : "restored-user", includeDeleted: undefined }]);
+    expect(subject.templates.value.map(item => item.id)).toEqual(["first-response"]);
+    expect(subject.totals.value.templates).toBe(1);
+  });
+
   it("删除筛选进入请求且切换时拒绝旧响应", async () => {
     const pending = deferred<Page<Task>>();
     const filters: Array<Record<string, string | undefined>> = [];

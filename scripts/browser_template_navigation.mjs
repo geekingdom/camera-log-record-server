@@ -1,5 +1,6 @@
 // 旧模板字段与工作区切换回归：浏览器层模拟 API，验证实际组件不因历史文档缺字段而残留。
 import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
 
 const imported = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
 const { chromium } = imported.default || imported;
@@ -33,6 +34,7 @@ async function json(route, body) {
   await route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
 }
 
+const templateRequests = [];
 await context.route("**/api/v1/**", async route => {
   if (route.request().method() === "GET" && new URL(route.request().url()).pathname === "/api/v1/command-templates/default")
     return route.fulfill({ contentType: "application/json", body: JSON.stringify({ template: null, version: 0 }) });
@@ -43,7 +45,10 @@ await context.route("**/api/v1/**", async route => {
   if (path === "/api/v1/auth/me") return json(route, { user: administrator });
   if (path === "/api/v1/tasks") return json(route, { items: [task], total: 1, page: 1, pageSize: 20 });
   if (path === "/api/v1/resources") return json(route, { items: [resource], total: 1, page: 1, pageSize: 20 });
-  if (path === "/api/v1/command-templates") return json(route, { items: [legacyTemplate], total: 1, page: 1, pageSize: 100 });
+  if (path === "/api/v1/command-templates") {
+    templateRequests.push(new URL(request.url()));
+    return json(route, { items: [legacyTemplate], total: 1, page: 1, pageSize: 100 });
+  }
   if (path === "/api/v1/nodes" || path === "/api/v1/admin/nodes") return json(route, { items: [], total: 0, page: 1, pageSize: 100 });
   if (path === "/api/v1/platform-settings") return json(route, { retentionDays: 7, version: 1, updatedAt: timestamp });
   if (path === "/api/v1/api-reference") return json(route, catalog);
@@ -74,6 +79,21 @@ async function enterTemplates() {
 }
 
 try {
+  // 恢复会话后的首次响应必须立即展示，不能等待五秒轮询；同时覆盖浏览器刷新。
+  await mkdir("output/playwright-template-refresh", { recursive: true });
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 1000 });
+    templateRequests.length = 0;
+    const firstResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/command-templates");
+    if (width === 1440) await page.goto(`${baseUrl.replace(/\/$/, "")}/#templates`, { waitUntil: "domcontentloaded" });
+    else await page.reload({ waitUntil: "domcontentloaded" });
+    await firstResponse;
+    await page.getByRole("cell", { name: "历史命令模板", exact: true }).waitFor({ timeout: 3500 });
+    assert.equal(templateRequests.length, 1, "首屏应直接展示首包，不依赖额外轮询");
+    assert.equal(templateRequests[0].searchParams.has("createdBy"), false, "管理员首次请求应读取全部模板");
+    await page.screenshot({ path: `output/playwright-template-refresh/${width}.png`, fullPage: true });
+  }
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto(`${baseUrl.replace(/\/$/, "")}/#resources`, { waitUntil: "networkidle" });
   await page.getByRole("heading", { name: "设备资源", exact: true }).waitFor();
 
