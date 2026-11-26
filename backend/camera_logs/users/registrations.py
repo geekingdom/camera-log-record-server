@@ -154,11 +154,13 @@ def install_registration_routes(app) -> None:
             existing = await repo().db.users.find_one({"username": body.username, "deletedAt": None}, session=session)
             if existing is not None:
                 raise HTTPException(409, "用户名已存在未删除的账户，请使用其他用户名")
+            # 批准记录只承担审计职责，当前用户名是否可申请由活动账户和待审批
+            # 申请共同决定。账户被软删除后，同名新申请必须有自己的密码、权限和 ID。
             existing_request = await repo().db.registration_requests.find_one(
-                {"username": body.username, "status": {"$ne": "REJECTED"}}, session=session,
+                {"username": body.username, "status": "PENDING"}, session=session,
             )
             if existing_request is not None:
-                raise HTTPException(409, "用户名已有待审批或已批准的注册申请，请勿重复提交")
+                raise HTTPException(409, "用户名已有待审批注册申请，请勿重复提交")
             await claim_username(repo(), body.username, identifier, "REGISTRATION", session=session)
             await repo().db.registration_requests.insert_one(document, session=session)
             return document

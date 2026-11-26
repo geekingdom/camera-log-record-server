@@ -28,6 +28,9 @@ async def archive_chunk(db, run, timestamp, session, *, dry_run=False):
         return_document=ReturnDocument.AFTER, session=session)
     if task and task.get("runId") == run_id:
         return False, "任务仍引用运行"
+    if task and task.get("scheduledBudgetRunId") == run_id:
+        # 与领取/预留共享任务写栅栏；保留唯一预算锚运行，人工新周期领取成功后自然解除。
+        return False, "任务仍引用定时预算周期"
     base = {"taskId": task_id, "runId": run_id}
     if await db.endpoint_locks.find_one(base, session=session):
         return False, "运行锁仍存在"

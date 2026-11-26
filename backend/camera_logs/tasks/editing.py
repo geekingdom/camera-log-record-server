@@ -129,6 +129,8 @@ async def edit_task(repo, user, task_id, body):
         await _guard_resources(repo.db, resource_snapshots, session)
         timestamp = now()
         changes = document | {"updatedAt": timestamp}
+        if restart:
+            changes["scheduledBudgetResetPending"] = True
         if restart and current["desiredState"] == "RUNNING":
             if current.get("nodeId") is None:
                 await _confirm_queued_task_is_idle(repo.db, current, session)

@@ -194,6 +194,14 @@ async def request_control(repo, task_id, desired, user, *, require_paused=False)
             return previous
 
         changes, unset = await _local_transition(db, task, desired, session)
+        # 自动恢复等待领取时暂停会清除已结束的物理 run，先保留旧版本的预算周期。
+        if task.get("scheduledBudgetRunId") or task.get("runId"):
+            changes["scheduledBudgetRunId"] = task.get("scheduledBudgetRunId") or task["runId"]
+        if (desired == "RUNNING" and not require_paused
+                and task["status"] not in {"PAUSED", "WAITING_DEVICE"}
+                and (task["desiredState"] != "RUNNING" or task["status"] in {"STOPPED", "ERROR"})):
+            # 只登记新周期意图；旧实例收尾前仍使用旧预算，领取事务成功才真正切换。
+            changes["scheduledBudgetResetPending"] = True
         # 无节点排队任务的暂停可以立即完成；运行中反向请求仍等待 Worker 收尾。
         observed = task | changes
         if changes.get("status") == "PAUSED":

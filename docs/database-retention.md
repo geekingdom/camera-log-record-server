@@ -242,7 +242,7 @@ python scripts/backfill_runtime_event_time.py --apply
 
 `registration_requests` 每次公开注册申请新增一条小型身份与审批状态记录，不保存明文密码；`passwordHash` 在 `PENDING` 期间用于批准时创建账户，批准在同一事务清除，拒绝记录保留不可逆哈希，以便只在最新申请的密码验证成功时由登录页提示拒绝原因。登录先按用户名取得全状态最新申请，最新为 `APPROVED` 等非提示状态时不得回退到旧拒绝；无哈希旧拒绝记录仅在没有同名软删账户时按既有兼容规则提示，存在软删历史时不显示其状态或原因。同名软删账户不阻止最新有哈希申请按自身密码匹配。请求量按公开入口流量线性增长，每来源IP每五分钟最多10次提交尝试；当前没有自动删除审批历史，以保留管理员安全审计关联；容量与保留期调整前必须先确认是否仍需支持拒绝原因、申请人争议和用户名重申追溯，不能对状态字段直接加 TTL。默认管理员列表以 `status,createdAt,id` 倒序分页，全部状态列表以 `createdAt,id` 倒序分页，对应索引 `registration_requests_status_created`、`registration_requests_created`；旧筛选查询保留 `registration_requests_login_lookup`，登录全状态最新查询使用 `registration_requests_latest_login(username,createdAt,id)`；用户名和显示名称的子串检索不能由普通 B-tree 消除扫描，接口限制 pageSize 至 100。
 
-`username_claims` 每个新建未软删账户或待审批申请至多一条，用 `_id=username` 唯一键在申请、批准、管理员创建和软删释放之间建立事务围栏，防止跨集合写偏差。它不是历史表，无 TTL：账户软删除或申请拒绝才删除本对象 claim；批准将 claim 原子转移至新账户。已批准申请由 `registration_requests_active_username` 部分唯一索引及事务内查询继续阻止公开重申，账号软删除后仍允许管理员直接同名重建。`registration_limits` 是来源地址哈希的五分钟限流桶，只含次数和 `expiresAt`，TTL 十分钟自动删除，不存用户名、密码或请求正文。`scripts/verify_registration_transactions.py` 必须用真实副本集随机库验证八路同名 claim 仅一方提交、异常事务回滚不残留 claim、默认待审批列表 Explain 命中 `registration_requests_status_created`；脚本 finally 删除随机库，不触及业务库。
+`username_claims` 每个新建未软删账户或待审批申请至多一条，用 `_id=username` 唯一键在申请、批准、管理员创建和软删释放之间建立事务围栏，防止跨集合写偏差。它不是历史表，无 TTL：账户软删除或申请拒绝才删除本对象 claim；批准将 claim 原子转移至新账户。`registration_requests_pending_username_v1` 只约束 `PENDING` 申请；它在精确移除旧 `registration_requests_active_username` 批准占位索引前先建立，允许多实例滚动升级期间始终存在待审批唯一约束。`APPROVED` 和 `REJECTED` 均为审计历史，已批准账户软删除后可以同名公开重申，审批总会创建新的用户 ID，旧权限、资源和会话仍由旧 ID 归属而不会复活。`registration_limits` 是来源地址哈希的五分钟限流桶，只含次数和 `expiresAt`，TTL 十分钟自动删除，不存用户名、密码或请求正文。`scripts/verify_registration_transactions.py` 必须用真实副本集随机库验证八路同名 claim 仅一方提交、八路并发索引升级、异常事务回滚不残留 claim、批准后软删同名重提得到新身份、待审批用户名查询 Explain 命中 `registration_requests_pending_username_v1`，以及默认待审批列表 Explain 命中 `registration_requests_status_created`；脚本 finally 删除随机库，不触及业务库。
 
 ## 节点运行历史与容量声明清理（2026-11-03）
 
@@ -316,3 +316,9 @@ WRITING 即使执行租约过期也不能视为物理关闭证明；仍有引用
 `platform_settings` 复用既有唯一 `id` 索引保存一条 `id=command-template-default` 的小型配置记录，而不在 `templates` 上维护可竞争的默认布尔标记。记录仅包含 `templateId`、乐观锁 `version` 和审计时间；未设置时不落库或以 `templateId=null` 表示，读取均返回版本 0 或已保存版本与空模板。它不承载命令正文、不产生持续写入、没有 TTL 和清理任务。
 
 管理员切换时在 MongoDB 事务中以该版本 CAS 更新指针，并将选中模板强制设为 `sharedWithAll=true`、推进模板版本；管理员删除当前默认模板时同事务清空指针，绝不自动选取其他模板。因而所有具备任务创建权限的用户可读取默认模板，普通创建者不能修改、删除或取消其公开共享。任务只保存客户端提交的独立命令快照，默认接口用于创建表单加载，既有任务和直接 API 调用均不被后台覆盖。
+
+### 自动恢复的定时命令预算周期
+
+任务内部 `scheduledBudgetRunId` 引用一轮用户启动的预算锚运行，`scheduledBudgetResetPending` 仅登记显式新周期意图，领取事务成功才消费。预算仍按既有 `_id=<预算周期>:<命令ID>` 唯一键存储，每周期每条配置最多一条（配置上限100条）；不新增集合或持续写入频率。命令记录保留实际物理runId，节点重启/重部署/故障转移不清零预算。升级前任务缺字段时从当前runId承接，不推测此前已被旧版本重置的次数。
+
+`archive_chunk` 与领取/预留共享任务写栅栏，任务引用的预算锚运行及其命令/预算暂不归档，每任务至多一个额外旧运行受保护；其他已结束运行按原策略归档。人工新周期领取成功后旧锚解除引用，按既有分段归档清理；等待领取或领取失败不能提前删除预算。未知发送结果仍占用次数，不能因重启重发。

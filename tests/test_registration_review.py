@@ -71,18 +71,32 @@ def test_public_registration_rejects_cross_site_source_and_never_returns_passwor
     assert "passwordHash" not in json.dumps(audit, default=str)
 
 
-def test_approved_registration_blocks_public_reapply_after_soft_delete_but_admin_can_recreate(client):
-    """批准记录保留公开重申请防线，而软删账户释放管理员建号的 claim。"""
+def test_approved_registration_reapply_requires_deletion_and_pending_blocks_admin_create(client):
+    """活动账户占用用户名；删除后可重提，待审批仍阻断管理员建号。"""
     submitted = _submit(client, "approved-soft-deleted")
     change_initial_password(client)
     _approve(client, submitted["id"], _pending(client, submitted["id"])["version"])
     users = client.get("/api/v1/users")
     account = next(item for item in users.json()["items"] if item["username"] == "approved-soft-deleted")
+
+    active_retry = client.post("/api/v1/auth/registrations", json=_registration_payload("approved-soft-deleted"), headers=CSRF)
+    assert active_retry.status_code == 409, active_retry.text
     deleted = client.delete(f"/api/v1/users/{account['id']}?version={account['version']}", headers=CSRF)
     assert deleted.status_code == 204, deleted.text
 
     retry = client.post("/api/v1/auth/registrations", json=_registration_payload("approved-soft-deleted"), headers=CSRF)
-    assert retry.status_code == 409, retry.text
+    assert retry.status_code == 201, retry.text
+    pending_admin_create = client.post("/api/v1/users", json={
+        "username": "approved-soft-deleted", "displayName": "待审批冲突", "password": "pending-conflict-password",
+    }, headers=CSRF)
+    assert pending_admin_create.status_code == 409, pending_admin_create.text
+
+    retry_pending = _pending(client, retry.json()["id"])
+    rejected = client.post(
+        f"/api/v1/users/registration-requests/{retry.json()['id']}/review",
+        json={"version": retry_pending["version"], "decision": "REJECT", "reason": "改由管理员创建"}, headers=CSRF,
+    )
+    assert rejected.status_code == 200, rejected.text
     recreated = client.post("/api/v1/users", json={
         "username": "approved-soft-deleted", "displayName": "管理员重建", "password": "admin-recreated-password",
     }, headers=CSRF)
@@ -90,6 +104,17 @@ def test_approved_registration_blocks_public_reapply_after_soft_delete_but_admin
     assert recreated.json()["id"] != account["id"]
     assert "passwordHash" not in recreated.text
     assert "admin-recreated-password" not in recreated.text
+
+    async def historical_identity():
+        old_account = await client.app.state.repo.db.users.find_one({"id": account["id"]})
+        first_request = await client.app.state.repo.db.registration_requests.find_one({"id": submitted["id"]})
+        replacement_request = await client.app.state.repo.db.registration_requests.find_one({"id": retry.json()["id"]})
+        return old_account, first_request, replacement_request
+
+    old_account, first_request, replacement_request = client.portal.call(historical_identity)
+    assert old_account["deletedAt"] is not None
+    assert first_request["status"] == "APPROVED"
+    assert replacement_request["status"] == "REJECTED"
 
 
 def test_regular_and_expired_admin_cannot_review_registration(client):

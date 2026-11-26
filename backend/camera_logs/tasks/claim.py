@@ -195,10 +195,18 @@ async def claim_task(repo, task, node_id, *, lease=None, occupied=0):
                 session=session,
             )
 
+        # 物理运行仍隔离重部署前后的 owner；逻辑预算周期跨自动恢复保留。
+        # 旧版本没有周期字段时沿用其 runId，只有明确人工新启动才重置。
+        budget_run_id = (current.get("scheduledBudgetRunId") or current.get("runId") or run_id)
+        if current.get("scheduledBudgetResetPending") and not resuming:
+            budget_run_id = run_id
         claim_update = {
-            "$set": {"nodeId": node_id, "runId": run_id, "status": "PENDING", "error": None},
+            "$set": {"nodeId": node_id, "runId": run_id, "status": "PENDING", "error": None,
+                     "scheduledBudgetRunId": budget_run_id},
             "$inc": {"generation": 1},
         }
+        if not resuming:
+            claim_update["$unset"] = {"scheduledBudgetResetPending": ""}
         if current.get("failoverExcludedNodeId"):
             claim_update.setdefault("$unset", {}).update({
                 "failoverExcludedNodeId": "", "failoverFromNodeId": "", "failoverReason": "",

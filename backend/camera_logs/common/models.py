@@ -112,7 +112,7 @@ class ScheduledCommand(InitialCommand):
         return value
 
     id: str = Field(default_factory=new_id, max_length=64, description='对象、命令配置或节点的稳定唯一标识。')
-    totalExecutions: int = Field(default=1, gt=0, le=1_000_000, strict=True, description='该定时命令在一次任务运行中最多发起的发送次数。')
+    totalExecutions: int = Field(default=1, gt=0, le=1_000_000, strict=True, description='该定时命令在一轮用户启动周期中最多预留的发送次数；重部署、节点重启、自动迁移和暂停恢复沿用已消耗次数，人工停止后启动或重新配置开启新周期；发送结果未知的次数不退回。')
     intervalSeconds: int = Field(default=60, gt=0, le=31_536_000, strict=True, description='同一条定时命令两次发送之间等待的秒数。')
 
 

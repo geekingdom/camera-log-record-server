@@ -161,7 +161,7 @@ export interface ScheduledCommand {
   totalExecutions: number;
   intervalSeconds: number;
 }
-/** 当前运行中定时命令的独立预算，按配置 ID 而非正文识别。 */
+/** 当前启动周期中定时命令的独立预算（自动恢复不重置），按配置 ID 而非正文识别。 */
 export interface ScheduledCommandProgress extends ScheduledCommand {
   id: string;
   attempts: number;
@@ -507,13 +507,13 @@ export interface CommandExecution {
   output?: string;
   commandSource?: "SNAPSHOT" | "CURRENT_CONFIGURATION" | "UNAVAILABLE" | string;
   runId?: string | null;
-  /** 该定时执行在本次运行、该配置 ID 下原子预留的序号；旧记录缺失时不可推断。 */
+  /** 该定时执行在当前用户启动周期、该配置 ID 下原子预留的序号（跨自动恢复保留）；旧记录缺失时不可推断。 */
   attempt?: number;
   totalExecutions?: number;
   intervalSeconds?: number;
   [key: string]: unknown;
 }
-/** 命令记录分页响应补充当前运行与每条定时命令的预算进度。 */
+/** 命令记录分页响应补充当前物理运行与每条定时命令跨自动恢复的预算进度。 */
 export interface CommandExecutionPage extends Page<CommandExecution> {
   runId: string | null;
   scheduledCommands: ScheduledCommandProgress[];

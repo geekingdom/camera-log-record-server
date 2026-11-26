@@ -89,6 +89,7 @@ try {
   await page.getByRole("button", { name: "确认切换", exact: true }).click();
   await page.getByRole("tab", { name: "命令记录", exact: true }).click();
   await page.getByText("当前运行：run-current", { exact: true }).waitFor();
+  await page.getByText("当前周期 2 / 5 次 · 间隔 60 秒", { exact: true }).waitFor();
   assert.equal(await page.locator(".command-progress-item").count(), 2);
 
   await page.locator(".command-progress-item").filter({ hasText: "定时命令 2 · logread" }).click();

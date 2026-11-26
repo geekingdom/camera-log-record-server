@@ -69,7 +69,9 @@ async def reserve_scheduled(repo, task, command_id, session_id):
         command = _scheduled_command(current, command_id)
         if command is None:
             raise _ReservationRejected("定时命令配置在预留期间被删除")
-        budget_id = f'{current["runId"]}:{command_id}'
+        # 预算周期跨重部署/自动迁移连续，执行记录仍绑定实际物理运行以隔离迟到回调。
+        budget_run_id = current.get("scheduledBudgetRunId") or current["runId"]
+        budget_id = f"{budget_run_id}:{command_id}"
         await db.budgets.update_one(
             {"_id": budget_id},
             {"$setOnInsert": {"attempts": 0}},

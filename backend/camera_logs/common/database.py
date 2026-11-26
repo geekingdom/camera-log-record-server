@@ -27,6 +27,8 @@ def public(document):
             "passwordEncrypted",
             "passwordHash",
             "authVersion",
+            "scheduledBudgetRunId",
+            "scheduledBudgetResetPending",
             "tokenHash",
             "tokenEncrypted",
             "path",
@@ -424,10 +426,27 @@ class Repository:
             [("username", 1), ("createdAt", -1), ("id", -1)],
             name="registration_requests_latest_login",
         )
+        # 先以新名字建立仅待审批的唯一约束，再精确移除旧定义。不能沿用旧名
+        # drop/create：多实例交错初始化时，旧快照可能删除另一实例已建立的新索引。
         await self.db.registration_requests.create_index(
-            "username", unique=True, name="registration_requests_active_username",
-            partialFilterExpression={"status": {"$in": ["PENDING", "APPROVED"]}},
+            "username", unique=True, name="registration_requests_pending_username_v1",
+            partialFilterExpression={"status": "PENDING"},
         )
+        # 旧版本把 APPROVED 历史也留在唯一索引中，导致对应账户软删除后无法
+        # 同名重提。只迁移已知的旧定义；未知同名索引保留由 Mongo 明确报错处理。
+        registration_indexes = await self.db.registration_requests.index_information()
+        active_request_index = registration_indexes.get("registration_requests_active_username")
+        if (active_request_index and active_request_index.get("key") == [("username", 1)]
+                and active_request_index.get("unique") is True
+                and active_request_index.get("partialFilterExpression") == {
+                    "status": {"$in": ["PENDING", "APPROVED"]},
+                }):
+            try:
+                await self.db.registration_requests.drop_index("registration_requests_active_username")
+            except OperationFailure as error:
+                # 并发 API/Worker 初始化时另一实例可能已完成同一升级。
+                if error.code != 27:
+                    raise
         await self.db.registration_limits.create_index("expiresAt", expireAfterSeconds=0)
         # 软删除用户保留审计、创建人和旧令牌归属；用户名只在活动账号中唯一，
         # 新建同名账号必须使用新 ID，不能让旧授权或共享关系复活。

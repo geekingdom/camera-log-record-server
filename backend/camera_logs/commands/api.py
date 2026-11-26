@@ -46,7 +46,7 @@ def install_command_routes(app, repo, listing):
         commandId: str | None = Query(None, min_length=1, max_length=128, description='按某一条定时命令配置标识筛选执行记录。'),
         kind: Annotated[Literal["MANUAL", "SCHEDULED"] | None, Query(description='按执行来源筛选：MANUAL 为用户手动命令，SCHEDULED 为定时命令；省略包含两类。')] = None,
     ):
-        """分页返回命令正文快照；按单项定时配置筛选并附当前运行独立预算。"""
+        """分页返回命令正文快照；按单项定时配置筛选并附当前启动周期独立预算。"""
         authorize(user, "tasks:read", task_id)
         return await execution_history(repo(), listing, task_id, page, pageSize, commandId, kind)
 

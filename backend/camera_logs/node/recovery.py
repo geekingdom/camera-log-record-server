@@ -360,6 +360,9 @@ async def confirm_task_isolation(repo, task_id: str, user, evidence: str):
         operation = existing or {"id": identifier, "taskId": task_id, "desiredState": "RUNNING",
                                  "action": "restart-blocked", "actor": user["id"], "status": "PENDING",
                                  "createdAt": timestamp}
+        # 单任务人工隔离后的重启与普通人工重启同为新周期，自动围栏恢复不走此入口。
+        await repo.db.tasks.update_one({"id": task_id},
+            {"$set": {"scheduledBudgetResetPending": True}}, session=session)
         await finish_blocked_run(repo, task, session, restart=True, operation_id=operation["id"], evidence=evidence)
         operation.pop("phase", None)
         if existing is None:

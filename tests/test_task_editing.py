@@ -33,6 +33,8 @@ def test_running_behavioral_edit_records_stop_operation_cancels_opposite_and_aud
     assert edited.status_code == 200, edited.text
     current = edited.json()
     assert current["port"] == 23
+    assert "scheduledBudgetResetPending" not in current
+    assert client.portal.call(client.app.state.repo.db.tasks.find_one, {"id": task["id"]})["scheduledBudgetResetPending"] is True
     assert current["desiredState"] == "STOPPED" and current["restartRequested"] is True
     operation = client.portal.call(client.app.state.repo.db.operations.find_one, {"id": current["controlOperationId"]})
     old = client.portal.call(client.app.state.repo.db.operations.find_one, {"id": "old-start"})
@@ -54,6 +56,7 @@ def test_running_description_edit_does_not_request_restart(client):
 
     assert edited.status_code == 200, edited.text
     assert edited.json()["description"] == "机柜 A"
+    assert not client.portal.call(database.tasks.find_one, {"id": task["id"]}).get("scheduledBudgetResetPending")
     assert edited.json()["desiredState"] == "RUNNING"
     assert client.portal.call(database.operations.count_documents, {"taskId": task["id"], "action": "edit-stop"}) == 0
 

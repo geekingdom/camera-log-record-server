@@ -397,6 +397,58 @@ def test_login_does_not_fall_back_to_old_rejection_after_soft_deleted_approved_r
         assert response.json()["error"]["message"] == "用户名或密码错误，或账号不可用"
 
 
+def test_deleted_approved_registration_can_be_reapproved_as_fresh_account(client):
+    """已删除批准账户只保留历史，新申请必须得到全新的身份与权限。"""
+    change_initial_password(client)
+    username = "approved-recreate"
+    first = client.post("/api/v1/auth/registrations", json={
+        "displayName": "旧审批账户", "username": username,
+        "password": "first-approved-password", "confirmPassword": "first-approved-password",
+    }, headers=CSRF)
+    assert first.status_code == 201, first.text
+    first_pending = client.get("/api/v1/users/registration-requests?status=PENDING").json()["items"][0]
+    first_approved = client.post(f"/api/v1/users/registration-requests/{first.json()['id']}/review", json={
+        "version": first_pending["version"], "decision": "APPROVE", "scopes": ["commands:send"],
+    }, headers=CSRF)
+    assert first_approved.status_code == 200, first_approved.text
+    old_account = client.portal.call(client.app.state.repo.db.users.find_one, {"username": username, "deletedAt": None})
+    deleted = client.delete(f"/api/v1/users/{old_account['id']}?version={old_account['version']}", headers=CSRF)
+    assert deleted.status_code == 204, deleted.text
+
+    second = client.post("/api/v1/auth/registrations", json={
+        "displayName": "新审批账户", "username": username,
+        "password": "second-approved-password", "confirmPassword": "second-approved-password",
+    }, headers=CSRF)
+    assert second.status_code == 201, second.text
+    second_pending = client.portal.call(
+        client.app.state.repo.db.registration_requests.find_one, {"id": second.json()["id"]},
+    )
+    second_approved = client.post(f"/api/v1/users/registration-requests/{second.json()['id']}/review", json={
+        "version": second_pending["version"], "decision": "APPROVE", "scopes": ["tasks:write"],
+    }, headers=CSRF)
+    assert second_approved.status_code == 200, second_approved.text
+
+    new_account = client.portal.call(client.app.state.repo.db.users.find_one, {"username": username, "deletedAt": None})
+    assert new_account["id"] != old_account["id"]
+    assert new_account["scopes"] == ["tasks:write"]
+    assert client.portal.call(client.app.state.repo.db.users.find_one, {"id": old_account["id"]})["deletedAt"] is not None
+
+
+def test_registration_rejects_username_of_disabled_but_undeleted_account(client):
+    """禁用只禁止认证，未删除账户仍必须保留用户名占用。"""
+    change_initial_password(client)
+    account = create_operator(client, username="disabled-registration-name")
+    disabled = client.patch(f"/api/v1/users/{account['id']}", json={"version": account["version"], "enabled": False}, headers=CSRF)
+    assert disabled.status_code == 200, disabled.text
+
+    duplicate = client.post("/api/v1/auth/registrations", json={
+        "displayName": "不能重提", "username": "disabled-registration-name",
+        "password": "disabled-registration-password", "confirmPassword": "disabled-registration-password",
+    }, headers=CSRF)
+    assert duplicate.status_code == 409
+    assert duplicate.json()["error"]["message"] == "用户名已存在未删除的账户，请使用其他用户名"
+
+
 def test_registration_claim_blocks_direct_administrator_create_and_rejects_stale_review(client):
     """申请占用的用户名必须同时阻断管理员建号；审批 CAS 不能重复创建账户。"""
     payload = {"displayName": "围栏申请", "username": "claimed.request", "password": "pending-password", "confirmPassword": "pending-password"}

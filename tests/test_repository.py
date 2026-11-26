@@ -108,6 +108,26 @@ async def test_initialize_keeps_legacy_registration_login_index_and_adds_latest_
     ]
 
 
+async def test_initialize_migrates_approved_registration_username_index_to_pending_only(tmp_path):
+    """已批准申请是审计历史，不能继续占用已软删账户的用户名。"""
+    database = AsyncMongoMockClient().db
+    await database.registration_requests.create_index(
+        "username", unique=True, name="registration_requests_active_username",
+        partialFilterExpression={"status": {"$in": ["PENDING", "APPROVED"]}},
+    )
+    repo = Repository(database, Settings(encryption_key=Fernet.generate_key().decode(), log_root=tmp_path))
+
+    await repo.initialize()
+    await repo.initialize()
+
+    indexes = await database.registration_requests.index_information()
+    assert "registration_requests_active_username" not in indexes
+    index = indexes["registration_requests_pending_username_v1"]
+    assert index["key"] == [("username", 1)]
+    assert index["unique"] is True
+    assert index["partialFilterExpression"] == {"status": "PENDING"}
+
+
 async def test_resource_mine_list_indexes_cover_owner_and_shared_branches(tmp_path):
     """默认排序的本人资源分页分别覆盖创建者和多键共享用户分支。"""
     database = AsyncMongoMockClient().db

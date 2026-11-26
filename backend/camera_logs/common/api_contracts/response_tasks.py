@@ -58,13 +58,13 @@ TEMPLATE = obj("命令模板及其独立命令配置。", {
     "createdAt": field("string", "创建时间。"), "updatedAt": field("string", "更新时间。"),
     "deletedAt": field("string", "删除时间。", nullable=True), "version": field("integer", "乐观锁版本。"),
 }, ("id", "name"))
-COMMAND_HISTORY = obj("命令执行记录页及当前运行的定时预算。", {
+COMMAND_HISTORY = obj("命令执行记录页、当前物理运行及跨自动恢复的定时预算。", {
     "items": array("当前页执行记录。", COMMAND), "total": field("integer", "匹配记录总数。"),
     "page": field("integer", "当前页码。"), "pageSize": field("integer", "页大小。"),
     "runId": field("string", "查询时任务运行标识。", nullable=True),
     "scheduledCommands": array("当前定时命令预算。", obj("定时预算。", {
         "id": field("string", "定时命令标识。"), "command": field("string", "当前命令文本。", nullable=True),
-        "totalExecutions": field("integer", "本运行最多发送次数。"), "intervalSeconds": field("number", "当前配置的发送间隔秒数；历史快照缺失时为 null。", nullable=True),
-        "attempts": field("integer", "当前运行已预留的发送次数，从 0 开始；预留结果未知时不会自动退回。"),
+        "totalExecutions": field("integer", "当前用户启动周期最多预留的发送次数；自动恢复不重新计算。"), "intervalSeconds": field("number", "当前配置的发送间隔秒数；历史快照缺失时为 null。", nullable=True),
+        "attempts": field("integer", "当前用户启动周期已预留的发送次数，从0开始；重部署、节点重启、自动迁移和暂停恢复不会清零，预留结果未知时不会自动退回。"),
     }, ("id", "totalExecutions", "attempts"))),
 }, ("items", "total", "page", "pageSize", "runId", "scheduledCommands"))

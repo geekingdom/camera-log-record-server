@@ -60,11 +60,11 @@ onBeforeUnmount(() => { generation++; });
 </script>
 <template>
   <section class="form-section">
-    <div class="section-heading"><div><h2>命令执行记录</h2><p class="command-history-run">{{ runId ? `当前运行：${runId}` : "当前没有运行中的命令预算" }}</p></div><el-tooltip content="刷新命令记录"><el-button :icon="RefreshCw" aria-label="刷新命令记录" @click="load" /></el-tooltip></div>
+    <div class="section-heading"><div><h2>命令执行记录</h2><p class="command-history-run">{{ runId ? `当前运行：${runId}` : "当前未分配运行" }}</p></div><el-tooltip content="刷新命令记录"><el-button :icon="RefreshCw" aria-label="刷新命令记录" @click="load" /></el-tooltip></div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <div v-if="scheduledCommands.length" class="command-progress" aria-label="定时命令当前运行预算">
       <button v-for="(item, index) in scheduledCommands" :key="item.id" type="button" class="command-progress-item" :class="{ selected: commandId === item.id }" @click="changeCommand(commandId === item.id ? '' : item.id)">
-        <strong>{{ commandLabel(item, index) }}</strong><span>本次运行 {{ item.attempts }} / {{ item.totalExecutions }} 次 · 间隔 {{ item.intervalSeconds }} 秒</span>
+        <strong>{{ commandLabel(item, index) }}</strong><span title="重部署、节点重启和自动迁移沿用此周期，不会清零已预留次数">当前周期 {{ item.attempts }} / {{ item.totalExecutions }} 次 · 间隔 {{ item.intervalSeconds }} 秒</span>
       </button>
     </div>
     <div class="command-history-filter"><el-select :model-value="commandId" aria-label="按定时命令筛选执行记录" clearable placeholder="全部命令记录" @update:model-value="changeCommand"><el-option label="全部命令记录" value="" /><el-option v-for="(item, index) in scheduledCommands" :key="item.id" :label="commandLabel(item, index)" :value="item.id" /></el-select><span v-if="selectedScheduledCommand">仅显示该定时命令的执行记录</span></div>

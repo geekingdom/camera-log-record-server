@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import httpx
 from camera_logs.common.config import Settings
-from camera_logs.common.database import now
+from camera_logs.common.database import Repository, now
 from camera_logs.main import create_app
 from cryptography.fernet import Fernet
 from pymongo import AsyncMongoClient
@@ -63,28 +63,43 @@ async def main():
             start_background=False,
         )
         database = mongo[database_name]
-        # 模拟已部署环境已存在的旧调试索引；启动和重复初始化必须保留它，并能
-        # 增加全状态最新查询索引，而不是用相同名称强行改键。
-        await database.registration_requests.create_index(
-            [("username", 1), ("status", 1), ("createdAt", -1), ("id", -1)],
-            name="registration_requests_login_lookup",
-        )
-        app = create_app(settings, database)
-        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
-        # 三个不同 ASGI 客户端地址将后续公开申请与首轮八次竞争的限流桶隔离。
-        registration_race_transport = httpx.ASGITransport(
-            app=app, raise_app_exceptions=False, client=("198.51.100.10", 18010),
-        )
-        review_race_transport = httpx.ASGITransport(
-            app=app, raise_app_exceptions=False, client=("198.51.100.11", 18011),
-        )
-        approval_rollback_transport = httpx.ASGITransport(
-            app=app, raise_app_exceptions=False, client=("198.51.100.12", 18012),
-        )
+
+        async def initialize_application():
+            """在统一清理范围内预置旧索引并模拟八实例滚动升级。"""
+            # 模拟已部署环境已存在的旧调试索引；启动和重复初始化必须保留它，并能
+            # 增加全状态最新查询索引，而不是用相同名称强行改键。
+            await database.registration_requests.create_index(
+                [("username", 1), ("status", 1), ("createdAt", -1), ("id", -1)],
+                name="registration_requests_login_lookup",
+            )
+            # 模拟已经部署的旧定义：批准历史错误地一直占用用户名。正式升级必须
+            # 精确替换它，且第二次初始化不能产生 IndexOptionsConflict。
+            await database.registration_requests.create_index(
+                "username", unique=True, name="registration_requests_active_username",
+                partialFilterExpression={"status": {"$in": ["PENDING", "APPROVED"]}},
+            )
+            # 在正式 ASGI 生命周期前用八个独立仓储并发完成索引升级，模拟多个
+            # API/Worker 实例同时观察旧索引的滚动发布场景。
+            await asyncio.gather(*(Repository(database, settings).initialize() for _ in range(8)))
+            return create_app(settings, database)
+
         try:
+            app = await initialize_application()
+            transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+            # 三个不同 ASGI 客户端地址将后续公开申请与首轮八次竞争的限流桶隔离。
+            registration_race_transport = httpx.ASGITransport(
+                app=app, raise_app_exceptions=False, client=("198.51.100.10", 18010),
+            )
+            review_race_transport = httpx.ASGITransport(
+                app=app, raise_app_exceptions=False, client=("198.51.100.11", 18011),
+            )
+            approval_rollback_transport = httpx.ASGITransport(
+                app=app, raise_app_exceptions=False, client=("198.51.100.12", 18012),
+            )
             async with (
                 app.router.lifespan_context(app),
                 httpx.AsyncClient(transport=transport, base_url="http://verify") as client,
+                httpx.AsyncClient(transport=transport, base_url="http://verify") as user_client,
                 httpx.AsyncClient(transport=registration_race_transport, base_url="http://verify") as registration_race_client,
                 httpx.AsyncClient(transport=review_race_transport, base_url="http://verify") as review_race_client,
                 httpx.AsyncClient(transport=approval_rollback_transport, base_url="http://verify") as approval_rollback_client,
@@ -98,6 +113,11 @@ async def main():
                 check(login_indexes["registration_requests_latest_login"]["key"] == [
                     ("username", 1), ("createdAt", -1), ("id", -1),
                 ], "未创建全状态最新登录查询索引")
+                check("registration_requests_active_username" not in login_indexes,
+                      "旧批准占位索引没有在新命名索引建立后被移除")
+                active_request_index = login_indexes["registration_requests_pending_username_v1"]
+                check(active_request_index.get("partialFilterExpression") == {"status": "PENDING"},
+                      "活动注册申请索引没有从旧批准占位定义升级为仅待审批")
                 payload = {
                     "displayName": "并发申请",
                     "username": "race.registration",
@@ -136,10 +156,53 @@ async def main():
                 )
                 check(repeated.status_code == 409, f"重复审批未冲突: {repeated.status_code}")
 
-                login = await call(client, "POST", "/api/v1/auth/login", 200, headers=CSRF, json={
+                # 管理员/系统令牌客户端与用户 cookie 客户端分离，避免权限头遮蔽会话失效。
+                login = await call(user_client, "POST", "/api/v1/auth/login", 200, headers=CSRF, json={
                     "username": payload["username"], "password": payload["password"],
                 })
                 check(login.json()["user"]["mustChangePassword"] is False, "审批账号仍要求首登改密")
+
+                # 已批准账户的删除保留旧用户和审批审计，但必须释放用户名。新申请
+                # 重新审批得到新用户 ID 和仅由本次审批授予的权限，不能继承旧身份。
+                first_account = await database.users.find_one({"username": payload["username"], "deletedAt": None})
+                check(first_account is not None, "首次批准后找不到活动账户")
+                await call(
+                    client, "DELETE", f"/api/v1/users/{first_account['id']}?version={first_account['version']}", 204,
+                    headers=BOOTSTRAP,
+                )
+                deleted_session = await user_client.get("/api/v1/auth/me")
+                check(deleted_session.status_code == 401, "删除账户后旧 cookie 仍可读取当前身份")
+                replacement = await call(client, "POST", "/api/v1/auth/registrations", 201, headers=CSRF, json={
+                    "displayName": "删除后重提", "username": payload["username"],
+                    "password": "replacement-password", "confirmPassword": "replacement-password",
+                })
+                replacement_request = await database.registration_requests.find_one({"id": replacement.json()["id"]})
+                check(replacement_request and replacement_request["status"] == "PENDING", "删除后新申请未保持待审批")
+                pending_login = await user_client.post("/api/v1/auth/login", headers=CSRF, json={
+                    "username": payload["username"], "password": "replacement-password",
+                })
+                check(pending_login.status_code == 401, "待审批新申请错误地允许登录")
+                check(pending_login.json()["error"]["message"] == "账户注册申请待审批，请等待或联系管理员处理！",
+                      "待审批登录没有采用最新申请状态提示")
+                await call(
+                    client, "POST", f"/api/v1/users/registration-requests/{replacement_request['id']}/review", 200,
+                    headers=BOOTSTRAP, json={"version": replacement_request["version"], "decision": "APPROVE", "scopes": ["tasks:write"]},
+                )
+                replacement_account = await database.users.find_one({"username": payload["username"], "deletedAt": None})
+                check(replacement_account and replacement_account["id"] != first_account["id"],
+                      "删除后同名审批复用了旧用户身份")
+                check(replacement_account["scopes"] == ["tasks:write"], "删除后同名审批继承了旧权限")
+                old_account = await database.users.find_one({"id": first_account["id"]})
+                check(old_account and old_account.get("deletedAt") is not None, "旧账户历史被错误覆盖")
+                replacement_login = await call(user_client, "POST", "/api/v1/auth/login", 200, headers=CSRF, json={
+                    "username": payload["username"], "password": "replacement-password",
+                })
+                check(replacement_login.json()["user"]["id"] == replacement_account["id"],
+                      "新密码登录没有返回新审批账户身份")
+                old_password = await user_client.post("/api/v1/auth/login", headers=CSRF, json={
+                    "username": payload["username"], "password": payload["password"],
+                })
+                check(old_password.status_code == 401, "删除前密码仍可登录新账户")
 
                 # 审计写入属于同一事务；故障必须映射为 503 且不残留申请或用户名 claim。
                 rollback_username = "rollback.registration"
@@ -267,6 +330,10 @@ async def main():
                     "find": "registration_requests", "filter": {"username": latest_login_username},
                     "sort": {"createdAt": -1, "id": -1}, "limit": 1,
                 }, "registration_requests_latest_login")
+                pending_username_stats = await explain_index(database, {
+                    "find": "registration_requests", "filter": {"username": "index.pending.00", "status": "PENDING"},
+                    "limit": 1,
+                }, "registration_requests_pending_username_v1")
                 check(approved.json()["status"] == "APPROVED", "首次审批未返回 APPROVED")
                 print(json.dumps({
                     "passed": True,
@@ -278,9 +345,15 @@ async def main():
                     "createRace": create_race_statuses,
                     "reviewRace": review_race_statuses,
                     "approvalAuditRollback": failed_approval.status_code,
+                    "reapprovedAfterDeletion": replacement_account["id"] != first_account["id"],
+                    "deletedSessionRejected": deleted_session.status_code,
+                    "pendingLoginRejected": pending_login.status_code,
+                    "replacementLoginNewIdentity": replacement_login.json()["user"]["id"] == replacement_account["id"],
+                    "oldPasswordRejected": old_password.status_code,
                     "pendingExplain": pending_stats,
                     "allExplain": all_stats,
                     "latestLoginExplain": latest_login_stats,
+                    "pendingUsernameExplain": pending_username_stats,
                 }, ensure_ascii=False))
         finally:
             await mongo.drop_database(database_name)

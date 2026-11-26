@@ -41,6 +41,10 @@ async def request_blocked_restart(repo, task_id, user):
         previous = await repo.db.operations.find_one(
             {"taskId": task_id, "action": "restart-blocked", "status": "PENDING"}, session=session,
         )
+        if not previous:
+            # 显式重新启动开启新预算周期；自动隔离恢复不经过此用户操作入口。
+            await repo.db.tasks.update_one({"id": task_id},
+                {"$set": {"scheduledBudgetResetPending": True}}, session=session)
         if matching_closed_receipt(task):
             timestamp = now()
             operation = previous or {"id": identifier, "taskId": task_id, "desiredState": "RUNNING", "action": "restart-blocked",

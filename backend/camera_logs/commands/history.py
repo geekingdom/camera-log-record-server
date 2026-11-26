@@ -2,7 +2,7 @@
 
 
 async def execution_history(repo, listing, task_id, page, page_size, command_id=None, kind=None):
-    """有界分页记录并批量读取当前运行预算，不按正文合并不同配置。"""
+    """有界分页记录并批量读取当前启动周期预算，不按正文合并不同配置。"""
     task = await repo.get("tasks", task_id)
     query = {"taskId": task_id}
     if command_id:
@@ -12,12 +12,13 @@ async def execution_history(repo, listing, task_id, page, page_size, command_id=
     result = await listing("commands", query, page, page_size)
     configured = {item["id"]: item for item in task.get("scheduledCommands", [])}
     run_id = task.get("runId")
-    budget_ids = [f"{run_id}:{identifier}" for identifier in configured] if run_id else []
+    budget_run_id = task.get("scheduledBudgetRunId") or run_id
+    budget_ids = [f"{budget_run_id}:{identifier}" for identifier in configured] if budget_run_id else []
     budgets = {item["_id"]: item.get("attempts", 0) async for item in repo.db.budgets.find({"_id": {"$in": budget_ids}})}
     result["runId"] = run_id
     result["scheduledCommands"] = [
         {"id": identifier, "command": item.get("command"), "totalExecutions": item["totalExecutions"],
-         "intervalSeconds": item.get("intervalSeconds"), "attempts": budgets.get(f"{run_id}:{identifier}", 0)}
+         "intervalSeconds": item.get("intervalSeconds"), "attempts": budgets.get(f"{budget_run_id}:{identifier}", 0)}
         for identifier, item in configured.items()
     ]
     for execution in result["items"]:
