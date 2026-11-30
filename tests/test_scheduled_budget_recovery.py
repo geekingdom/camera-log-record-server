@@ -75,6 +75,39 @@ async def test_pause_before_redeployment_claim_preserves_budget(tmp_path):
     assert execution["attempt"] == 3
 
 
+async def test_paused_same_run_resume_discards_old_deployment_session_proofs(tmp_path):
+    """暂停恢复沿用预算 run，但旧代次会话和部署证明不能进入下一代。"""
+    repo, _ = await seed(tmp_path)
+    old_proof = {"token": "a" * 32, "generation": 1, "sessionId": "old-session"}
+    await repo.db.tasks.update_one({"id": "task"}, {"$set": {
+        "status": "PAUSED", "desiredState": "RUNNING", "scheduledBudgetRunId": "old-run",
+        "sessionId": "old-session", "deploymentRecovery": {"token": "a" * 32},
+    }})
+    await repo.db.runs.update_one({"id": "old-run"}, {
+        "$unset": {"endedAt": ""},
+        "$set": {"sessionId": "old-session", "deploymentClosedProof": old_proof,
+                 "deploymentRecovery": {"token": "a" * 32, "generation": 1}},
+    })
+    await repo.db.files.insert_one({
+        "id": "old-file", "taskId": "task", "runId": "old-run", "sessionId": "old-session",
+        "deploymentClosedProof": old_proof, "status": "READY",
+    })
+
+    claimed = await claim_task(repo, await repo.get("tasks", "task"), "node")
+
+    assert claimed["runId"] == "old-run"
+    assert claimed["scheduledBudgetRunId"] == "old-run"
+    assert claimed["generation"] == 2
+    task = await repo.get("tasks", "task")
+    run = await repo.get("runs", "old-run")
+    assert "sessionId" not in task
+    assert "deploymentRecovery" not in task
+    assert "sessionId" not in run
+    assert "deploymentClosedProof" not in run
+    assert "deploymentRecovery" not in run
+    assert (await repo.get("files", "old-file"))["deploymentClosedProof"] == old_proof
+
+
 async def test_multiple_redeployments_do_not_restore_exhausted_budget(tmp_path):
     repo, old = await seed(tmp_path)
     first = await collecting(repo, old)
@@ -146,3 +179,15 @@ async def test_explicit_isolation_restart_opens_new_budget(tmp_path):
     await confirm_task_isolation(repo, "task", {"id": "admin", "isAdmin": True, "scopes": ["*"]}, "旧实例已物理隔离")
     current = await collecting(repo, await repo.get("tasks", "task"))
     assert (await reserve_scheduled(repo, current, "periodic", "session"))["attempt"] == 1
+
+
+async def test_new_physical_run_discards_old_session_and_marker(tmp_path):
+    """正常重部署的新run尚未建连时不能沿用上代会话，逻辑预算仍连续。"""
+    repo, task = await seed(tmp_path)
+    await repo.db.tasks.update_one({"id": task["id"]}, {"$set": {
+        "sessionId": "old-session", "deploymentRecovery": {"token": "a" * 32},
+    }})
+    claimed = await claim_task(repo, await repo.get("tasks", "task"), "node")
+    assert claimed["runId"] != "old-run" and claimed["scheduledBudgetRunId"] == "old-run"
+    assert "sessionId" not in claimed and "deploymentRecovery" not in claimed
+    assert (await repo.db.budgets.find_one({"_id": "old-run:periodic"}))["attempts"] == 2

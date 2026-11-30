@@ -77,7 +77,9 @@ jobs:
       - name: 验证断电后归档收据与损坏材料隔离恢复
         run: python scripts/verify_archive_receipt_recovery.py --mongo-uri "$MONGO_URI"
       - name: 验证受控部署文件证明与原子回收
-        run: python scripts/verify_deployment_recovery.py
+        run: |
+          python scripts/verify_deployment_recovery.py
+          python scripts/verify_deployment_container_recovery.py
       - name: 验证节点时差不影响接收心跳与任务准入
         run: python scripts/verify_node_heartbeat_clock.py
       - name: 验证Coredump发现幂等及资源存在筛选索引

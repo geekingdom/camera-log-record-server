@@ -205,8 +205,11 @@ async def claim_task(repo, task, node_id, *, lease=None, occupied=0):
                      "scheduledBudgetRunId": budget_run_id},
             "$inc": {"generation": 1},
         }
+        # 每次领取提升物理代次，不能继承旧会话/预备标记；文件级历史证明仍保留。
+        claim_update["$unset"] = {"sessionId": "", "deploymentRecovery": ""}
         if not resuming:
-            claim_update["$unset"] = {"scheduledBudgetResetPending": ""}
+            claim_update["$unset"]["scheduledBudgetResetPending"] = ""
+
         if current.get("failoverExcludedNodeId"):
             claim_update.setdefault("$unset", {}).update({
                 "failoverExcludedNodeId": "", "failoverFromNodeId": "", "failoverReason": "",
@@ -230,12 +233,18 @@ async def claim_task(repo, task, node_id, *, lease=None, occupied=0):
                 {"$unset": {"claimToken": ""}},
                 session=session,
             )
+        run_update = {
+            "$set": {"nodeId": node_id, "generation": claimed["generation"]},
+            "$setOnInsert": {"id": run_id, "taskId": task["id"], "startedAt": now()},
+        }
+        if resuming:
+            # 同一 run 的旧代次标记只能用于已停止的会话，不能随暂停恢复跨 generation。
+            run_update["$unset"] = {
+                "sessionId": "", "deploymentClosedProof": "", "deploymentRecovery": "",
+            }
         await db.runs.update_one(
             {"id": run_id},
-            {
-                "$set": {"nodeId": node_id, "generation": claimed["generation"]},
-                "$setOnInsert": {"id": run_id, "taskId": task["id"], "startedAt": now()},
-            },
+            run_update,
             upsert=True,
             session=session,
         )

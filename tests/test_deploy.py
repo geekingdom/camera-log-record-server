@@ -294,12 +294,20 @@ if [ "$1" = compose ]; then
     fi
   done
   phase=""
+  previous=""
+  token=""
   for value in "$@"; do
-    [ "$value" = prepare ] && phase=prepare
-    [ "$value" = complete ] && phase=complete
+    [ "$value" = begin ] && phase=begin
+    [ "$value" = finalize ] && phase=finalize
+    [ "$previous" = --token ] && token="$value"
+    previous="$value"
   done
   if [ -n "$phase" ]; then
-    if [ "$phase" = prepare ]; then echo '{"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","prepared":1}'; else echo '{"proved":1,"released":1}'; fi
+    if [ "$phase" = begin ]; then
+      printf '{"token":"%s","expectedInstance":"mock-instance","nodeId":"config-worker","prepared":1}\\n' "$token"
+    else
+      echo '{"proved":1,"released":1}'
+    fi
     exit 0
   fi
   for value in "$@"; do
@@ -318,8 +326,10 @@ if [ "$1" = compose ]; then
   done
   for value in "$@"; do [ "$value" = exec ] && exit 0; done
 fi
+if [ "$1" = exec ]; then echo '{"instanceId":"mock-instance"}'; exit 0; fi
+if [ "$1" = stop ]; then printf 'stopped' > "$MOCK_LOG.worker-state"; exit 0; fi
 if [ "$1" = inspect ]; then
-  case "$3" in *Health*) [ "$MOCK_HEALTH" = 1 ] && echo healthy || echo unhealthy ;; *)
+  case "$3" in *StartedAt*) echo 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 2026-11-30T00:00:00Z' ;; *Health*) [ "$MOCK_HEALTH" = 1 ] && echo healthy || echo unhealthy ;; *)
     if [ -f "$MOCK_LOG.worker-state" ] && [ "$(cat "$MOCK_LOG.worker-state")" = stopped ]; then echo false; else echo running; fi ;;
   esac
   exit 0

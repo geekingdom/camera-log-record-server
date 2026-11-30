@@ -138,58 +138,101 @@ def test_database_health_requires_all_one_shot_jobs_to_exit_successfully(monkeyp
 
 
 def test_worker_deploy_proves_old_container_stop_before_completing_recovery(monkeypatch):
-    """受控替换顺序固定：新镜像准备、停止并 inspect，再写 token 关闭证明并启动新容器。"""
+    """新协议必须绑定精确旧实例，并按完整容器 ID 停止后才 finalize。"""
     calls = []
+
+    full_id = "a" * 64
 
     def fake_run(command, _deadline, **_kwargs):
         calls.append(command)
         if command[-3:] == ["ps", "-q", "worker"]:
             return subprocess.CompletedProcess(command, 0, "old-worker\n", "")
+        if command[:2] == ["docker", "inspect"] and command[3] == "{{.Id}} {{.State.StartedAt}}":
+            return subprocess.CompletedProcess(command, 0, full_id + " 2026-11-30T00:00:00Z\n", "")
         if command[:2] == ["docker", "inspect"]:
             return subprocess.CompletedProcess(command, 0, "false\n", "")
+        if command[:3] == ["docker", "exec", full_id]:
+            return subprocess.CompletedProcess(command, 0, '{"ready": true, "instanceId": "old-instance"}\n', "")
         if "camera_logs.node.deployment_recovery" in command:
             phase = command[command.index("camera_logs.node.deployment_recovery") + 1]
             token = "a" * 32
-            payload = {"token": token, "prepared": 1} if phase == "prepare" else {"token": token, "proved": 1}
+            payload = ({"token": token, "nodeId": "node", "expectedInstance": "old-instance", "prepared": 1}
+                       if phase == "begin" else {"token": token, "proved": 1})
             return subprocess.CompletedProcess(command, 0, json.dumps(payload) + "\n", "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(component, "_run", fake_run)
+    monkeypatch.setattr(component.secrets, "token_hex", lambda _size: "a" * 32)
     result = component.deploy_worker_with_recovery(["docker", "compose"], 10)
 
-    prepare = next(index for index, command in enumerate(calls) if command[-1] == "prepare")
-    stop = next(index for index, command in enumerate(calls) if command[-2:] == ["stop", "worker"])
-    inspect = next(index for index, command in enumerate(calls) if command[:2] == ["docker", "inspect"])
-    complete = next(index for index, command in enumerate(calls) if command[-3] == "complete")
+    begin = next(index for index, command in enumerate(calls)
+                 if "camera_logs.node.deployment_recovery" in command and "begin" in command)
+    stop = next(index for index, command in enumerate(calls) if command[:3] == ["docker", "stop", "--time"])
+    inspect = next(index for index, command in enumerate(calls)
+                   if index > stop and command[:2] == ["docker", "inspect"] and command[-1] == full_id)
+    finalize = next(index for index, command in enumerate(calls)
+                    if "camera_logs.node.deployment_recovery" in command and "finalize" in command)
     start = next(index for index, command in enumerate(calls) if command[-3:] == ["up", "--detach", "worker"])
-    assert prepare < stop < inspect < complete < start
+    assert begin < stop < inspect < finalize < start
+    assert calls[stop][-1] == full_id
+    assert "--expected-instance" in calls[begin] and "old-instance" in calls[begin]
     assert result["proved"] == 1
 
 
-def test_worker_recovery_prepare_and_complete_receive_full_phase_timeout(monkeypatch):
-    """prepare/complete 可超过健康探测十秒，停止仍受120秒宽限期加余量约束。"""
+def test_worker_recovery_lets_backend_reject_stopped_new_journal_without_durable_begin(monkeypatch, tmp_path):
+    """host 落盘前崩溃时仍调用 finalize，由后端 marker 安全拒绝并保留现场。"""
+    journal = tmp_path / ".worker-deployment-recovery.json"
+    journal.write_text(json.dumps({
+        "token": "a" * 32, "container": "a" * 64, "instance": "old-instance",
+        "startedAt": "2026-11-30T00:00:00Z", "compose": ["docker", "compose"],
+    }))
+
+    def fake_run(command, _deadline, **_kwargs):
+        if command[:2] == ["docker", "inspect"] and command[3] == "{{.Id}} {{.State.StartedAt}}":
+            return subprocess.CompletedProcess(command, 0, "a" * 64 + " 2026-11-30T00:00:00Z\n", "")
+        if command[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(command, 0, "false\n", "")
+        if "camera_logs.node.deployment_recovery" in command:
+            return subprocess.CompletedProcess(command, 1, "marker missing", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(component, "_run", fake_run)
+    with pytest.raises(RuntimeError, match="finalize阶段失败"):
+        component.deploy_worker_with_recovery(["docker", "compose"], 10, build=False, journal=journal)
+    assert journal.exists()
+
+
+def test_worker_recovery_begin_and_finalize_receive_full_phase_timeout(monkeypatch):
+    """begin/finalize 可超过健康探测十秒，停止仍受120秒宽限期约束。"""
     timeouts = {}
+    full_id = "b" * 64
 
     def fake_run(command, _deadline, **kwargs):
         if command[-3:] == ["ps", "-q", "worker"]:
             return subprocess.CompletedProcess(command, 0, "old-worker\n", "")
+        if command[:2] == ["docker", "inspect"] and command[3] == "{{.Id}} {{.State.StartedAt}}":
+            return subprocess.CompletedProcess(command, 0, full_id + " 2026-11-30T00:00:00Z\n", "")
         if command[:2] == ["docker", "inspect"]:
             return subprocess.CompletedProcess(command, 0, "false\n", "")
+        if command[:3] == ["docker", "exec", full_id]:
+            return subprocess.CompletedProcess(command, 0, '{"ready": true, "instanceId": "old-instance"}\n', "")
         if "camera_logs.node.deployment_recovery" in command:
             phase = command[command.index("camera_logs.node.deployment_recovery") + 1]
             timeouts[phase] = kwargs["command_timeout"]
-            payload = {"token": "a" * 32} if phase == "prepare" else {"proved": 1}
+            payload = ({"token": "a" * 32, "nodeId": "node", "expectedInstance": "old-instance"}
+                       if phase == "begin" else {"proved": 1})
             return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
-        if command[-2:] == ["stop", "worker"]:
+        if command[:3] == ["docker", "stop", "--time"]:
             timeouts["stop"] = kwargs["command_timeout"]
         if command[-3:] == ["up", "--detach", "worker"]:
             timeouts["up"] = kwargs["command_timeout"]
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(component, "_run", fake_run)
+    monkeypatch.setattr(component.secrets, "token_hex", lambda _size: "a" * 32)
     component.deploy_worker_with_recovery(["docker", "compose"], 240, build=False)
 
-    assert timeouts["prepare"] > 10 and timeouts["complete"] > 10
+    assert timeouts["begin"] > 10 and timeouts["finalize"] > 10
     assert timeouts["stop"] == 150 and timeouts["up"] > 10
 
 
@@ -231,43 +274,55 @@ def test_worker_deploy_without_running_container_does_not_create_a_closure_proof
     assert not any("camera_logs.node.deployment_recovery" in command for command in calls)
 
 
-def test_worker_prepare_failure_preserves_safe_tail_diagnostic_and_never_stops(monkeypatch):
-    """prepare 失败需要给出已脱敏尾部证据，且旧容器必须保持运行。"""
+def test_worker_begin_failure_preserves_safe_tail_diagnostic_and_never_stops(monkeypatch):
+    """begin 失败需要给出已脱敏尾部证据，且旧容器必须保持运行。"""
     calls = []
+    full_id = "c" * 64
 
     def fake_run(command, _deadline, **_kwargs):
         calls.append(command)
         if command[-3:] == ["ps", "-q", "worker"]:
             return subprocess.CompletedProcess(command, 0, "old-worker\n", "")
+        if command[:2] == ["docker", "inspect"] and command[3] == "{{.Id}} {{.State.StartedAt}}":
+            return subprocess.CompletedProcess(command, 0, full_id + " 2026-11-30T00:00:00Z\n", "")
+        if command[:3] == ["docker", "exec", full_id]:
+            return subprocess.CompletedProcess(command, 0, '{"ready": true, "instanceId": "old-instance"}\n', "")
         if "camera_logs.node.deployment_recovery" in command:
             return subprocess.CompletedProcess(command, 1, "x" * 1300 + "mongodb://user:password@mongo/test\n{\"TOKEN\":\"private\"}", "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(component, "_run", fake_run)
-    with pytest.raises(RuntimeError, match="prepare阶段失败 exit=1") as error:
+    with pytest.raises(RuntimeError, match="begin阶段失败 exit=1") as error:
         component.deploy_worker_with_recovery(["docker", "compose"], 10, build=False)
 
     assert "password" not in str(error.value) and "private" not in str(error.value)
-    assert not any(command[-2:] == ["stop", "worker"] for command in calls)
+    assert not any(command[:3] == ["docker", "stop", "--time"] for command in calls)
 
 
 def test_worker_deploy_does_not_start_after_supervisor_journal_changes(monkeypatch):
     """complete 报告新 child 已替换旧 journal 时，停止事实不能授权再次启动。"""
     calls = []
+    full_id = "d" * 64
 
     def fake_run(command, _deadline, **_kwargs):
         calls.append(command)
         if command[-3:] == ["ps", "-q", "worker"]:
             return subprocess.CompletedProcess(command, 0, "old-worker\n", "")
+        if command[:2] == ["docker", "inspect"] and command[3] == "{{.Id}} {{.State.StartedAt}}":
+            return subprocess.CompletedProcess(command, 0, full_id + " 2026-11-30T00:00:00Z\n", "")
         if command[:2] == ["docker", "inspect"]:
             return subprocess.CompletedProcess(command, 0, "false\n", "")
+        if command[:3] == ["docker", "exec", full_id]:
+            return subprocess.CompletedProcess(command, 0, '{"ready": true, "instanceId": "old-instance"}\n', "")
         if "camera_logs.node.deployment_recovery" in command:
             phase = command[command.index("camera_logs.node.deployment_recovery") + 1]
-            payload = {"token": "a" * 32} if phase == "prepare" else {"supervisorJournalChanged": 1}
+            payload = ({"token": "a" * 32, "nodeId": "node", "expectedInstance": "old-instance"}
+                       if phase == "begin" else {"supervisorJournalChanged": 1})
             return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(component, "_run", fake_run)
+    monkeypatch.setattr(component.secrets, "token_hex", lambda _size: "a" * 32)
     with pytest.raises(RuntimeError, match="journal 已变化"):
         component.deploy_worker_with_recovery(["docker", "compose"], 10, build=False)
     assert not any(command[-3:] == ["up", "--detach", "worker"] for command in calls)
@@ -293,6 +348,20 @@ def test_deployment_diagnostic_redacts_quoted_prefixed_json_and_mongo_credential
     assert "words\"" not in tail_diagnostic and len(tail_diagnostic) <= 1200
 
 
+def test_recovery_failure_reports_json_reason_counts_without_token(monkeypatch):
+    """后端拒绝 finalize 时保留逐项计数，不能把 token 混入部署错误。"""
+    failure = subprocess.CompletedProcess(
+        ["docker"], 1, '{"token":"private", "missingRun":2, "ownerChanged":1}', "",
+    )
+    monkeypatch.setattr(component, "_run", lambda *_args, **_kwargs: failure)
+
+    with pytest.raises(RuntimeError, match='"missingRun": 2') as error:
+        component._recovery_result(["docker", "compose"], "finalize", time.monotonic() + 5,
+                                   token="a" * 32, expected_instance="old")
+
+    assert "private" not in str(error.value)
+
+
 def test_worker_deploy_replays_journal_only_after_inspect_confirms_stopped(monkeypatch, tmp_path):
     """停止后 complete 暂失败，下一次只能凭同项目 journal 和 Docker 停止事实重放。"""
     journal = tmp_path / ".worker-deployment-recovery.json"
@@ -302,7 +371,7 @@ def test_worker_deploy_replays_journal_only_after_inspect_confirms_stopped(monke
     def fake_run(command, _deadline, **_kwargs):
         calls.append(command)
         if command[:2] == ["docker", "inspect"]:
-            return subprocess.CompletedProcess(command, 0, "false\n", "")
+            return subprocess.CompletedProcess(command, 0, "exited\n", "")
         if "camera_logs.node.deployment_recovery" in command:
             return subprocess.CompletedProcess(command, 0, json.dumps({"token": "a" * 32, "proved": 1}) + "\n", "")
         return subprocess.CompletedProcess(command, 0, "", "")
@@ -321,7 +390,7 @@ def test_worker_deploy_replay_does_not_start_after_supervisor_journal_changes(mo
     def fake_run(command, _deadline, **_kwargs):
         calls.append(command)
         if command[:2] == ["docker", "inspect"]:
-            return subprocess.CompletedProcess(command, 0, "false\n", "")
+            return subprocess.CompletedProcess(command, 0, "exited\n", "")
         if "camera_logs.node.deployment_recovery" in command:
             return subprocess.CompletedProcess(command, 0, json.dumps({"supervisorJournalChanged": 1}), "")
         return subprocess.CompletedProcess(command, 0, "", "")

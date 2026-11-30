@@ -2,12 +2,15 @@
 
 import argparse
 import base64
+import fcntl
 import ipaddress
 import json
 import os
 import re
+import secrets
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -141,15 +144,19 @@ def frontend_backend_ready(config):
         return False
 
 
-def _recovery_result(prefix, phase, deadline, *, token=None):
+def _recovery_result(prefix, phase, deadline, *, token=None, expected_instance=None):
     """用新 Worker 镜像执行一次性恢复阶段，并只接受模块输出的单行 JSON。"""
     command = [*prefix, "run", "--rm", "--no-deps", "worker", "python", "-m",
                "camera_logs.node.deployment_recovery", phase]
     if token is not None:
         command.extend(["--token", token])
+    if expected_instance is not None:
+        command.extend(["--expected-instance", expected_instance])
     result = _run(command, deadline, command_timeout=max(1, deadline - time.monotonic()))
     if result.returncode:
-        raise RuntimeError(f"Worker 部署恢复{phase}阶段失败 exit={result.returncode}；{_diagnostic(result)}")
+        counts = _failure_reason_counts(result)
+        suffix = f"；原因计数：{json.dumps(counts, sort_keys=True)}" if counts else ""
+        raise RuntimeError(f"Worker 部署恢复{phase}阶段失败 exit={result.returncode}；{_diagnostic(result)}{suffix}")
     for line in reversed(result.stdout.splitlines()):
         try:
             payload = json.loads(line)
@@ -158,6 +165,19 @@ def _recovery_result(prefix, phase, deadline, *, token=None):
         if isinstance(payload, dict):
             return payload
     raise RuntimeError(f"Worker 部署恢复{phase}阶段未返回有效证明")
+
+
+def _failure_reason_counts(result):
+    """后端失败仍可能输出 JSON 计数；只展示整数计数，排除令牌等任意文本字段。"""
+    for line in reversed((result.stdout + "\n" + result.stderr).splitlines()):
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(payload, dict):
+            return {key: value for key, value in payload.items()
+                    if isinstance(key, str) and isinstance(value, int) and not isinstance(value, bool) and value}
+    return {}
 
 
 def _diagnostic(result):
@@ -185,6 +205,69 @@ def _stopped_container(container, deadline):
     raise RuntimeError("旧 Worker 容器停止确认超时，未释放任何任务锁")
 
 
+def _container_running(container, deadline):
+    """读取精确容器的运行状态；inspect 失败绝不能被当作已停止。"""
+    result = _run(["docker", "inspect", "--format", "{{.State.Running}}", container], deadline)
+    if result.returncode:
+        raise RuntimeError("无法确认旧 Worker 容器状态")
+    value = result.stdout.strip()
+    if value not in {"true", "false"}:
+        raise RuntimeError("旧 Worker 容器状态格式无效")
+    return value == "true"
+
+
+def _require_exited_container(container, deadline):
+    """旧版 journal 没有实例围栏，只接受 Docker 明确的 exited 终态。"""
+    result = _run(["docker", "inspect", "--format", "{{.State.Status}}", container], deadline)
+    if result.returncode:
+        raise RuntimeError("无法确认旧 Worker 容器状态")
+    if result.stdout.strip() != "exited":
+        raise RuntimeError("旧 Worker 容器尚未确认退出，拒绝重放旧部署恢复记录")
+
+
+def _container_identity(candidate, deadline):
+    """读取完整 ID 与 StartedAt，防止同 ID 容器重启后误操作新进程。"""
+    result = _run(["docker", "inspect", "--format", "{{.Id}} {{.State.StartedAt}}", candidate], deadline)
+    parts = result.stdout.strip().split(maxsplit=1)
+    if result.returncode or len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]) or not parts[1]:
+        raise RuntimeError("无法取得现有 Worker 的精确完整容器 ID")
+    return {"container": parts[0], "startedAt": parts[1]}
+
+
+def _require_same_container(record, deadline):
+    """停止和 finalize 前复核 ID 与启动时间，拒绝触碰重启后的新 Worker 进程。"""
+    actual = _container_identity(record["container"], deadline)
+    if actual != {"container": record["container"], "startedAt": record.get("startedAt")}:
+        raise RuntimeError("旧 Worker 容器已重启或身份变化，保留部署 journal")
+
+
+def _worker_instance(prefix, container, deadline):
+    """在精确旧容器内调用受认证内部端点，读取实例围栏而不输出内部令牌。"""
+    code = '''import json
+from urllib.request import Request, urlopen
+from camera_logs.common.config import Settings
+s = Settings()
+r = Request("http://127.0.0.1:" + str(s.node_port) + "/internal/worker-ready",
+            headers={"Authorization": "Bearer " + s.internal_token})
+with urlopen(r, timeout=3) as response:
+    body = json.load(response)
+if body.get("ready") is not True or not isinstance(body.get("instanceId"), str) or not body["instanceId"]:
+    raise RuntimeError("worker-ready 缺少实例身份")
+print(json.dumps({"instanceId": body["instanceId"]}))'''
+    result = _run(["docker", "exec", container, "python", "-c", code], deadline,
+                  command_timeout=max(1, deadline - time.monotonic()))
+    if result.returncode:
+        raise RuntimeError(f"无法读取旧 Worker 实例身份；{_diagnostic(result)}")
+    try:
+        payload = json.loads(result.stdout.splitlines()[-1])
+        instance = payload["instanceId"]
+    except (IndexError, KeyError, TypeError, ValueError) as error:
+        raise RuntimeError("旧 Worker worker-ready 未返回有效实例身份") from error
+    if not isinstance(instance, str) or not instance:
+        raise RuntimeError("旧 Worker worker-ready 未返回有效实例身份")
+    return instance
+
+
 def _recovery_journal(path, payload=None):
     """原子保存主机侧停机事实，重试不能从数据库标记猜测容器是否已经停止。"""
     if payload is None:
@@ -192,9 +275,17 @@ def _recovery_journal(path, payload=None):
             return None
         return json.loads(path.read_text())
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(payload, sort_keys=True))
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w", encoding="utf-8") as output:
+        json.dump(payload, output, sort_keys=True)
+        output.flush()
+        os.fsync(output.fileno())
     temporary.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
     return payload
 
 
@@ -204,66 +295,135 @@ def _require_safe_supervisor_journal(completed):
         raise RuntimeError("旧 Worker supervisor journal 已变化，保留现场且拒绝启动新容器")
 
 
-def deploy_worker_with_recovery(prefix, timeout, *, build=True, journal=None):
-    """按准备、停止确认、完成的固定顺序替换 Worker，未知容器状态绝不完成恢复。"""
+def _unsafe_reasons(payload):
+    """begin 仅拒绝 supervisor 证明异常；任务计数由 finalize 的最终快照裁决。"""
+    unsafe = ("supervisorJournalUnverified", "supervisorJournalOwnerChanged")
+    return {reason: payload.get(reason, 0) for reason in unsafe if payload.get(reason, 0)}
+
+
+@contextmanager
+def _deployment_lock(journal):
+    """journal 同目录的非阻塞 flock 防止两个部署进程交错停止同一实例。"""
+    if journal is None:
+        yield
+        return
+    lock_path = journal.with_name(journal.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("已有 Worker 部署恢复正在执行，未操作容器") from error
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _start_worker(prefix, timeout, message):
+    """仅在关闭证明成功后启动新 Worker；启动失败可重试，已完成证明留在数据库。"""
+    started_deadline = _phase_deadline(timeout, minimum=30)
+    started = _run([*prefix, "up", "--detach", "worker"], started_deadline,
+                   command_timeout=max(1, started_deadline - time.monotonic()))
+    if started.returncode:
+        raise RuntimeError(message)
+
+
+def _finalize_new_recovery(prefix, timeout, record):
+    """只在 Docker 已确认同一旧容器停止后执行带身份围栏的最终快照。"""
+    _require_same_container(record, _phase_deadline(timeout, minimum=_WORKER_STOP_TIMEOUT_SECONDS))
+    _stopped_container(record["container"], _phase_deadline(timeout, minimum=_WORKER_STOP_TIMEOUT_SECONDS))
+    completed = _recovery_result(prefix, "finalize", _phase_deadline(timeout), token=record["token"],
+                                 expected_instance=record["instance"])
+    _require_safe_supervisor_journal(completed)
+    return completed
+
+
+def _deploy_worker_with_recovery(prefix, timeout, *, build=True, journal=None):
+    """新协议以实例围栏替换精确旧容器；任何不确定状态均保留 journal 和现场。"""
     if build:
         built_deadline = _phase_deadline(timeout)
         built = _run([*prefix, "build", "worker"], built_deadline,
                      command_timeout=max(1, built_deadline - time.monotonic()))
         if built.returncode:
             raise RuntimeError(f"Worker 新镜像构建失败 exit={built.returncode}；{_diagnostic(built)}")
+    pending = _recovery_journal(journal) if journal else None
+    if pending:
+        if pending.get("compose") != prefix:
+            raise RuntimeError("Worker 部署恢复记录不属于当前 Compose 项目或环境")
+        if pending.get("instance") is None:
+            # 兼容已落盘的旧 prepare/complete 格式，不能让它绕过已退出事实。
+            _require_exited_container(pending["container"], _phase_deadline(timeout, minimum=_WORKER_STOP_TIMEOUT_SECONDS))
+            completed = _recovery_result(prefix, "complete", _phase_deadline(timeout), token=pending["token"])
+        else:
+            running = _container_running(pending["container"], _phase_deadline(timeout, minimum=30))
+            if running:
+                _require_same_container(pending, _phase_deadline(timeout))
+                instance = _worker_instance(prefix, pending["container"], _phase_deadline(timeout))
+                if instance != pending["instance"]:
+                    raise RuntimeError("旧 Worker 实例身份已变化，拒绝重放部署恢复记录")
+                begun = _recovery_result(prefix, "begin", _phase_deadline(timeout), token=pending["token"],
+                                         expected_instance=instance)
+                reasons = _unsafe_reasons(begun)
+                if reasons:
+                    raise RuntimeError(f"Worker 部署恢复 begin 阶段存在不安全原因：{json.dumps(reasons, sort_keys=True)}")
+                pending["begun"] = True
+                _recovery_journal(journal, pending)
+                _require_same_container(pending, _phase_deadline(timeout))
+                stopped = _run(["docker", "stop", "--time", "120", pending["container"]],
+                               _phase_deadline(timeout, minimum=_WORKER_STOP_TIMEOUT_SECONDS),
+                               command_timeout=_WORKER_STOP_TIMEOUT_SECONDS)
+                if stopped.returncode:
+                    raise RuntimeError(f"旧 Worker 容器停止失败 exit={stopped.returncode}；{_diagnostic(stopped)}")
+            completed = _finalize_new_recovery(prefix, timeout, pending)
+        _require_safe_supervisor_journal(completed)
+        journal.unlink(missing_ok=True)
+        _start_worker(prefix, timeout, "Worker 恢复完成后启动失败")
+        return completed
+
     current = _run([*prefix, "ps", "-q", "worker"], _phase_deadline(timeout, minimum=30))
     if current.returncode:
         raise RuntimeError("无法读取现有 Worker 容器，未开始部署恢复")
-    old = current.stdout.strip()
-    if not old:
-        pending = _recovery_journal(journal) if journal else None
-        if pending:
-            if pending.get("compose") != prefix:
-                raise RuntimeError("Worker 部署恢复记录不属于当前 Compose 项目或环境")
-            _stopped_container(pending["container"], _phase_deadline(timeout, minimum=_WORKER_STOP_TIMEOUT_SECONDS))
-            completed = _recovery_result(prefix, "complete", _phase_deadline(timeout), token=pending["token"])
-            _require_safe_supervisor_journal(completed)
-            journal.unlink()
-            started_deadline = _phase_deadline(timeout, minimum=30)
-            started = _run([*prefix, "up", "--detach", "worker"], started_deadline,
-                           command_timeout=max(1, started_deadline - time.monotonic()))
-            if started.returncode:
-                raise RuntimeError("Worker 恢复完成后启动失败")
-            return completed
+    candidate = current.stdout.strip()
+    if not candidate:
         # 首次部署没有本次脚本可停止的旧容器，不能把遗留 BLOCKED 任务当成关闭证据。
-        started_deadline = _phase_deadline(timeout, minimum=30)
-        started = _run([*prefix, "up", "--detach", "worker"], started_deadline,
-                       command_timeout=max(1, started_deadline - time.monotonic()))
-        if started.returncode:
-            raise RuntimeError("Worker 首次启动失败")
+        _start_worker(prefix, timeout, "Worker 首次启动失败")
         return {"prepared": 0, "proved": 0, "released": 0, "reason": "NO_RUNNING_OLD_WORKER"}
-    prepared = _recovery_result(prefix, "prepare", _phase_deadline(timeout))
-    token = prepared.get("token")
-    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
-        raise RuntimeError("Worker 部署恢复准备阶段未返回合法令牌")
-    unsafe = ("incompleteOwner", "missingRun", "runSessionConflict", "ownerChanged",
-              "supervisorJournalUnverified", "supervisorJournalOwnerChanged")
-    if any(prepared.get(reason, 0) for reason in unsafe):
-        raise RuntimeError("Worker 部署恢复准备阶段存在无法证明的旧运行，未停止容器")
+    identity = _container_identity(candidate, _phase_deadline(timeout))
+    old = identity["container"]
+    instance = _worker_instance(prefix, old, _phase_deadline(timeout))
+    record = {"token": secrets.token_hex(16), **identity, "instance": instance,
+              "compose": prefix, "begun": False}
     if journal:
-        _recovery_journal(journal, {"token": token, "container": old, "compose": prefix})
-    stopped_deadline = _phase_deadline(timeout, minimum=_WORKER_STOP_TIMEOUT_SECONDS)
-    stopped = _run([*prefix, "stop", "worker"], stopped_deadline,
+        _recovery_journal(journal, record)
+    begun = _recovery_result(prefix, "begin", _phase_deadline(timeout), token=record["token"],
+                             expected_instance=instance)
+    if (begun.get("token") != record["token"] or begun.get("expectedInstance") != instance
+            or not isinstance(begun.get("nodeId"), str) or not begun["nodeId"]):
+        raise RuntimeError("Worker 部署恢复 begin 阶段未返回匹配的令牌、节点或实例身份")
+    reasons = _unsafe_reasons(begun)
+    if reasons:
+        raise RuntimeError(f"Worker 部署恢复 begin 阶段存在不安全原因：{json.dumps(reasons, sort_keys=True)}")
+    record["begun"] = True
+    if journal:
+        _recovery_journal(journal, record)
+    _require_same_container(record, _phase_deadline(timeout))
+    stopped = _run(["docker", "stop", "--time", "120", old],
+                   _phase_deadline(timeout, minimum=_WORKER_STOP_TIMEOUT_SECONDS),
                    command_timeout=_WORKER_STOP_TIMEOUT_SECONDS)
     if stopped.returncode:
         raise RuntimeError(f"旧 Worker 容器停止失败 exit={stopped.returncode}；{_diagnostic(stopped)}")
-    _stopped_container(old, _phase_deadline(timeout, minimum=_WORKER_STOP_TIMEOUT_SECONDS))
-    completed = _recovery_result(prefix, "complete", _phase_deadline(timeout), token=token)
-    _require_safe_supervisor_journal(completed)
+    completed = _finalize_new_recovery(prefix, timeout, record)
     if journal:
         journal.unlink(missing_ok=True)
-    started_deadline = _phase_deadline(timeout, minimum=30)
-    started = _run([*prefix, "up", "--detach", "worker"], started_deadline,
-                   command_timeout=max(1, started_deadline - time.monotonic()))
-    if started.returncode:
-        raise RuntimeError("Worker 新容器启动失败；已写入的关闭证明保留供后续恢复")
+    _start_worker(prefix, timeout, "Worker 新容器启动失败；已写入的关闭证明保留供后续恢复")
     return completed
+
+
+def deploy_worker_with_recovery(prefix, timeout, *, build=True, journal=None):
+    """持有主机 journal 锁执行恢复，避免并行部署穿插 begin、停止和 finalize。"""
+    with _deployment_lock(journal):
+        return _deploy_worker_with_recovery(prefix, timeout, build=build, journal=journal)
 
 
 def deploy(component, project, compose_files, env_file, timeout, *, build=True):

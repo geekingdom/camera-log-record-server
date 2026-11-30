@@ -224,7 +224,7 @@ if [[ "$component" == all ]]; then
   configure_nfs
   # 先完整构建，再替换旧 Worker；后续 up 使用同一镜像，避免刚完成证明的新 Worker 被二次重启。
   "${compose_arguments[@]}" build
-  # 已运行 Worker 必须先由新镜像建立关闭证明，再停止旧容器；首次完整安装没有旧容器，
+  # 已运行 Worker 先绑定精确实例，停止旧容器并确认退出后再生成关闭证明；首次没有旧容器，
   # 仍走下方常规 Compose 启动，不能凭“未发现容器”释放历史 BLOCKED 任务。
   if ! old_worker="$("${compose_arguments[@]}" ps -q worker)"; then
     echo "无法读取现有 Worker 容器，未开始完整部署" >&2

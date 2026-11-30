@@ -97,6 +97,7 @@ def test_node_status_during_restart_keeps_internal_progress_private(client):
     private = {"restartShuttingDown": True, "restartDrainAcknowledgedAt": now(),
                "cleanupProgressVersion": 2, "cleanupProgressUpdatedAt": now(),
                "deploymentSupervisorJournal": {"token": "private-proof", "digest": "private-digest"},
+               "deploymentContainerRecovery": {"token": "private-container-proof", "expectedInstance": "old"},
                "instanceRecoveryVersion": 4}
     client.portal.call(repo.db.nodes.update_one, {"id": "restart-node"}, {"$set": private})
     response = client.get("/api/v1/nodes")

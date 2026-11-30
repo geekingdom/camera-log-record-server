@@ -39,6 +39,7 @@ def public(document):
             "executionToken",
             "workerInstanceId",
             "deploymentSupervisorJournal",
+            "deploymentContainerRecovery",
             "instanceRecoveryVersion",
             "instanceClaimedAt",
             "restartShuttingDown",

@@ -43,7 +43,13 @@
 
 管理员发起的 Worker 受控重启只在目标 Worker 自己的容器或原生服务中执行：父监督进程会原样继承该服务已经生效的环境（完整部署主 Worker 使用 `.env`，独立 Worker 使用 `.env.worker`），并冻结父 Worker 的有效配置供子进程读取，只添加内部监督标记，不会读取 API 服务环境或改写 `NODE_ID`、`NODE_URL`、`MONGO_URI`、`LOG_ROOT`、工作目录、NFS 路径及共享密钥。该操作不会重启 API 或宿主机。
 
-通过 Docker Worker 入口更新已有容器时，部署器固定执行 `prepare -> docker stop -> inspect .State.Running=false -> complete -> up`。`prepare` 会把旧 supervisor journal 的阶段/完整实例身份摘要和旧实例绑定到同一个部署令牌；`complete` 只会在 journal 未被新 child 改写时退役该精确旧证明。任一阶段发现 journal 损坏、实例不符或已变化，入口保留部署恢复记录并拒绝启动新的 Worker，需先排查现场，不能手工删除 journal 或绕过 `inspect`。
+通过 `deploy-all.sh` 或 `deploy-worker.sh` 更新已有 Worker 时，部署器执行 `精确容器身份 → begin → docker stop <旧容器完整ID> → inspect确认退出 → finalize → up`。先在该旧容器内查询带鉴权的 `worker-ready` 取得实例ID，再以节点实例CAS和共享supervisor日志摘要绑定部署令牌。`begin` 撤销新任务准入、保存原始文件预快照；现有会话仍可正常重连，不要求几十个任务同时静止。Docker确认同一容器、同一启动代次退出后，`finalize` 才在事务内复读最终任务/会话/文件、写关闭证明并释放可恢复任务。暂停和停止意图保留，定时命令预算沿用既有恢复规则；不要求先手动重启、迁移或停止所有任务。
+
+单节点部署时，采集会在旧容器退出至新Worker就绪期间中断，任务保留运行意图，待原节点恢复后重新领取；不依赖另一节点才能完成升级。多节点时，只有旧连接关闭证明成立后才放行任务，调度器按健康、资源范围、容量和存储准入选择其他节点或恢复后的原节点；不保证回迁到原节点。不具备条件时保留待调度，不重复采集。两种模式均保留暂停/停止意图及已消耗定时预算；`deploy-all.sh`还会更新API等服务，不承诺零中断。
+
+部署记录与 `.env` 或 `.env.worker` 位于同一目录，按Compose项目隔离，并以文件及目录fsync持久化；部署期间持有主机文件锁。中断后使用**原命令、原配置文件和原项目名**再次执行，自动核验旧容器启动身份并重放未完成阶段。不能删除该记录或supervisor日志来绕过保护。旧格式prepare/complete记录仍按旧容器已退出的证据重放。新协议要求旧Worker支持返回实例ID的内部ready端点和完整supervisor日志（现有受控重启版本已具备）；缺失身份证据时明确拒绝，不把失联当退出。
+
+最终快照仍存在 `missingRun`、`runSessionConflict` 或不完整owner时，错误会列出具体原因和数量，并保留恢复记录；Mongo、磁盘或Docker故障应先恢复基础设施，再重试原部署命令。并发人工重启、另一实例接管或容器被重新启动时，身份检查会拒绝越权恢复。部署失败保留已有数据；`begin` 后失败可能保持节点暂停新准入，原有采集仍运行，重新执行原部署流程可继续。该机制不承诺硬件或存储故障下必定完成，也不能恢复强制停止前尚未持久化的字节。
 
 Docker 镜像构建默认使用公司 pip 制品库，可通过 `PIP_INDEX_URL` 与 `PIP_TRUSTED_HOST` 自定义；两项只用于构建依赖，不会进入运行容器环境。外部 CI 示例：`PIP_INDEX_URL=https://pypi.org/simple PIP_TRUSTED_HOST=pypi.org ./deploy-all.sh`。
 

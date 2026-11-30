@@ -128,6 +128,138 @@ async def test_prepare_rejects_incomplete_or_mismatched_run_identity(tmp_path, m
     assert "deploymentRecovery" not in await repo.db.runs.find_one({"id": "run"})
 
 
+async def test_prepare_reads_current_owner_for_each_candidate_after_bulk_session_switch(tmp_path, monkeypatch):
+    """扫描后的合法换会话不能让旧快照阻塞同节点其它任务的部署冻结。"""
+    repo = repository(tmp_path)
+    for index in range(64):
+        task_id, run_id = f"task-{index}", f"run-{index}"
+        await repo.db.tasks.insert_one({
+            "id": task_id, "runId": run_id, "nodeId": "worker-old", "generation": index + 1,
+            "sessionId": f"session-old-{index}", "desiredState": "RUNNING", "status": "COLLECTING",
+            "controlClaimVersion": index, "controlOperationId": f"control-old-{index}",
+        })
+        await repo.db.runs.insert_one({
+            "id": run_id, "taskId": task_id, "nodeId": "worker-old", "generation": index + 1,
+            "sessionId": f"session-old-{index}",
+        })
+
+    switched = False
+
+    async def switch_sessions_before_first_transaction(_repo, callback):
+        nonlocal switched
+        if not switched:
+            switched = True
+            for index in range(64):
+                desired_state = "PAUSED" if index == 1 else "STOPPED" if index == 2 else "RUNNING"
+                task_id, run_id = f"task-{index}", f"run-{index}"
+                await repo.db.tasks.update_one({"id": task_id}, {"$set": {
+                    "sessionId": f"session-new-{index}", "desiredState": desired_state,
+                    "controlClaimVersion": index + 100, "controlOperationId": f"control-new-{index}",
+                }})
+                await repo.db.runs.update_one({"id": run_id}, {"$set": {"sessionId": f"session-new-{index}"}})
+        return await callback(None)
+
+    monkeypatch.setattr(audited_mutations, "mutation_transaction", switch_sessions_before_first_transaction)
+
+    prepared = await prepare_deployment_recovery(repo, "worker-old", token="5" * 32)
+
+    assert prepared["candidates"] == prepared["prepared"] == 64
+    for index in range(64):
+        task = await repo.db.tasks.find_one({"id": f"task-{index}"})
+        run = await repo.db.runs.find_one({"id": f"run-{index}"})
+        assert task["deploymentRecovery"]["sessionId"] == f"session-new-{index}"
+        assert run["deploymentRecovery"]["sessionId"] == f"session-new-{index}"
+        assert task["deploymentRecovery"]["controlClaimVersion"] == index + 100
+        assert task["deploymentRecovery"]["desiredState"] == (
+            "PAUSED" if index == 1 else "STOPPED" if index == 2 else "RUNNING"
+        )
+
+
+async def test_prepare_rejects_missing_run_after_reading_current_task_owner(tmp_path, monkeypatch):
+    """当前任务虽有完整 owner，但 run 已消失时不得写入单侧部署恢复标记。"""
+    repo = repository(tmp_path)
+    await insert_owned_run(repo)
+    await repo.db.runs.delete_one({"id": "run"})
+    monkeypatch.setattr(audited_mutations, "mutation_transaction", transactionless)
+
+    prepared = await prepare_deployment_recovery(repo, "worker-old", token="6" * 32)
+
+    assert prepared["missingRun"] == 1
+    assert "deploymentRecovery" not in await repo.db.tasks.find_one({"id": "task"})
+
+
+async def test_sessionless_prepare_requires_explicit_instance_fenced_opt_in(tmp_path, monkeypatch):
+    """未启动会话默认仍拒绝，确认旧实例已退出时才允许精确 PENDING run 留下 marker。"""
+    repo = repository(tmp_path)
+    await insert_owned_run(repo, session=None)
+    await repo.db.tasks.update_one({"id": "task"}, {"$set": {"status": "PENDING"}})
+    await repo.db.nodes.insert_one({"id": "worker-old", "workerInstanceId": "old-instance"})
+    monkeypatch.setattr(audited_mutations, "mutation_transaction", transactionless)
+
+    ordinary = await prepare_deployment_recovery(repo, "worker-old", token="7" * 32)
+    assert ordinary["incompleteOwner"] == 1
+    assert "deploymentRecovery" not in await repo.db.tasks.find_one({"id": "task"})
+
+    await repo.db.tasks.update_one({"id": "task"}, {"$unset": {"sessionId": ""}})
+    await repo.db.runs.update_one({"id": "run"}, {"$unset": {"sessionId": ""}})
+    unfenced = await prepare_deployment_recovery(repo, "worker-old", token="a" * 32, allow_sessionless=True)
+    assert unfenced["incompleteOwner"] == 1
+    assert "deploymentRecovery" not in await repo.db.tasks.find_one({"id": "task"})
+
+    prepared = await prepare_deployment_recovery(
+        repo, "worker-old", token="8" * 32, expected_instance="old-instance", allow_sessionless=True,
+    )
+    completed = await complete_deployment_recovery(repo, "worker-old", "8" * 32, expected_instance="old-instance")
+
+    task = await repo.db.tasks.find_one({"id": "task"})
+    run = await repo.db.runs.find_one({"id": "run"})
+    assert prepared["prepared"] == completed["proved"] == completed["released"] == 1
+    assert run["deploymentClosedProof"]["sessionId"] is None and run.get("endedAt") is not None
+    assert run.get("deploymentRecovery") is None
+    assert task["nodeId"] is None and task["status"] == "STOPPED"
+    assert (await repo.db.commands.find_one({"id": "sending"}))["status"] == "UNKNOWN"
+    assert (await repo.db.commands.find_one({"id": "queued"}))["status"] == "CANCELLED"
+
+
+async def test_sessionless_prepare_rejects_run_with_real_session(tmp_path, monkeypatch):
+    """无会话任务不能借允许开关冻结已有真实会话的 run。"""
+    repo = repository(tmp_path)
+    await insert_owned_run(repo, session=None, run_session="real-session")
+    await repo.db.tasks.update_one({"id": "task"}, {"$set": {"status": "PENDING"}})
+    await repo.db.nodes.insert_one({"id": "worker-old", "workerInstanceId": "old-instance"})
+    monkeypatch.setattr(audited_mutations, "mutation_transaction", transactionless)
+
+    prepared = await prepare_deployment_recovery(
+        repo, "worker-old", token="9" * 32, expected_instance="old-instance", allow_sessionless=True,
+    )
+
+    assert prepared["runSessionConflict"] == 1
+    assert "deploymentRecovery" not in await repo.db.tasks.find_one({"id": "task"})
+    assert "deploymentRecovery" not in await repo.db.runs.find_one({"id": "run"})
+
+
+async def test_prepare_skips_candidate_that_departed_target_node_after_scan(tmp_path, monkeypatch):
+    """扫描后已迁走的任务由后继负责，prepare 只记录正常 skip 而不触碰它。"""
+    repo = repository(tmp_path)
+    await insert_owned_run(repo)
+    moved = False
+
+    async def move_before_transaction(_repo, callback):
+        nonlocal moved
+        if not moved:
+            moved = True
+            await repo.db.tasks.update_one({"id": "task"}, {"$set": {"nodeId": "worker-new"}})
+        return await callback(None)
+
+    monkeypatch.setattr(audited_mutations, "mutation_transaction", move_before_transaction)
+
+    prepared = await prepare_deployment_recovery(repo, "worker-old", token="b" * 32)
+
+    assert prepared["candidates"] == prepared["ownerDeparted"] == 1
+    task = await repo.db.tasks.find_one({"id": "task"})
+    assert task["nodeId"] == "worker-new" and "deploymentRecovery" not in task
+
+
 async def test_complete_old_proof_does_not_touch_successor_run_or_lock(tmp_path, monkeypatch):
     """部署停止期间已迁移的新运行不妨碍旧文件证明，且后继归属与锁不变。"""
     repo = repository(tmp_path)
@@ -198,3 +330,30 @@ async def test_controlled_deployment_never_retires_replaced_supervisor_journal(t
     assert completed["supervisorJournalChanged"] == 1
     assert supervisor_journal_path(repo.settings).read_text()
     assert (await repo.db.nodes.find_one({"id": "worker-old"}))["deploymentSupervisorJournal"]["token"] == "4" * 32
+
+
+async def test_paused_container_exit_resolves_sending_without_resending(tmp_path, monkeypatch):
+    """已物理退出的暂停运行不能永久显示发送中，预算不回滚且不重发未知命令。"""
+    repo = repository(tmp_path)
+    await insert_owned_run(repo, desired_state="PAUSED")
+    monkeypatch.setattr(audited_mutations, "mutation_transaction", transactionless)
+    await prepare_deployment_recovery(repo, "worker-old", token="a" * 32)
+    await complete_deployment_recovery(repo, "worker-old", "a" * 32)
+    assert (await repo.db.commands.find_one({"id": "sending"}))["status"] == "UNKNOWN"
+    assert (await repo.db.commands.find_one({"id": "queued"}))["status"] == "CANCELLED"
+    assert (await repo.db.tasks.find_one({"id": "task"}))["runId"] == "run"
+
+
+async def test_already_archived_file_retires_stale_preparation_marker(tmp_path, monkeypatch):
+    """原文件已归档为READY时不再需要raw关闭证明，但旧临时marker应精确清除。"""
+    repo = repository(tmp_path)
+    await insert_owned_run(repo)
+    monkeypatch.setattr(audited_mutations, "mutation_transaction", transactionless)
+    await repo.db.files.insert_one({"id": "file", "taskId": "task", "runId": "run", "nodeId": "worker-old",
+        "sessionId": "session-old", "path": "/logs/original.log", "status": "OPEN"})
+    await prepare_deployment_recovery(repo, "worker-old", token="b" * 32)
+    await repo.db.files.update_one({"id": "file"}, {"$set": {"status": "READY", "path": "/logs/archive.tar.gz"}})
+    await complete_deployment_recovery(repo, "worker-old", "b" * 32)
+    stored = await repo.db.files.find_one({"id": "file"})
+    assert "deploymentRecovery" not in stored
+    assert stored["status"] == "READY" and stored["path"] == "/logs/archive.tar.gz"
