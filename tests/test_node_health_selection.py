@@ -98,6 +98,47 @@ def test_archive_backlog_warns_without_disconnecting_collection():
     assert rank_nodes([delayed], {})[0][1] == "archive"
 
 
+def test_archive_recovery_blocker_is_health_warning_not_budget_advice():
+    """收据/完整性阻断必须在心跳健康中明确可见，且不阻止既有采集。"""
+    blocked = node("archive-recovery")
+    blocked["performanceStatus"] = {"archives": {
+        "pendingJobs": 2, "waitingJobs": 0, "recoveryBlockedJobs": 2,
+        "recoveryError": "收据完整性校验失败",
+    }}
+
+    reasons = node_health(blocked)["reasons"]
+    assert node_health(blocked)["status"] == "WARNING"
+    assert any("恢复受阻 2 个：收据完整性校验失败" in reason for reason in reasons)
+    assert not resource_pressure(blocked)
+
+
+def test_archive_recovery_blocker_does_not_masquerade_as_budget_waiting():
+    """最老目标若均为安全受阻项，不能再建议调高后台读取预算。"""
+    blocked = node("archive-recovery-only")
+    blocked["performanceStatus"] = {"archives": {
+        "pendingJobs": 1, "waitingJobs": 0, "runningJobs": 0, "oldestSeconds": 301,
+        "recoveryBlockedJobs": 1, "recoveryError": "收据结构无效",
+    }}
+
+    reasons = node_health(blocked)["reasons"]
+    assert len(reasons) == 1
+    assert "恢复受阻 1 个：收据结构无效" in reasons[0]
+    assert "读取预算" not in reasons[0]
+
+
+def test_archive_recovery_blocker_does_not_attribute_its_age_to_other_waiting_jobs():
+    """受阻目标与普通等待混合时，全部 pending 的年龄也不能触发错误预算建议。"""
+    blocked = node("archive-recovery-mixed")
+    blocked["performanceStatus"] = {"archives": {
+        "pendingJobs": 2, "waitingJobs": 1, "runningJobs": 0, "oldestSeconds": 301,
+        "recoveryBlockedJobs": 1, "recoveryError": "收据结构无效",
+    }}
+
+    reasons = node_health(blocked)["reasons"]
+    assert len(reasons) == 1
+    assert "恢复受阻 1 个：收据结构无效" in reasons[0]
+
+
 @pytest.mark.usefixtures("mock_claim_transaction")
 async def test_claim_rechecks_pressure_before_creating_run_or_lock(tmp_path):
     repo = await _repository(tmp_path)

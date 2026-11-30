@@ -23,6 +23,7 @@ from pymongo import ReturnDocument
 
 from camera_logs.common.database import now
 from camera_logs.common.presentation_time import utc_iso
+from camera_logs.logs.archive_manifest_recovery import ManifestDeferred, blocked_manifests, read_manifest
 from camera_logs.logs.archive_spool import load as load_archive_spool
 from camera_logs.logs.archive_spool import persist as persist_archive_spool
 from camera_logs.logs.catalog_identity import file_identity
@@ -91,14 +92,17 @@ def _remove_empty_log_ancestors(root: Path, archive: Path) -> None:
             return
 
 
-def _pending_segments(path: Path) -> list[dict[str, Any]] | None:
-    """读取待提交清单；格式损坏交由压缩器拒绝，维护不把它误作已完成归档。"""
-    pending = _pending_path(path)
-    if not pending.is_file() or pending.stat().st_size > 1024 * 1024:
-        return None
-    value = json.loads(pending.read_text(encoding="utf-8"))
+def _read_pending_manifest(path: Path) -> list[dict[str, Any]]:
+    """先校验恢复清单结构，损坏项不占压缩进程槽位，不清理任何原始文件。"""
+    if path.stat().st_size > 1024 * 1024:
+        raise ValueError("archive pending manifest too large")
+    value = json.loads(path.read_text(encoding="utf-8"))
     segments = value.get("segments") if isinstance(value, dict) else None
-    return segments if isinstance(value, dict) and value.get("formatVersion") == 1 and isinstance(segments, list) and segments else None
+    if (not isinstance(value, dict) or value.get("formatVersion") != 1
+            or not isinstance(segments, list) or not segments
+            or any(not isinstance(item, dict) for item in segments)):
+        raise ValueError("invalid archive pending manifest")
+    return segments
 
 
 async def _pending_is_active(repo: Any, segments: list[dict[str, Any]]) -> bool:
@@ -440,7 +444,8 @@ def _scanned_pending_archives(root: Path, spool_root: Path | None = None,
         parent = Path(directory)
         for name in files:
             path = parent / name
-            if name.endswith(".tar.gz.catalog.pending.json"):
+            if (name.endswith(".tar.gz.catalog.pending.json")
+                    or re.fullmatch(r".+\.tar\.gz\.catalog\.pending\.json\.[0-9a-f]{32}\.ack", name)):
                 receipts.append(path)
             elif name.endswith(".tar.gz.pending.json"):
                 pending_journals.append(path)
@@ -464,6 +469,18 @@ def _members_and_archive_bytes(path: Path) -> tuple[list[dict[str, Any]], int]:
 async def pump_pending_archives(repo: Any) -> int:
     """每五秒独立补充持久归档槽位，避免历史 tar 校验或索引回填饿死 spool。"""
     spools, pending_journals, modified, receipts = await job_thread(_scanned_pending_archives, _root(repo), **_spool_scan_options(repo))
+    from camera_logs.logs.archive_catalog_recovery import restore_acknowledgements
+    acknowledgements = [path for path in receipts if path.name.endswith(".ack")]
+    receipts = [path for path in receipts if not path.name.endswith(".ack")]
+    restored = await restore_acknowledgements(acknowledgements)
+    for receipt in restored:
+        try:
+            modified[receipt] = (await job_thread(receipt.stat)).st_mtime
+        except FileNotFoundError:
+            continue
+        receipts.append(receipt)
+    receipts = sorted(set(receipts))
+    remaining_acks = await job_thread(lambda: [path for path in acknowledgements if path.is_file()])
     from camera_logs.node.performance_runtime import archive_spool_snapshot
     pending_targets: dict[Path, float] = {}
     scheduled = 0
@@ -474,6 +491,12 @@ async def pump_pending_archives(repo: Any) -> int:
             key = target.resolve()
             pending_targets[key] = min(pending_targets.get(key, stamp), stamp)
 
+    ack_targets = {}
+    for claimed in remaining_acks:
+        target = claimed.with_name(claimed.name.partition(".catalog.pending.json.")[0]).resolve()
+        record_pending(target, claimed)
+        ack_targets[target] = "ACK_RESTORE_FAILED"
+
     # 新 spool 与旧事务清单共用年龄顺序，避免升级遗留清单永远排在新格式之后。
     spool_paths = set(spools)
     candidates = sorted([*spools, *pending_journals],
@@ -481,14 +504,17 @@ async def pump_pending_archives(repo: Any) -> int:
     for source in candidates:
         try:
             if source in spool_paths:
-                target, _ = await asyncio.to_thread(load_archive_spool, source)
+                target, _ = await read_manifest(_root(repo), source, load_archive_spool)
                 _contained(repo, target)
                 record_pending(target, source)
                 scheduled += int(schedule_pending_archive(source, recovery=True) is not None)
             else:
                 target = Path(str(source).removesuffix(".pending.json"))
                 record_pending(target, source)
+                await read_manifest(_root(repo), source, _read_pending_manifest)
                 scheduled += int(schedule_recovery_archive(target) is not None)
+        except ManifestDeferred:
+            record_pending(source if source in spool_paths else target, source)
         except FileNotFoundError:
             # 扫描与打开之间发布器可能完成同一 spool；NFS 属性缓存下不能依赖
             # exists() 复判。这里的读取只触及 spool 本身，打开失败即代表该候选
@@ -498,7 +524,7 @@ async def pump_pending_archives(repo: Any) -> int:
         except Exception:
             record_pending(source, source)
             logger.exception("归档持久清单补充登记失败 path=%s", source)
-    from camera_logs.logs.archive_catalog_recovery import reconcile_receipts
+    from camera_logs.logs.archive_catalog_recovery import reconcile_receipts, recovery_blocked_targets
     compression_targets = set(pending_targets)
     for receipt in receipts:
         record_pending(Path(str(receipt).removesuffix(".catalog.pending.json")), receipt)
@@ -509,6 +535,17 @@ async def pump_pending_archives(repo: Any) -> int:
     current = now().timestamp()
     oldest_seconds = max(0, current - min(pending_targets.values())) if pending_targets else 0
     archive_spool_snapshot(len(pending_targets), oldest_seconds)
+    from camera_logs.node.performance_runtime import archive_recovery_snapshot
+    failures = blocked_manifests(_root(repo), candidates)
+    blocked = {path if path in spool_paths else Path(str(path).removesuffix(".pending.json")): error
+               for path, error in failures.items()}
+    receipt_failures = recovery_blocked_targets(_root(repo), receipts)
+    # 同一小时可能同时有发布清单和目录收据，合并实际目标后再统计。
+    blocked.update(receipt_failures)
+    blocked.update(ack_targets)
+    blocked = {path.resolve(): error for path, error in blocked.items() if path.resolve() in pending_targets}
+    error = next(iter(blocked.values()), None)
+    archive_recovery_snapshot(len(blocked), "恢复材料校验失败，文件已保留；" + error if error else None)
     return scheduled
 
 
@@ -588,7 +625,7 @@ async def recover_orphan_archives(repo: Any) -> int:
 
     for spool in spools:
         try:
-            target, segments = await asyncio.to_thread(load_archive_spool, spool)
+            target, segments = await read_manifest(root, spool, load_archive_spool)
             _contained(repo, target)
             record_pending(target, spool)
             spooled_logs.update(Path(segment["logPath"]).resolve() for segment in segments
@@ -596,6 +633,10 @@ async def recover_orphan_archives(repo: Any) -> int:
             # spool 是已封存的不可变分卷；即便同一会话仍在采集，也可以交给
             # 按目标串行的调度器发布，不能因活动任务让队满漏项永久遗留。
             schedule_pending_archive(spool)
+        except ManifestDeferred:
+            record_pending(spool, spool)
+        except FileNotFoundError:
+            continue
         except Exception:
             # 格式损坏的 spool 不能丢弃，也以自身路径作为一个待人工/后续恢复的作业。
             record_pending(spool, spool)
@@ -608,11 +649,23 @@ async def recover_orphan_archives(repo: Any) -> int:
     paths = set(archives)
     for pending in pending_journals:
         paths.add(Path(str(pending).removesuffix(".pending.json")))
+    # 带目录收据的包交给同一个轻量/单槽恢复器，避免历史维护重复解压损坏包。
+    from camera_logs.logs.archive_catalog_recovery import reconcile_receipts
+    from camera_logs.logs.archive_receipts import receipt_path
+    journal_targets = {Path(str(item).removesuffix(".pending.json")) for item in pending_journals}
+    receipt_targets = await job_thread(lambda: {path for path in paths
+                                               if path not in journal_targets and receipt_path(path).is_file()})
+
+    async def register_receipt(current_repo, target, members, archive_bytes):
+        nonlocal registered
+        registered += await _register_archive_members(current_repo, target, members, archive_bytes)
+
+    await reconcile_receipts(repo, [receipt_path(path) for path in receipt_targets], register_receipt)
     for path in sorted(paths):
-        if "exports" in path.parts:
+        if "exports" in path.parts or path in receipt_targets:
             continue
         try:
-            pending = await asyncio.to_thread(_pending_segments, path)
+            pending = await read_manifest(root, _pending_path(path), _read_pending_manifest) if _pending_path(path).is_file() else None
             if pending is not None:
                 schedule_recovery_archive(path)
                 # 旧提交清单可能还没有 tar；启动阶段只登记恢复作业，下一维护
@@ -633,6 +686,8 @@ async def recover_orphan_archives(repo: Any) -> int:
                 registered += await _register_archive_members(repo, path, members, archive_bytes)
             finally:
                 archive_finished(token)
+        except ManifestDeferred:
+            continue
         except Exception:
             logger.exception("归档恢复失败 path=%s", path)
     return registered

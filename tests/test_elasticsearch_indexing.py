@@ -97,6 +97,33 @@ def test_checkpoint_persistence_and_contained_path(tmp_path):
         source_path(Settings(log_root=tmp_path), {"path": '/etc/passwd'})
 
 
+def test_corrupt_checkpoint_is_discarded_and_restarts_from_zero(tmp_path):
+    """单个检查点损坏只触发同一来源的幂等重放，不能卡住后续索引巡回。"""
+    path = tmp_path / 'state.sqlite'
+    checkpoint = Checkpoints(path)
+    checkpoint.db.execute('INSERT INTO positions VALUES (?, ?)', ('broken-json', '{'))
+    checkpoint.db.execute('INSERT INTO positions VALUES (?, ?)', ('broken-shape', '[]'))
+    checkpoint.db.commit()
+
+    assert checkpoint.get('broken-json') == {'offset': 0, 'chunks': 0}
+    assert checkpoint.get('broken-shape') == {'offset': 0, 'chunks': 0}
+    assert checkpoint.db.execute('SELECT revision FROM positions').fetchall() == []
+    checkpoint.close()
+
+
+def test_prune_guards_json_sql_against_corrupt_checkpoint(tmp_path):
+    """启动前清理遇到截断状态仍须让后续来源进入索引巡回。"""
+    checkpoint = Checkpoints(tmp_path / 'state.sqlite')
+    checkpoint.db.execute('INSERT INTO positions VALUES (?, ?)', ('broken-json', '{'))
+    checkpoint.db.commit()
+    checkpoint.save('recent', {'offset': 10, 'chunks': 1})
+
+    checkpoint.prune(7)
+
+    assert checkpoint.db.execute('SELECT revision FROM positions').fetchall() == [('recent',)]
+    checkpoint.close()
+
+
 def test_archive_members_are_opened_once_in_stream_order_and_failures_continue(tmp_path, monkeypatch):
     """真实多成员 gzip 包只开一次；前成员失败后仍顺序读取后续成员并限速跳过数据。"""
     archive = tmp_path / 'hour.tar.gz'

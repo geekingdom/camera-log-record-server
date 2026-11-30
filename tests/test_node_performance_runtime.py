@@ -53,6 +53,33 @@ def test_archive_snapshot_exposes_disk_waiting_age_to_existing_ui_fields(monkeyp
     assert snapshot["oldestWaitingSeconds"] == 650
 
 
+def test_archive_snapshot_keeps_recovery_blocked_targets_pending_but_not_waiting(monkeypatch):
+    """收据安全错误不应伪装成能靠提高后台预算消化的普通等待。"""
+    monkeypatch.setattr(performance_runtime, "_archives", {})
+    monkeypatch.setattr(performance_runtime, "_disk_archives", {
+        "pendingJobs": 3, "oldestSeconds": 20, "sampledAt": 10,
+    })
+    monkeypatch.setattr(performance_runtime, "_archive_recovery", {"blockedJobs": 5, "error": "收据完整性校验失败"})
+    monkeypatch.setattr(performance_runtime.time, "monotonic", lambda: 10)
+
+    assert performance_runtime.archive_snapshot() == {
+        "pendingJobs": 3, "waitingJobs": 0, "runningJobs": 0, "diskPendingJobs": 3,
+        "oldestSeconds": 20, "oldestWaitingSeconds": 20, "oldestRunningSeconds": 0,
+        "recoveryBlockedJobs": 3, "recoveryError": "收据完整性校验失败",
+    }
+
+
+def test_empty_archive_recovery_snapshot_omits_new_fields(monkeypatch):
+    """旧 Worker/严格字典调用方在无安全恢复错误时不接收额外空字段。"""
+    monkeypatch.setattr(performance_runtime, "_archive_recovery", {"blockedJobs": 4, "error": "旧错误"})
+    performance_runtime.archive_recovery_snapshot(0, "不应保留")
+    monkeypatch.setattr(performance_runtime, "_archives", {})
+    monkeypatch.setattr(performance_runtime, "_disk_archives", {"pendingJobs": 0, "oldestSeconds": 0, "sampledAt": 0})
+
+    assert "recoveryBlockedJobs" not in performance_runtime.archive_snapshot()
+    assert "recoveryError" not in performance_runtime.archive_snapshot()
+
+
 @pytest.fixture(autouse=True)
 def restore_runtime_globals():
     """运行时模块保存进程级预算，测试结束必须恢复避免污染后续采集回归。"""
@@ -61,6 +88,7 @@ def restore_runtime_globals():
     rate, next_at = read_limiter.rate, read_limiter.next_at
     effective, pressured, archives = dict(performance_runtime._effective), performance_runtime._pressured, dict(performance_runtime._archives)
     disk_archives = dict(performance_runtime._disk_archives)
+    archive_recovery = dict(performance_runtime._archive_recovery)
     yield
     buffering.configure(configuration)
     write_io.configure(write_limit)
@@ -70,6 +98,7 @@ def restore_runtime_globals():
     performance_runtime._pressured = pressured
     performance_runtime._archives.clear(); performance_runtime._archives.update(archives)
     performance_runtime._disk_archives = disk_archives
+    performance_runtime._archive_recovery = archive_recovery
 
 
 def worker(telemetry, age=0):

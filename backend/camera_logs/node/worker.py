@@ -11,6 +11,7 @@ import shutil  # noqa: F401 - 保留既有测试替身和第三方运维探针�
 import time
 import uuid
 from datetime import timedelta
+from pathlib import Path
 
 from pymongo import ReturnDocument
 
@@ -497,6 +498,8 @@ class Worker:
 
     def cancel_background_work(self):
         """取消本机后台副作用；调用方随后统一等待，避免泄漏失权协程。"""
+        from camera_logs.logs.archive_catalog_recovery import cancel_reconciler
+        cancel_reconciler(Path(self.repo.settings.log_root))
         for task in [
             *self.jobs,
             *self.manual_jobs.values(),
@@ -520,10 +523,12 @@ class Worker:
 
     async def shutdown_unowned_dispatchers(self):
         """失权且本地连接已确认关闭后停止进程级 I/O，不生成受控完成证明。"""
+        from camera_logs.logs.archive_catalog_recovery import shutdown_reconciler
         from camera_logs.logs.compression import shutdown_compression
         from camera_logs.logs.write_io import shutdown as shutdown_write_io
 
         try:
+            await shutdown_reconciler()
             await shutdown_compression(timeout_seconds=5)
         finally:
             # 失权进程仍可能留在 HTTP 生命周期中，不能依赖 app finally 再补清理。

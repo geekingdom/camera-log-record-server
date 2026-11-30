@@ -21,7 +21,12 @@ const nodes = [
     id: "warning-node", name: "采集节点 B", url: "https://worker-b.example.test", heartbeat: fresh,
     accepting: false, capacity: 8, activeTasks: 8, diskPercent: 92, writeLatencyMs: 460, writeLatencySamples: 5,
     telemetry: { sampledAt: fresh, scope: "RUNTIME", cpuPercent: 87, memoryPercent: 91, networkUploadBytesPerSecond: 512, networkDownloadBytesPerSecond: 1_024 },
-    health: { status: "WARNING", reasons: ["磁盘使用率较高", "写入延迟超过阈值"] },
+    performanceStatus: {
+      state: "NORMAL", effective: { bufferMiB: 64, writeConcurrency: 4, batchKiB: 256, flushIntervalMs: 100, readMiBPerSecond: 50 },
+      archives: { pendingJobs: 1, waitingJobs: 0, runningJobs: 0, oldestSeconds: 301,
+        recoveryBlockedJobs: 1, recoveryError: "收据完整性校验失败" },
+    },
+    health: { status: "WARNING", reasons: ["磁盘使用率较高", "写入延迟超过阈值", "小时归档恢复受阻 1 个：收据完整性校验失败；请修复收据或完整性错误后再恢复"] },
   },
   {
     id: "missing-node", name: "暂无遥测节点", url: "https://worker-c.example.test", heartbeat: fresh,
@@ -72,7 +77,10 @@ try {
   await page.getByText("采集节点 A", { exact: true }).hover();
   await page.getByText("28 ms / 500 ms", { exact: true }).waitFor();
   await page.getByText("460 ms / 200 ms", { exact: true }).waitFor();
-  await page.getByText("磁盘使用率较高；写入延迟超过阈值", { exact: true }).waitFor();
+  await page.getByText("磁盘使用率较高；写入延迟超过阈值；小时归档恢复受阻 1 个：收据完整性校验失败；请修复收据或完整性错误后再恢复", { exact: true }).waitFor();
+  await page.getByText("归档：恢复受阻 1 个：收据完整性校验失败", { exact: true }).waitFor();
+  assert.equal(await page.getByText(/归档：恢复受阻 1 个：收据完整性校验失败/).count(), 1);
+  assert.equal(await page.getByText(/后台读取预算/).count(), 0, "受阻归档不应提示纯后台读取预算");
   await page.getByText("节点已隔离；磁盘使用率过高（96.0%）", { exact: true }).waitFor();
   await page.getByText("严重", { exact: true }).waitFor();
   await page.getByText("尚无新鲜遥测数据，未显示健康结论。", { exact: true }).waitFor();
@@ -110,7 +118,7 @@ try {
     await page.mouse.move(0, 0);
     await page.clock.runFor(300);
     await assertViewport(page, width);
-    await page.screenshot({ path: `${screenshots}/node-dashboard-${width}.png`, fullPage: true, animations: "disabled" });
+    await page.screenshot({ path: `${screenshots}/nov30-archive-blocked-${width}.png`, fullPage: true, animations: "disabled" });
     const tags = await page.locator(".node-state-pill").evaluateAll(items => items.map(item => ({ width: item.getBoundingClientRect().width, text: item.textContent, opacity: getComputedStyle(item).opacity, transform: getComputedStyle(item).transform })));
     assert.ok(tags.every(tag => tag.width >= 45 && Number(tag.opacity) > .9), `状态标签不可读: ${JSON.stringify(tags)}`);
   }

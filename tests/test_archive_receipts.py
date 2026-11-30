@@ -90,6 +90,25 @@ def test_acknowledge_cannot_delete_new_publication(tmp_path):
     assert receipt_path(target).exists()
 
 
+def test_acknowledge_keeps_claimed_receipt_when_restoring_newer_version_fails(tmp_path, monkeypatch):
+    """领取后链接回写失败时，唯一 pending 证据必须保留为可扫描 ACK。"""
+    target, _ = published(tmp_path)
+    old_version = signature(receipt_path(target))
+    document = json.loads(receipt_path(target).read_text())
+    replacement = receipt_path(target).with_suffix('.new')
+    replacement.write_text(json.dumps(document))
+    replacement.replace(receipt_path(target))
+
+    def denied_link(*_args):
+        raise PermissionError('synthetic link failure')
+
+    monkeypatch.setattr('camera_logs.logs.archive_receipts.os.link', denied_link)
+    with pytest.raises(PermissionError, match='synthetic link failure'):
+        acknowledge(target, old_version)
+    assert not receipt_path(target).exists()
+    assert len(list(target.parent.glob('hour.tar.gz.catalog.pending.json.*.ack'))) == 1
+
+
 async def test_late_open_catalog_flush_cannot_overwrite_recovered_ready(tmp_path):
     import asyncio
     repo = repository(tmp_path)

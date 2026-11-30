@@ -708,9 +708,9 @@ async def test_pump_orders_legacy_and_new_spools_together_by_age(tmp_path, monke
     old = tmp_path / "old.tar.gz.pending.json"
     middle = tmp_path / "middle.tar.gz.pending.1.json"
     newest = tmp_path / "new.tar.gz.pending.json"
-    old.write_text('{}')
+    old.write_text(json.dumps({'formatVersion': 1, 'segments': [{}]}))
     middle.write_text(json.dumps({"target": str(tmp_path / "middle.tar.gz"), "segments": [{}]}))
-    newest.write_text('{}')
+    newest.write_text(json.dumps({'formatVersion': 1, 'segments': [{}]}))
     for stamp, path in enumerate((old, middle, newest), start=1):
         os.utime(path, (stamp, stamp))
     calls = []

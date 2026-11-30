@@ -83,11 +83,22 @@ def node_health(node, current=None):
         critical.append("采集或归档目录磁盘压力/采样异常，暂停新采集和后台归档准入")
     if storage_admission.get("downloadBlocked"):
         warnings.append("下载目录磁盘压力/采样异常，暂停新下载；既有采集不受影响")
-    if (performance.get("archives") or {}).get("oldestSeconds", 0) >= 300:
-        archives = performance["archives"]
+    archives = performance.get("archives") or {}
+    blocked_jobs = number(archives.get("recoveryBlockedJobs")) or 0
+    if blocked_jobs:
+        error = archives.get("recoveryError")
+        detail = f"：{error}" if isinstance(error, str) and error else ""
+        warnings.append(f"小时归档恢复受阻 {int(blocked_jobs)} 个{detail}；请修复收据或完整性错误后再恢复")
+    # 现有磁盘快照只携带所有 pending 的最老年龄。存在受阻目标时，无法把该年龄
+    # 安全归因给仍可恢复的排队项，不能据此建议调整后台读取预算。
+    if not blocked_jobs and archives.get("oldestSeconds", 0) >= 300:
         if "waitingJobs" in archives:
-            warnings.append(f"小时归档超过5分钟：排队{archives['waitingJobs']}个、处理中{archives.get('runningJobs', 0)}个；"
-                            "请结合后台读取预算和处理时长排查")
+            waiting, running = number(archives.get("waitingJobs")) or 0, number(archives.get("runningJobs")) or 0
+            if waiting:
+                warnings.append(f"小时归档超过5分钟：排队{int(waiting)}个、处理中{int(running)}个；"
+                                "请结合后台读取预算和处理时长排查")
+            elif running:
+                warnings.append(f"小时归档处理超过5分钟：处理中{int(running)}个；请结合处理时长排查")
         else:
             warnings.append("小时归档等待超过5分钟，请检查磁盘与后台处理预算")
     if input_rate_blocked(node):

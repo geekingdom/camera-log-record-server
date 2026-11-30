@@ -74,6 +74,8 @@ jobs:
         run: python scripts/verify_worker_supervisor_recovery.py
       - name: 验证同节点实例竞争与旧版本受控交接
         run: python scripts/verify_worker_instance_guard.py
+      - name: 验证断电后归档收据与损坏材料隔离恢复
+        run: python scripts/verify_archive_receipt_recovery.py --mongo-uri "$MONGO_URI"
       - name: 验证受控部署文件证明与原子回收
         run: python scripts/verify_deployment_recovery.py
       - name: 验证节点时差不影响接收心跳与任务准入

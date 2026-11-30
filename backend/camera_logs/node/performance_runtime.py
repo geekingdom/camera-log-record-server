@@ -8,6 +8,7 @@ _effective = {"readMiBPerSecond": 50}
 _pressured = False
 _archives = {}
 _disk_archives = {"pendingJobs": 0, "oldestSeconds": 0, "sampledAt": 0}
+_archive_recovery = {"blockedJobs": 0, "error": None}
 
 
 def background_settings():
@@ -38,6 +39,19 @@ def archive_spool_snapshot(pending_jobs: int, oldest_seconds: float) -> None:
                       "sampledAt": time.monotonic()}
 
 
+def archive_recovery_snapshot(blocked_jobs: int, error: str | None) -> None:
+    """记录不能安全恢复的归档目标，仅接受调用方已脱敏的错误类别或说明。
+
+    归档维护循环单独更新此快照，避免改变 ``archive_spool_snapshot`` 的既有双参数
+    接口。受阻目标仍属于磁盘待归档总数，但不能被展示成可通过提高读取预算消化的普通
+    等待项；空数量同时清除旧错误，防止恢复后继续显示陈旧故障。
+    """
+    global _archive_recovery
+    blocked = max(0, blocked_jobs) if isinstance(blocked_jobs, int) and not isinstance(blocked_jobs, bool) else 0
+    safe_error = error.strip()[:160] if blocked and isinstance(error, str) and error.strip() else None
+    _archive_recovery = {"blockedJobs": blocked, "error": safe_error}
+
+
 def archive_snapshot():
     """分别报告排队和执行时间；总耗时保留以兼容旧节点看板的告警合同。"""
     tick = time.monotonic()
@@ -52,17 +66,25 @@ def archive_snapshot():
 
     disk_pending = max(_disk_archives["pendingJobs"], persisted)
     disk_waiting = max(0, disk_pending - persisted_running)
+    # 维护循环只报告已确认仍在本轮总积压中的安全恢复错误，采样交错时不允许负等待数。
+    recovery_blocked = min(_archive_recovery["blockedJobs"], disk_pending + transient)
+    waiting = max(0, disk_waiting + transient_waiting - recovery_blocked)
     # 没有磁盘积压时不能把进程单调时钟的年龄冒充归档等待，引发空闲节点告警。
     disk_oldest = (_disk_archives["oldestSeconds"] + max(0, tick - _disk_archives["sampledAt"])) \
         if _disk_archives["pendingJobs"] else 0
-    return {"pendingJobs": disk_pending + transient,
-            "waitingJobs": disk_waiting + transient_waiting, "runningJobs": len(running),
+    snapshot = {"pendingJobs": disk_pending + transient,
+            "waitingJobs": waiting, "runningJobs": len(running),
             "diskPendingJobs": _disk_archives["pendingJobs"],
             "oldestSeconds": max(oldest([item["queuedAt"] for item in _archives.values()]), disk_oldest),
             "oldestWaitingSeconds": max(oldest([item["queuedAt"] for item in _archives.values()
                                                   if not item["persisted"] and item["runningAt"] is None]),
                                        disk_oldest if disk_waiting else 0),
             "oldestRunningSeconds": oldest(running)}
+    if recovery_blocked:
+        snapshot["recoveryBlockedJobs"] = recovery_blocked
+        if _archive_recovery["error"]:
+            snapshot["recoveryError"] = _archive_recovery["error"]
+    return snapshot
 
 
 async def update_performance(worker, config, write_latency, disk_percent):

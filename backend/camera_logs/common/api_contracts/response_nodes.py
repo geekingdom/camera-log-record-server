@@ -55,6 +55,8 @@ ARCHIVES = obj(
         "pendingJobs": field("integer", "所有尚未完成归档数，包含等待和处理中。"),
         "waitingJobs": field("integer", "等待压缩槽的归档数。"),
         "runningJobs": field("integer", "已取得压缩槽的归档数。"),
+        "recoveryBlockedJobs": field("integer", "因收据结构或完整性安全错误未进入恢复队列的归档目标数；仍计入 pendingJobs，已从 waitingJobs 的普通等待数扣除；为 0 时省略。"),
+        "recoveryError": field("string", "当前受阻目标的安全错误类型或脱敏说明；不包含归档正文、文件路径或凭据；无受阻目标时省略。"),
         "diskPendingJobs": field("integer", "最近磁盘清单扫描的未完成归档数。"),
         "oldestSeconds": field("number", "最老未完成归档自进入队列或最近磁盘 spool 观测起的年龄秒数。"),
         "oldestWaitingSeconds": field("number", "排队项的最长等待秒数。"),

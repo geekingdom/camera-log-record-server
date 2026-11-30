@@ -137,8 +137,10 @@ def create_worker_app(settings=None):
                         await reads.close()
                 finally:
                     try:
+                        from camera_logs.logs.archive_catalog_recovery import shutdown_reconciler
                         from camera_logs.logs.compression import shutdown_compression
 
+                        await shutdown_reconciler()
                         await shutdown_compression(timeout_seconds=5)
                         global_pools_closed = True
                     finally:
