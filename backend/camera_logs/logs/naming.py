@@ -83,3 +83,22 @@ def segment_name_from_source(source_name: str, first_received: object,
         prefix = name[:part_match.start()].rstrip("-") if part_match else Path(name).stem
     prefix = safe_filename_component(prefix, max_utf8_bytes=145, fallback="segment")
     return f"{prefix}-{_received_range(first_received, last_received)}-part-{part:06d}.log"
+
+
+def hour_display_filename(file: dict, number: int) -> str:
+    """派生小时内统一展示名，不改写定位真实tar成员的archiveMember或本地分卷号。
+
+    READY沿用已冻结的时间范围；OPEN仅在首末时间都可靠时更新范围。历史无标准
+    后缀名称附加展示号，缺失名称则使用文件ID，不能猜测设备或真实接收时间。
+    """
+    source = file.get("archiveMember") or file.get("rawFileName") or file.get("archiveName") or file["id"]
+    name = Path(str(source)).name
+    if not file.get("archiveMember") and file.get("rawFileName"):
+        first, last = file.get("firstReceivedAt"), file.get("lastReceivedAt")
+        if _time_component(first) and _time_component(last):
+            name = segment_name_from_source(name, first, last)
+    suffix = f"-part-{number:06d}.log"
+    if re.search(r"-part-\d+\.log$", name):
+        return re.sub(r"-part-\d+\.log$", suffix, name)
+    stem = name.removesuffix(".log")
+    return safe_filename_component(stem, max_utf8_bytes=180, fallback="segment") + suffix

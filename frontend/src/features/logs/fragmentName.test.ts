@@ -2,6 +2,15 @@ import { describe, expect, it } from "vitest";
 import { displayLogFragmentName } from "./fragmentName";
 
 describe("日志片段展示名", () => {
+  it("优先使用小时目录统一分配的展示名，保留实际归档成员身份", () => {
+    expect(displayLogFragmentName({
+      id: "ready-duplicate-part",
+      displayFileName: "任务-192.0.2.9-20261019121841-20261019151008-part-000002.log",
+      archiveMember: "任务-192.0.2.9-20261019121841-20261019151008-part-000001.log",
+      rawFileName: "任务-192.0.2.9-20261019121841-20261019151008-part-000001.log",
+    })).toBe("任务-192.0.2.9-20261019121841-20261019151008-part-000002.log");
+  });
+
   it("优先使用归档成员名，不把小时包名误作片段名", () => {
     expect(displayLogFragmentName({
       id: "ready", archiveName: "任务-192.0.2.9-20261019120000-20261019130000.tar.gz",

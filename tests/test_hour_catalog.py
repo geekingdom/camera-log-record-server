@@ -154,3 +154,53 @@ def test_log_days_month_uses_shanghai_boundaries_and_only_effective_files(client
     assert client.get(path, params={"month": "9999-12"}).status_code == 422
     assert client.get(path).status_code == 422
     assert client.get("/api/v1/tasks/missing/log-days", params={"month": "2026-02"}).status_code == 404
+
+
+def test_hour_display_parts_are_unique_across_nodes_without_rewriting_source():
+    """各节点都从1开始时，对外按小时合并顺序编号，物理成员与目录原编号不变。"""
+    files = [{"id": identifier, "taskId": "task", "hour": "2026-12-02T01:00:00+00:00",
+              "nodeId": node, "segmentNumber": part, "status": "READY", "bytes": 4,
+              "archiveMember": f"设备-192.0.2.1-2026120209{minute:02d}00-2026120209{minute:02d}59-part-{part:06d}.log",
+              "firstReceivedAt": f"2026-12-02T01:{minute:02d}:00+00:00"}
+             for identifier, node, part, minute in [("a1", "a", 1, 1), ("b1", "b", 1, 2), ("a2", "a", 2, 3)]]
+    originals = [file.copy() for file in files]
+    for order in permutations(files):
+        result = summarize_hours(order)[0]["files"]
+        assert [file["id"] for file in result] == ["a1", "b1", "a2"]
+        assert [file["hourPartNumber"] for file in result] == [1, 2, 3]
+        for number, (file, original) in enumerate(zip(result, originals, strict=True), 1):
+            assert file["displayFileName"].endswith(f"-part-{number:06d}.log")
+            assert file["archiveMember"] == original["archiveMember"]
+            assert file["segmentNumber"] == original["segmentNumber"]
+    assert files == originals
+
+
+def test_hour_display_parts_reset_per_hour_and_open_uses_received_range():
+    files = [{"id": str(index), "taskId": "task", "nodeId": "a", "segmentNumber": 9, "status": "OPEN",
+              "hour": f"2026-12-02T0{index}:00:00+00:00",
+              "rawFileName": "设备-192.0.2.1-20261202090000-20261202100000-part-000009.log",
+              "firstReceivedAt": "2026-12-02T01:02:03+00:00", "lastReceivedAt": "2026-12-02T01:04:05+00:00"}
+             for index in (1, 2)]
+    for hour in summarize_hours(files):
+        file = hour["files"][0]
+        assert file["hourPartNumber"] == 1
+        assert file["displayFileName"] == "设备-192.0.2.1-20261202090203-20261202090405-part-000001.log"
+
+
+def test_file_lookup_uses_same_hour_number_as_paginated_catalog(client):
+    """检索从未加载小时跳转详情时也展示统一号，并保持实际tar成员名不变。"""
+    task = client.post("/api/v1/tasks", headers={"Idempotency-Key": "numbered-hours"}, json={
+        "name": "numbered", "protocol": "TELNET_SERIAL", "ip": "127.0.0.1", "port": 9090,
+        "resourceId": "fixture-device"}).json()
+    for number in (1, 2):
+        client.portal.call(client.app.state.repo.db.files.insert_one, {
+            "id": f"numbered-{number}", "taskId": task["id"], "hour": "2026-12-02T01:00:00+00:00",
+            "nodeId": str(number), "status": "READY", "bytes": 10, "segmentNumber": 1,
+            "firstReceivedAt": f"2026-12-02T01:0{number}:00+00:00", "archiveMember": "original-part-000001.log",
+        })
+    catalog = client.get(f'/api/v1/tasks/{task["id"]}/log-hours').json()["items"][0]["files"]
+    response = client.get("/api/v1/log-files/numbered-2")
+    assert response.status_code == 200, response.text
+    assert response.json()["hourPartNumber"] == 2
+    assert response.json()["displayFileName"] == catalog[1]["displayFileName"] == "original-part-000002.log"
+    assert response.json()["archiveMember"] == "original-part-000001.log"

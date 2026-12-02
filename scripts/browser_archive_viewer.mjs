@@ -9,10 +9,15 @@ const task = { id: "archive-task", name: "归档模拟任务", protocol: "SSH", 
   status: "COLLECTING", desiredState: "RUNNING", initialCommands: [], scheduledCommands: [] };
 const archiveMember = "归档模拟任务-192.0.2.8-20260911081501-20260911094508-part-000001.log";
 const file = {
-  id: "archive-file", status: "READY", bytes: 700000,
+  id: "archive-file", nodeId: "node-a", status: "READY", bytes: 700000,
   archiveName: "归档模拟任务-192.0.2.8-20260911080000-20260911090000.tar.gz",
-  archiveMember, rawFileName: "归档模拟任务-192.0.2.8-20260911080000-20260911090000-part-000001.log",
+  archiveMember, displayFileName: archiveMember, hourPartNumber: 1,
+  rawFileName: "归档模拟任务-192.0.2.8-20260911080000-20260911090000-part-000001.log",
   firstReceivedAt: "2026-09-11T08:15:01+08:00", lastReceivedAt: "2026-09-11T09:45:08+08:00",
+};
+const secondDisplayFileName = "归档模拟任务-192.0.2.8-20260911081501-20260911094508-part-000002.log";
+const secondNodeFile = {
+  ...file, id: "archive-file-node-b", nodeId: "node-b", displayFileName: secondDisplayFileName, hourPartNumber: 2,
 };
 const lateFile = { ...file, id: "archive-file-late", archiveMember: "late.log", rawFileName: "late.log" };
 const keyword = "中文命中";
@@ -42,6 +47,7 @@ await context.addInitScript(() => {
 });
 const requests = [];
 const contentRequests = [];
+const contentFileIds = [];
 let delayMetadata = false;
 let searchRequest;
 let finishSearch = false;
@@ -102,7 +108,7 @@ await context.route("**/api/v1/**", async route => {
   if (path === `/api/v1/tasks/${task.id}`) return json(route, task);
   if (path === `/api/v1/tasks/${task.id}/search-index-status`) return json(route, { enabled: false, status: "DISABLED", totalFiles: 0, coveredFiles: 0, coverageComplete: false, latestIndexedHour: null, contiguousCoveredThrough: null, truncated: false, fallback: "RAW_SCAN" });
   if (path === `/api/v1/tasks/${task.id}/log-days`) return json(route, { days: url.searchParams.get("month") === "2026-09" ? ["2026-09-11"] : [] });
-  if (path === `/api/v1/tasks/${task.id}/log-hours`) return json(route, { items: [{ hourId: "hour", hour: "2026-09-11T00:00:00Z", status: "READY", integrity: "VERIFIED", bytes: file.bytes, archiveBytes: 2, files: [file] }], total: 1, page: 1, pageSize: 24 });
+  if (path === `/api/v1/tasks/${task.id}/log-hours`) return json(route, { items: [{ hourId: "hour", hour: "2026-09-11T00:00:00Z", status: "READY", integrity: "VERIFIED", bytes: file.bytes + secondNodeFile.bytes, archiveBytes: 2, files: [file, secondNodeFile] }], total: 1, page: 1, pageSize: 24 });
   if (path === "/api/v1/log-searches" && request.method() === "POST") { searchRequest = request.postDataJSON(); return json(route, { id: "search" }); }
   if (path === "/api/v1/downloads" && request.method() === "POST") {
     downloadRequests.push(request.postDataJSON()); return json(route, { id: `download-${downloadRequests.length}` }, 202);
@@ -114,9 +120,16 @@ await context.route("**/api/v1/**", async route => {
   if (path === `/api/v1/log-files/${lateFile.id}`) { await new Promise(resolve => setTimeout(resolve, 400)); return json(route, lateFile); }
   if (path === `/api/v1/log-files/${file.id}/content`) {
     const offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit") || 65536);
+    contentFileIds.push(file.id);
     contentRequests.push(offset);
     const source = rawBytes.subarray(offset, offset + limit);
     return json(route, { fileId: file.id, data: source.toString("base64"), nextOffset: offset + source.length });
+  }
+  if (path === `/api/v1/log-files/${secondNodeFile.id}/content`) {
+    const offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit") || 65536);
+    contentFileIds.push(secondNodeFile.id);
+    const source = rawBytes.subarray(offset, offset + limit);
+    return json(route, { fileId: secondNodeFile.id, data: source.toString("base64"), nextOffset: offset + source.length });
   }
   if (["/api/v1/command-templates", "/api/v1/nodes", "/api/v1/admin/nodes", "/api/v1/service-tokens", "/api/v1/audit-events", "/api/v1/runtime-events"].includes(path)) return json(route, { items: [], total: 0, page: 1, pageSize: 100 });
   if (path === "/api/v1/platform-settings") return json(route, { retentionDays: 7, version: 1 });
@@ -158,8 +171,24 @@ try {
   assert.deepEqual(downloadRequests, [{ taskId: task.id, hourIds: ["hour"], allowPartial: false }, { taskId: task.id, hourIds: ["hour"], allowPartial: false }, { taskId: task.id, hourIds: ["hour"], allowPartial: true }]);
   assert.deepEqual(await page.evaluate(() => globalThis.__fixtureDownloadUrls), ["/api/v1/downloads/download-3/content"], "部分下载必须保留受权内容地址并由隔离夹具下载");
   await page.locator(".archive-table .el-table__expand-icon").first().click();
-  await page.getByText(archiveMember, { exact: true }).waitFor();
+  const fragments = page.locator(".hour-fragments");
+  await fragments.getByText(archiveMember, { exact: true }).waitFor();
+  await fragments.getByText(secondDisplayFileName, { exact: true }).waitFor();
+  assert.equal(await fragments.getByText(archiveMember, { exact: true }).count(), 1,
+    "小时列表首片段必须展示统一排序后的 part-000001");
+  assert.equal(await fragments.getByText(secondDisplayFileName, { exact: true }).count(), 1,
+    "跨节点同物理 part-000001 的第二片段必须展示统一排序后的 part-000002");
   assert.equal(await page.getByText(file.archiveName, { exact: true }).count(), 0, "片段列表不得把小时包名当作片段名");
+  await page.screenshot({ path: resolve("output/playwright", "archive-hour-fragments-1440.png"), fullPage: true, animations: "disabled" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true, "移动端小时片段不得产生横向溢出");
+  await page.screenshot({ path: resolve("output/playwright", "archive-hour-fragments-390.png"), fullPage: true, animations: "disabled" });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await fragments.getByRole("button", { name: "查看内容", exact: true }).nth(1).click();
+  const secondDialog = page.getByRole("dialog", { name: "日志片段内容" });
+  await secondDialog.getByText(secondDisplayFileName, { exact: true }).waitFor();
+  assert.equal(contentFileIds.at(-1), secondNodeFile.id, "第二片段查看内容必须仍按第二文件 ID 读取");
+  await secondDialog.getByRole("button", { name: "关闭", exact: true }).click();
   await date.fill("2026-09-11");
   await date.press("Enter");
   await page.locator(".archive-table .el-table__row").first().waitFor();

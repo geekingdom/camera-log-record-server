@@ -1,7 +1,7 @@
 /** 统一展示日志片段名；归档成员名已由服务端按实际服务器接收时间冻结。 */
 import type { LogFile } from "../../shared/types";
 
-type FragmentNameFields = Pick<LogFile, "id" | "archiveMember" | "rawFileName" | "archiveName" | "firstReceivedAt" | "lastReceivedAt">;
+type FragmentNameFields = Pick<LogFile, "id" | "displayFileName" | "archiveMember" | "rawFileName" | "archiveName" | "firstReceivedAt" | "lastReceivedAt">;
 
 const SHANGHAI_FORMATTER = new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Shanghai",
@@ -35,7 +35,7 @@ function currentRangeName(file: FragmentNameFields): string | undefined {
   return match && first && last ? `${match[1]}-${first}-${last}${match[2]}` : undefined;
 }
 
-/** READY 优先使用已冻结的 archiveMember；历史目录保持可读回退。 */
+/** 小时目录优先展示服务端统一编号；旧目录仍回退至其真实归档成员名。 */
 export function displayLogFragmentName(file: FragmentNameFields): string {
-  return file.archiveMember || currentRangeName(file) || file.rawFileName || file.archiveName || file.id;
+  return file.displayFileName || file.archiveMember || currentRangeName(file) || file.rawFileName || file.archiveName || file.id;
 }

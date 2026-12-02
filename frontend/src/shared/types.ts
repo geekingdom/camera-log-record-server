@@ -408,6 +408,10 @@ export interface LogFile {
   archiveBytes?: number;
   archiveName?: string;
   archiveMember?: string;
+  /** 小时目录聚合后分配的可读片段名，不改变实际归档成员身份。 */
+  displayFileName?: string;
+  /** 小时目录内按完整有序片段列表分配的 1 起始序号。 */
+  hourPartNumber?: number;
   rawFileName?: string;
   segmentNumber?: number;
   sha256?: string;

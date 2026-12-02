@@ -2,6 +2,7 @@
 
 import inspect
 
+from camera_logs.logs.naming import hour_display_filename
 from camera_logs.logs.order import ordered_files
 from camera_logs.logs.public import public_log_file
 
@@ -20,6 +21,11 @@ def summarize_hours(files):
     for entry in groups.values():
         entry["archiveBytes"] = sum(size for key, size in archive_sizes.items() if key[0] == entry["hour"])
         fragments = entry["files"] = ordered_files(entry["files"])
+        # 本地segmentNumber只在节点物理目录内唯一，展示编号在完整逻辑小时合并后生成。
+        # 仅派生响应字段，真实文件ID/归档成员名继续用于检索和读取。
+        for number, fragment in enumerate(fragments, 1):
+            fragment["hourPartNumber"] = number
+            fragment["displayFileName"] = hour_display_filename(fragment, number)
         states = {f["status"] for f in fragments}
         entry["fragmentCount"] = len(fragments)
         entry["readyCount"] = sum(f["status"] == "READY" for f in fragments)

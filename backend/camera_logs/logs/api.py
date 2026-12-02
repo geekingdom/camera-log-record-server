@@ -221,7 +221,20 @@ def install_log_routes(app):
             "archiveName", "archiveMember", "rawFileName", "segmentNumber", "firstSequence", "lastSequence",
             "firstReceivedAt", "lastReceivedAt",
         )
-        return {name: file[name] for name in fields if name in file}
+        result = {name: file[name] for name in fields if name in file}
+        if file.get("hour") and file.get("status") != "DELETED":
+            # 检索跨页定位同样使用完整小时序号，不能让详情退回节点局部part。
+            from camera_logs.logs.hour_catalog import summarize_hours
+            projection = {name: 1 for name in (*fields, "sessionStartedAt", "runStartedAt")}
+            siblings = [item async for item in repo().db.files.find({
+                "taskId": file["taskId"], "hour": file["hour"], "status": {"$ne": "DELETED"},
+            }, projection)]
+            for hour in summarize_hours(siblings):
+                match = next((item for item in hour["files"] if item["id"] == identifier), None)
+                if match is not None:
+                    result.update({name: match[name] for name in ("hourPartNumber", "displayFileName")})
+                    break
+        return result
 
     async def create_job(body, request, user, kind):
         """冻结任务文件目录，申请保留期保护，并通过幂等键提交后台作业。"""

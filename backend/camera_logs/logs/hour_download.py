@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tarfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -360,6 +361,18 @@ def reusable_hour_archive(sources: list[Source], *, max_member_bytes: int | None
         selected = {str(file.get("archiveMember") or "") for _frozen, file, _path, _temporary in sources}
         if len(by_name) != len(members) or len(selected) != len(sources) or selected != set(by_name):
             return None
+        # 原小时包由节点各自编号，迁移后可能出现 A1、B1、A2。用户下载名则以
+        # ordered_files 的合并顺序全局编号。发布时 tar 与 metadata 使用相同成员
+        # 顺序；旁路清单偏离该合同或历史包编号不连续时，都必须重组。
+        ordered = ordered_files([frozen | file for frozen, file, _path, _temporary in sources])
+        if [member.get("logName") if isinstance(member, dict) else None for member in members] != [
+            document.get("archiveMember") for document in ordered
+        ]:
+            return None
+        for number, document in enumerate(ordered, start=1):
+            match = re.search(r"(?:^|-)part-([0-9]+)\.log$", str(document.get("archiveMember") or ""))
+            if match is None or int(match.group(1)) != number:
+                return None
         for frozen, file, _path, _temporary in sources:
             member = by_name.get(file.get("archiveMember"))
             expected_bytes = int(frozen.get("bytes", -1))
