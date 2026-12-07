@@ -98,10 +98,25 @@ export function useWorkspaceCollections(options: WorkspaceCollectionOptions) {
     nodes.value = data.items.map(anchorNodeSnapshot);
     totals.value.nodes = data.total;
   }
-  function clear() {
+  /** 每次重新进入任务列表建立新查询；资源入口只携带本次资源及必要历史范围。 */
+  function resetTaskFilters(resource?: Resource) {
     ++taskGeneration;
-    taskIncludeDeleted.value = false;
+    taskSearch.value = "";
+    taskStatus.value = "";
+    taskCreatedBy.value = "";
+    taskShowAll.value = true;
+    taskOnlyMine.value = false;
+    taskIncludeDeleted.value = Boolean(resource?.deletedAt);
+    taskSortBy.value = undefined;
+    taskSortOrder.value = undefined;
+    selectedResource.value = resource;
+    page.value = 1;
     tasks.value = [];
+    totals.value.tasks = 0;
+  }
+
+  function clear() {
+    resetTaskFilters();
     templates.value = [];
     nodes.value = [];
   }
@@ -119,6 +134,6 @@ export function useWorkspaceCollections(options: WorkspaceCollectionOptions) {
     tasks, templates, nodes, totals, page, pageSize, templatePage,
     taskSearch, taskStatus, taskCreatedBy, taskShowAll, taskOnlyMine, taskIncludeDeleted, taskSortBy, taskSortOrder, taskSelectionKey,
     templateCreatedBy, templateShowAll, templateIncludeDeleted, templateSelectionKey,
-    selectedResource, lastUpdated, loadTasks, loadTemplates, loadNodes, clear,
+    selectedResource, lastUpdated, loadTasks, loadTemplates, loadNodes, resetTaskFilters, clear,
   };
 }

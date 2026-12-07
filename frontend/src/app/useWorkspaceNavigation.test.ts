@@ -31,9 +31,18 @@ function subject(hash = "#dashboard", { enabled = true, busy = false, failSynchr
   const available = ref([{ key: "dashboard" }, { key: "resources" }, { key: "tasks" }]);
   const page = ref(1), pageSize = ref(20), selectedResource = ref<Resource>();
   const authenticated = ref(enabled), sessionUser = ref(enabled ? { mustChangePassword: false } : undefined), loading = ref(busy);
+  const search = ref("旧查询"), status = ref("FAILED");
+  const resets: Array<string | undefined> = [];
   const writes: string[] = [], refreshes: string[] = [], errors: unknown[] = [];
   const navigation = useWorkspaceNavigation({
     activeTab, available, page, pageSize, selectedResource, authenticated, sessionUser, busy: loading,
+    resetTaskFilters: (resource) => {
+      resets.push(resource?.id);
+      search.value = "";
+      status.value = "";
+      selectedResource.value = resource;
+      page.value = 1;
+    },
     readHash: () => hash.slice(1), writeHash: (key) => writes.push(key),
     refresh: (quiet) => {
       if (failSynchronously) throw new Error("同步刷新失败");
@@ -42,10 +51,36 @@ function subject(hash = "#dashboard", { enabled = true, busy = false, failSynchr
     },
     onError: (error) => errors.push(error),
   });
-  return { activeTab, available, page, selectedResource, authenticated, sessionUser, loading, writes, refreshes, errors, navigation };
+  return { resets, search, status, activeTab, available, page, selectedResource, authenticated, sessionUser, loading, writes, refreshes, errors, navigation };
 }
 
 describe("useWorkspaceNavigation", () => {
+  it("资源入口只保留本次资源范围，清除旧搜索与状态", async () => {
+    const state = subject();
+    state.navigation.viewResourceTasks(resource);
+    await settleNavigation();
+    expect(state.search.value).toBe("");
+    expect(state.status.value).toBe("");
+    expect(state.selectedResource.value).toEqual(resource);
+    expect(state.refreshes).toEqual(["tasks:1:camera"]);
+    expect(state.resets).toEqual(["camera"]);
+  });
+
+  it("离开任务页再由导航或哈希返回均重置查询", async () => {
+    const state = subject("#tasks");
+    state.navigation.navigate("tasks");
+    await settleNavigation();
+    state.search.value = "新筛选";
+    state.status.value = "STOPPED";
+    state.navigation.navigate("resources");
+    await settleNavigation();
+    state.navigation.restoreWorkspaceFromHash();
+    await settleNavigation();
+    expect(state.search.value).toBe("");
+    expect(state.status.value).toBe("");
+    expect(state.page.value).toBe(1);
+  });
+
   it.each([true, false, undefined])("管理员不依赖服务账号状态 %s 即可恢复 API 文档页", async (hasActiveServiceToken) => {
     const state = subject("#api-reference");
     state.available.value = visibleWorkspaceNavigation({ isAdmin: true, scopes: ["*"], hasActiveServiceToken });

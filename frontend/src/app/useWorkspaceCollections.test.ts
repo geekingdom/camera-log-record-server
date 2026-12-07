@@ -19,6 +19,50 @@ function template(id: string): Template {
 const page = <T>(items: T[]): Page<T> => ({ items, total: items.length, page: 1, pageSize: 20 });
 
 describe("useWorkspaceCollections", () => {
+  it.each([false, true])("资源定向查询清除旧筛选并按资源删除状态加载历史=%s", async (deleted) => {
+    const requests: unknown[] = [];
+    const subject = useWorkspaceCollections({
+      user: ref({ id: "owner", isAdmin: true }), sessionGeneration: ref(1), can: () => true,
+      api: { tasks: async (page, size, filters) => { requests.push({ page, size, filters }); return { items: [], total: 0, page: 1, pageSize: 20 }; },
+        templates: async () => page([]), nodes: async () => page([]) }, onError: () => {},
+    });
+    subject.taskSearch.value = "旧搜索";
+    subject.taskStatus.value = "FAILED";
+    subject.taskCreatedBy.value = "other";
+    subject.taskShowAll.value = true;
+    subject.taskOnlyMine.value = true;
+    subject.taskIncludeDeleted.value = !deleted;
+    subject.page.value = 5;
+    subject.taskSortBy.value = "name";
+    subject.taskSortOrder.value = "asc";
+    subject.resetTaskFilters({ id: "target", deletedAt: deleted ? "2026-12-01" : undefined } as Resource);
+    await subject.loadTasks();
+    expect(requests).toEqual([{ page: 1, size: 20, filters: {
+      search: undefined, status: undefined, createdBy: undefined, mine: undefined,
+      resourceId: "target", includeDeleted: deleted ? "true" : undefined, sortBy: undefined, sortOrder: undefined,
+    } }]);
+  });
+
+  it("登出清除查询上下文，下一账号不会继承筛选和分页", async () => {
+    const subject = useWorkspaceCollections({
+      user: ref({ id: "owner", isAdmin: true }), sessionGeneration: ref(1), can: () => true,
+      api: { tasks: async () => page([]), templates: async () => page([]), nodes: async () => page([]) }, onError: () => {},
+    });
+    subject.taskSearch.value = "旧账号搜索";
+    subject.taskStatus.value = "FAILED";
+    subject.taskCreatedBy.value = "other";
+    subject.taskOnlyMine.value = true;
+    subject.selectedResource.value = { id: "old" } as Resource;
+    subject.page.value = 4;
+    subject.clear();
+    expect(subject.taskSearch.value).toBe("");
+    expect(subject.taskStatus.value).toBe("");
+    expect(subject.taskCreatedBy.value).toBe("");
+    expect(subject.taskOnlyMine.value).toBe(false);
+    expect(subject.selectedResource.value).toBeUndefined();
+    expect(subject.page.value).toBe(1);
+  });
+
   it.each([true, false])("恢复身份后首次模板请求直接使用正确范围，管理员=%s", async (isAdmin) => {
     const user = ref<{ id: string; isAdmin: boolean }>();
     const requests: Array<Record<string, string | undefined>> = [];
@@ -60,6 +104,21 @@ describe("useWorkspaceCollections", () => {
     subject.clear();
     expect(subject.taskIncludeDeleted.value).toBe(false);
   });
+  it("重新进入同一默认查询也拒绝上次进入前的迟到响应", async () => {
+    const pending = deferred<Page<Task>>();
+    const subject = useWorkspaceCollections({
+      user: ref({ id: "owner", isAdmin: true }), sessionGeneration: ref(1), can: () => true,
+      api: { tasks: () => pending.promise, templates: async () => page([]), nodes: async () => page([]) }, onError: () => {},
+    });
+    subject.resetTaskFilters();
+    const oldRequest = subject.loadTasks();
+    subject.resetTaskFilters();
+    pending.resolve(page([task("stale")]));
+    await oldRequest;
+    expect(subject.tasks.value).toEqual([]);
+    expect(subject.totals.value.tasks).toBe(0);
+  });
+
   it("忽略旧筛选的任务迟到响应", async () => {
     const user = ref({ id: "user-a", isAdmin: false });
     const sessionGeneration = ref(1);

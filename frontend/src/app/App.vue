@@ -28,6 +28,8 @@ const loadTaskList = () => import("../features/tasks/TaskList.vue");
 const loadAnnouncementCenter = () => import("../features/announcements/AnnouncementCenter.vue");
 const announcementsOpen = ref(false);
 const lockTaskResource = ref(false);
+// 编辑器预选资源与列表查询范围独立，取消新建不能改变后台列表。
+const taskEditorInitialResource = ref<Resource>();
 const loadTaskEditor = () => import("../features/tasks/TaskEditor.vue");
 const loadTemplateList = () => import("../features/templates/TemplateList.vue");
 const loadTemplateEditor = () => import("../features/templates/TemplateEditor.vue");
@@ -89,6 +91,8 @@ const {
   clearWorkspace: () => {
     collections.clear();
     taskEditorOpen.value = false;
+    taskEditorInitialResource.value = undefined;
+    lockTaskResource.value = false;
     templateEditorOpen.value = false;
     selectedTemplate.value = undefined;
     selectedResource.value = undefined;
@@ -184,13 +188,9 @@ async function refresh(quiet = false) {
   }
 }
 function createTask(resource?: Resource) {
+  if (!hasScope("tasks:create") || resource?.deletedAt) return;
   lockTaskResource.value = Boolean(resource);
-  selectedResource.value = resource;
-  if (!hasScope("tasks:create")) return;
-  if (resource) {
-    if (resource.deletedAt) return;
-    selectedResource.value = resource;
-  }
+  taskEditorInitialResource.value = resource;
   selectedWorkspace.value = "config";
   selectedTask.value = undefined;
   taskEditorOpen.value = true;
@@ -202,6 +202,7 @@ const navigation = useWorkspaceNavigation({
   page,
   pageSize,
   selectedResource,
+  resetTaskFilters: collections.resetTaskFilters,
   authenticated,
   sessionUser: user,
   busy,
@@ -215,7 +216,6 @@ const navigation = useWorkspaceNavigation({
 });
 const { activeNavigationLabel, navigate, restoreWorkspaceFromHash, syncWorkspaceHash } = navigation;
 function viewResourceTasks(resource: Resource) {
-  taskIncludeDeleted.value = Boolean(resource.deletedAt);
   navigation.viewResourceTasks(resource);
 }
 function editTask(task: Task) {
@@ -223,6 +223,8 @@ function editTask(task: Task) {
   if ((!hasScope("tasks:write") && !retainedOwner) || !owns(task) || task.deletedAt || task.resourceDeleted) return;
   selectedWorkspace.value = "config";
   selectedTask.value = task;
+  taskEditorInitialResource.value = undefined;
+  lockTaskResource.value = false;
   taskEditorOpen.value = true;
   if (hasScope("templates:read")) void loadTemplates().catch(error);
 }
@@ -540,7 +542,7 @@ onBeforeUnmount(() => {
         modelValue: taskEditorOpen,
         task: selectedTask,
         initialWorkspace: selectedWorkspace,
-        initialResource: selectedResource,
+        initialResource: taskEditorInitialResource,
         lockInitialResource: lockTaskResource,
         templates,
         canEdit: !selectedTask || owns(selectedTask),

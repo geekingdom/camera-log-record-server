@@ -26,6 +26,7 @@ interface WorkspaceNavigationOptions {
   page: Ref<number>;
   pageSize: Ref<number>;
   selectedResource: Ref<Resource | undefined>;
+  resetTaskFilters: (resource?: Resource) => void;
   authenticated: Ref<boolean>;
   sessionUser: Ref<SessionUser | undefined>;
   busy: Ref<boolean>;
@@ -42,6 +43,7 @@ export function useWorkspaceNavigation(options: WorkspaceNavigationOptions) {
   let requestedQuiet = true;
   let refreshInFlight = false;
   let disposed = false;
+  let taskEntryPrepared = false;
   const activeNavigationLabel = computed(() =>
     options.available.value.find((item) => item.key === options.activeTab.value)?.label,
   );
@@ -95,18 +97,16 @@ export function useWorkspaceNavigation(options: WorkspaceNavigationOptions) {
   }
 
   function navigate(key: string) {
-    if (key === "tasks") {
-      options.selectedResource.value = undefined;
-      options.page.value = 1;
-    }
+    taskEntryPrepared = key === "tasks" && options.activeTab.value !== "tasks";
+    if (key === "tasks") options.resetTaskFilters();
     options.activeTab.value = key;
-    // 同页重复点击时没有响应式字段变化，仍必须按重置后的筛选重新读取一次。
     requestRefresh();
   }
 
   function viewResourceTasks(resource: Resource) {
-    options.selectedResource.value = resource;
-    options.page.value = 1;
+    taskEntryPrepared = options.activeTab.value !== "tasks";
+    // 同步准备资源查询；页签监听器不再重复重置，刷新只读取最终快照。
+    options.resetTaskFilters(resource);
     options.activeTab.value = "tasks";
     requestRefresh();
   }
@@ -118,6 +118,8 @@ export function useWorkspaceNavigation(options: WorkspaceNavigationOptions) {
   watch(options.activeTab, (key) => {
     options.writeHash(key);
     options.page.value = 1;
+    if (key === "tasks" && !taskEntryPrepared) options.resetTaskFilters();
+    taskEntryPrepared = false;
     requestRefresh();
   });
   watch([options.page, options.pageSize], () => requestRefresh());
