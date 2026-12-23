@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -34,7 +35,10 @@ async def verify(uri: str) -> None:
         await repo.db.nodes.insert_one({"id": "node", "heartbeat": stamp, "accepting": True, "capacity": 10,
                                         "activeTasks": 1, "writeLatencyMs": 10, "diskPercent": 10,
                                         "telemetry": {"cpuPercent": 10, "memoryPercent": 20}})
-        await sample_once(repo); await sample_once(repo)
+        # 固定两次同一分钟采样的业务时钟，CI 跨分钟时仍精确验证幂等。
+        with patch("camera_logs.node.history.now", return_value=stamp):
+            await sample_once(repo)
+            await sample_once(repo)
         assert await repo.db.node_runtime_history.count_documents({"nodeId": "node"}) == 1
         await repo.db.node_runtime_history.delete_many({"nodeId": "node"})
         base = stamp.replace(minute=stamp.minute // 5 * 5) - timedelta(minutes=5)
@@ -75,19 +79,26 @@ async def verify(uri: str) -> None:
                           "writeLatencyMs": None, "cpuPercent": None, "memoryPercent": None, "diskPercent": None}
                 for index in range(10080)
             ])
-            # 10080 个分钟点的首尾间距仅 10079 分钟，保留一分钟余量避免 HTTP 处理延迟
-            # 使精确 now-7d 边界被正确的服务端时钟拒绝。
-            range_end = stamp + timedelta(seconds=1)
-            range_start = stamp - timedelta(minutes=10079)
-            response = await http.get("/api/v1/nodes/node/history", params={"start": range_start.isoformat(), "end": range_end.isoformat()})
-            assert response.status_code == 200, response.text
-            assert len(response.json()["points"]) == 10080
-            assert response.json()["intervalMinutes"] == 1
-            # 快捷范围只传长度，API 以自身时钟查询完整七天；浏览器时钟与传输延迟不参与边界判定。
-            response = await http.get("/api/v1/nodes/node/history", params={"presetMinutes": 10080})
-            assert response.status_code == 200, response.text
-            assert len(response.json()["points"]) == 10080
-            assert response.json()["intervalMinutes"] == 1
+            # 在分钟首秒重现未来 end，再固定在同一分钟末尾验证完整七天。
+            # 仅冻结路由业务时钟，真实 HTTP 校验、Mongo 查询和响应模型保持不变。
+            with patch("camera_logs.node.history_api.now", return_value=stamp) as clock:
+                future = await http.get("/api/v1/nodes/node/history", params={
+                    "start": (stamp - timedelta(minutes=1)).isoformat(),
+                    "end": (stamp + timedelta(seconds=1)).isoformat(),
+                })
+                assert future.status_code == 422 and "end 不能晚于服务器当前时间" in future.text
+                clock.return_value = stamp + timedelta(seconds=59)
+                range_end = stamp + timedelta(seconds=1)
+                range_start = stamp - timedelta(minutes=10079)
+                response = await http.get("/api/v1/nodes/node/history", params={"start": range_start.isoformat(), "end": range_end.isoformat()})
+                assert response.status_code == 200, response.text
+                assert len(response.json()["points"]) == 10080
+                assert response.json()["intervalMinutes"] == 1
+                # 快捷范围只传长度，API 以自身时钟查询完整七天；浏览器时钟与传输延迟不参与边界判定。
+                response = await http.get("/api/v1/nodes/node/history", params={"presetMinutes": 10080})
+                assert response.status_code == 200, response.text
+                assert len(response.json()["points"]) == 10080
+                assert response.json()["intervalMinutes"] == 1
             assert (await http.get("/api/v1/nodes/node/history", params={"days": 8})).status_code == 422
             print(json.dumps({"passed": True, "productionAsyncDriver": True,
                               "httpResponseValidated": True, "sevenDayPoints": len(response.json()["points"]),

@@ -31,7 +31,9 @@ const scripts = [
 const server = await preview({ root, preview: { host: "127.0.0.1", port: 0, strictPort: true } });
 try {
   const address = server.httpServer.address();
-  const environment = { ...process.env, BASE_URL: `http://127.0.0.1:${address.port}`,
+  // 两类脚本必须访问同一个独立预览，不能继承开发服务或其它环境的地址。
+  const previewUrl = `http://127.0.0.1:${address.port}`;
+  const environment = { ...process.env, BASE_URL: previewUrl, BROWSER_BASE_URL: previewUrl,
     PLAYWRIGHT_MODULE: process.env.PLAYWRIGHT_MODULE || fileURLToPath(new URL("../node_modules/playwright/index.mjs", import.meta.url)) };
   for (const script of scripts) {
     const file = script.includes("/") ? script : `scripts/${script}.mjs`;

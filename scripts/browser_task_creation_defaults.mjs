@@ -4,7 +4,7 @@ import { mkdir } from "node:fs/promises";
 
 const imported = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
 const { chromium } = imported.default || imported;
-const baseUrl = process.env.BROWSER_BASE_URL || "http://127.0.0.1:5173";
+const baseUrl = process.env.BASE_URL || process.env.BROWSER_BASE_URL || "http://127.0.0.1:5173";
 const screenshots = process.env.BROWSER_SCREENSHOTS || "output/playwright";
 const resource = {
   id: "network-resource",
