@@ -5,7 +5,7 @@ import logging
 import time
 
 from camera_logs.collection.coredump_lease import bound_coredump_cleanup_guard, release_coredump_lease
-from camera_logs.common.coredump_failure_reason import MISSING_NFS_SOURCE_REASON
+from camera_logs.common.coredump_failure_reason import ATTACH_FAILURE_REASON, MISSING_NFS_SOURCE_REASON
 from camera_logs.common.resource_monitoring import supports_resource_monitoring
 from camera_logs.resource_metrics.runtime import monitor_loop, release_resource_monitor_lease
 
@@ -23,6 +23,8 @@ async def attach_coredump_monitor(runtime, collector, *, retry_seconds=5):
     if not supports_resource_monitoring(runtime.task):
         return
     last_missing_reported = float("-inf")
+    last_failure = float("-inf")
+    failures = 0
     while _active(runtime, collector):
         try:
             source = await runtime.coredump_target()
@@ -37,6 +39,8 @@ async def attach_coredump_monitor(runtime, collector, *, retry_seconds=5):
                     resolve_target=runtime.coredump_target, monitor_enabled=runtime.coredump_monitor_enabled,
                     wait_after_false=True,
                 )
+                if failures:
+                    logger.info("Coredump监控装配恢复 task=%s failures=%d", runtime.task["id"], failures)
                 return
             # 状态读取端会淘汰过旧故障；持续无来源仍应以有限频率刷新公开原因。
             if time.monotonic() - last_missing_reported >= min(60, max(retry_seconds, 1) * 12):
@@ -49,7 +53,20 @@ async def attach_coredump_monitor(runtime, collector, *, retry_seconds=5):
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("可选Coredump监控装配失败，稍后重试 task=%s", runtime.task["id"])
+            if not _active(runtime, collector):
+                return
+            failures += 1
+            # 保持五秒重试；同一会话最多每分钟刷新一次失败证据，避免长期只有“检查中”。
+            if time.monotonic() - last_failure >= 60:
+                last_failure = time.monotonic()
+                logger.exception("可选Coredump监控装配失败，稍后重试 task=%s failures=%d",
+                                 runtime.task["id"], failures)
+                try:
+                    if await runtime.coredump_monitor_enabled() and _active(runtime, collector):
+                        await runtime.on_coredump("FAILED", ATTACH_FAILURE_REASON)
+                except Exception:
+                    # 状态库也可能不可用，不能让二次异常终止后续装配。
+                    logger.exception("Coredump装配失败状态记录失败 task=%s", runtime.task["id"])
         await asyncio.sleep(retry_seconds)
 
 

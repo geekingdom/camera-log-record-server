@@ -14,6 +14,16 @@ def _utc(value):
     return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
+def current_coredump_result(resource, task, stamp):
+    """只接受当前运行和会话在最近一次启用后、两分钟内的挂载观测。"""
+    checked = _utc(task.get("coredumpCheckedAt"))
+    return bool(task.get("runId") and task.get("sessionId")
+                and task.get("coredumpMountRunId") == task["runId"]
+                and task.get("coredumpMountSessionId") == task["sessionId"]
+                and checked >= _utc(resource.get("coredumpEnabledAt"))
+                and stamp - timedelta(seconds=120) <= checked <= stamp)
+
+
 def _state(resource, prefix, tasks, online, stamp, candidates, failures):
     """租约只证明控制权，正常还需本次连接的近期成功结果。"""
     core = prefix == "coredump"
@@ -29,7 +39,14 @@ def _state(resource, prefix, tasks, online, stamp, candidates, failures):
     ):
         # 节点未配置 NFS 或目录准备失败时尚未取得租约。
         return "FAILED" if core and resource["id"] in failures else "CHECKING"
-    if task["nodeId"] not in online or _utc(resource.get(lease + "Until")) <= stamp:
+    if task["nodeId"] not in online:
+        return "STALE"
+    until = _utc(resource.get(lease + "Until"))
+    if until <= stamp:
+        # 断线释放后仍保留旧租约字段，重连在领取前失败时应展示本次失败。
+        failure = failures.get(resource["id"]) if core else None
+        if failure and _utc(failure["coredumpCheckedAt"]) >= until:
+            return "FAILED"
         return "STALE"
     if not task.get("sessionId"):
         return "CHECKING"
@@ -59,6 +76,7 @@ def _coredump_failure_reason(state, task):
 async def resource_monitor_states(db, documents):
     """独立于内联任务截断，只保留当前页租约持有者，最多两次查询。"""
     ids = [row["id"] for row in documents if row.get("enableCoredumpMonitor") or row.get("enableResourceMonitor")]
+    resources = {row["id"]: row for row in documents}
     owners = {row.get(prefix + "LeaseTaskId") for row in documents for prefix in ("coredump", "resourceMonitor")}
     candidates, failure_tasks, tasks, online = set(), {}, {}, set()
     stamp = now()
@@ -71,10 +89,8 @@ async def resource_monitor_states(db, documents):
             candidates.add(task["resourceId"])
             if task["id"] in owners:
                 tasks[task["id"]] = task
-            if (task.get("coredumpMountStatus") == "FAILED" and task.get("sessionId")
-                    and task.get("coredumpMountSessionId") == task["sessionId"]
-                    and task.get("coredumpMountRunId") == task.get("runId")
-                    and _utc(task.get("coredumpCheckedAt")) >= stamp - timedelta(seconds=120)):
+            if (task.get("coredumpMountStatus") == "FAILED"
+                    and current_coredump_result(resources[task["resourceId"]], task, stamp)):
                 previous = failure_tasks.get(task["resourceId"])
                 # 同一资源的多个候选连接可并发报告失败；目录应解释最近一次，
                 # 同时不因无租约的目录准备/节点配置失败而丢失真实现象。

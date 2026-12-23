@@ -1,5 +1,10 @@
 # 当前状态总表
 
+## Coredump 装配与跨会话证据
+
+- `collection/collector.py` 透传资源开关，`runtime_monitors.py` 限频报告装配失败并在当前会话重试。`coredump_lease.py` 防止旧会话覆盖新结果。`resources/api.py`、`monitor_state.py` 核对本次启用时间、会话与时效，避免已释放的租约掩盖新失败。
+- 真实采集器收发与资源状态回归见 `tests/test_coredump_attachment.py`。专项 187 项、前端 313 项及构建、Ruff、浏览器、MongoDB 副本集租约与设备重添、导出清理与并发读取验证通过。[近期提交复核和验证边界](history/coredump-monitor-attachment.md)。后端全量 2610 项通过。待最终提交 CI，现场升级 API 及所有 Worker 后验证设备实际写入。
+
 ## 小时原包下载与跨节点挂载诊断（2026-12-07，本机验收完成）
 
 - logs/compression、hour_download、download_stages、jobs、remote_hour 和 node/files 支持完整压缩包校验与复用，跨盘避免逐片重复快照，跨节点支持有序清单核对。分阶段日志记录实际固定、校验、准备和发布耗时。

@@ -32,7 +32,9 @@ async def record_coredump_status(repo, task, collector, status, error, logger):
             if status == "MOUNTED":
                 collector.last_coredump_mounted = mounted_signature
     try:
-        await repo.db.tasks.update_one(owner_filter(task), {"$set": {
+        # 重连沿用运行和代次，旧会话迟到的卸载结果只能保留为事件。
+        current = {**owner_filter(task), "sessionId": session_id}
+        await repo.db.tasks.update_one(current, {"$set": {
             "coredumpMountStatus": status, "coredumpMountError": error,
             "coredumpMountSessionId": session_id, "coredumpMountRunId": task["runId"], "coredumpCheckedAt": now()}})
     except Exception:  # 可选监控状态不能反向中断日志会话。

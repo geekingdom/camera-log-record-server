@@ -201,13 +201,14 @@ class Collector:
     def start_coredump_monitor(
         self, server: str, root: str, report: Callback, guard: Callback | None = None,
         cleanup_guard: Callback | None = None, resolve_target: Callback | None = None,
-        wait_after_false: bool = False,
+        wait_after_false: bool = False, *, monitor_enabled: Callback | None = None,
     ) -> None:
         """挂载监控与定时协程共用会话取消/回收机制，不引入额外连接。"""
         from .coredump_monitor import start_monitor
 
         start_monitor(self, server, root, report, guard=guard, cleanup_guard=cleanup_guard,
-                      resolve_target=resolve_target, wait_after_false=wait_after_false)
+                      resolve_target=resolve_target, monitor_enabled=monitor_enabled,
+                      wait_after_false=wait_after_false)
 
     async def enqueue_manual(
         self,

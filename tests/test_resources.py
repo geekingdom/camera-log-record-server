@@ -51,7 +51,7 @@ def test_coredump_monitor_status_exposes_only_a_current_resource_lease(resource_
         "id": "owner", "name": "值守采集", "resourceId": "camera", "runId": "run-a", "generation": 4,
         "nodeId": "node-a", "protocol": "SSH", "enableCoredumpMonitor": True,
         "desiredState": "RUNNING", "status": "COLLECTING", "coredumpMountStatus": "MOUNTED",
-        "coredumpMountRunId": "run-a",
+        "coredumpMountRunId": "run-a", "sessionId": "s", "coredumpMountSessionId": "s", "coredumpCheckedAt": stamp,
     })
     resource_client.portal.call(repo.db.nodes.insert_one, {"id": "node-a", "heartbeat": stamp})
 

@@ -204,7 +204,7 @@ async def test_coredump_mounted_event_deduplicates_by_session_but_keeps_status_f
     repo = Repository(AsyncMongoMockClient().camera_logs, Settings(
         _env_file=None, encryption_key=Fernet.generate_key().decode(), log_root=tmp_path, node_id="node-a"))
     task = {"id": "task-a", "runId": "run-a", "generation": 3, "nodeId": "node-a"}
-    await repo.db.tasks.insert_one(task)
+    await repo.db.tasks.insert_one(task | {"sessionId": "session-a"})
     collector = SimpleNamespace(session_id="session-a")
 
     await record_coredump_status(repo, task, collector, "MOUNTED", None, logging.getLogger(__name__))
@@ -215,6 +215,7 @@ async def test_coredump_mounted_event_deduplicates_by_session_but_keeps_status_f
 
     await record_coredump_status(repo, task, collector, "FAILED", "TimeoutError", logging.getLogger(__name__))
     await record_coredump_status(repo, task, collector, "MOUNTED", None, logging.getLogger(__name__))
+    await repo.db.tasks.update_one({"id": task["id"]}, {"$set": {"sessionId": "session-b"}})
     collector.session_id = "session-b"
     await record_coredump_status(repo, task, collector, "MOUNTED", None, logging.getLogger(__name__))
 
@@ -230,7 +231,7 @@ async def test_coredump_mounted_retries_after_event_insert_failure(tmp_path):
     repo = Repository(AsyncMongoMockClient().camera_logs, Settings(
         _env_file=None, encryption_key=Fernet.generate_key().decode(), log_root=tmp_path, node_id="node-a"))
     task = {"id": "task-a", "runId": "run-a", "generation": 3, "nodeId": "node-a"}
-    await repo.db.tasks.insert_one(task)
+    await repo.db.tasks.insert_one(task | {"sessionId": "session-a"})
     collector = SimpleNamespace(session_id="session-a")
     original_insert = repo.db.events.insert_one
     calls = 0
@@ -251,3 +252,15 @@ async def test_coredump_mounted_retries_after_event_insert_failure(tmp_path):
 
     assert calls == 2
     assert await repo.db.events.count_documents({"taskId": task["id"], "status": "MOUNTED"}) == 1
+
+
+async def test_late_cleanup_preserves_reconnected_session_status():
+    """同一运行旧会话的收尾事件继续留痕，但不得覆盖新会话刚确认的挂载。"""
+    db = AsyncMongoMockClient().db
+    repo = SimpleNamespace(db=db, settings=SimpleNamespace(node_id="n"))
+    task = {"id": "t", "runId": "r", "generation": 1, "nodeId": "n"}
+    await db.tasks.insert_one(task | {"sessionId": "new", "coredumpMountStatus": "MOUNTED"})
+    await record_coredump_status(repo, task, SimpleNamespace(session_id="old"), "UNMOUNT_FAILED",
+                                 "ConnectionError", logging.getLogger(__name__))
+    assert (await db.tasks.find_one({"id": "t"}))["coredumpMountStatus"] == "MOUNTED"
+    assert await db.events.count_documents({"sessionId": "old", "status": "UNMOUNT_FAILED"}) == 1

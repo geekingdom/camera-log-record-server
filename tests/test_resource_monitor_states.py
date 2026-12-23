@@ -140,3 +140,29 @@ async def test_unleased_recent_coredump_failures_use_the_latest_safe_reason():
 
     assert states["coredumpMonitorState"] == "FAILED"
     assert states["coredumpMonitorReason"] == "设备未提供可解析的挂载表"
+
+
+async def test_reenabled_resource_ignores_failure_from_previous_enable_period():
+    """未取得租约时，重新启用也不能复用之前的装配失败。"""
+    db = AsyncMongoMockClient().db
+    row, task, _ = _rows()
+    row.pop("coredumpLeaseTaskId")
+    row["coredumpEnabledAt"] = now()
+    await db.tasks.insert_one(task | {"coredumpMountStatus": "FAILED",
+                                     "coredumpCheckedAt": now() - timedelta(seconds=5)})
+    result = (await resource_monitor_states(db, [row]))["cam"]
+    assert result["coredumpMonitorState"] == "CHECKING"
+    assert result["coredumpMonitorReason"] is None
+
+
+async def test_preparation_error_after_previous_lease_expired_is_visible():
+    """重连准备目录失败在续租之前发生，不能被已释放的旧租约遮住。"""
+    db = AsyncMongoMockClient().db
+    row, task, node = _rows()
+    row["coredumpLeaseUntil"] = now() - timedelta(seconds=5)
+    await db.nodes.insert_one(node)
+    await db.tasks.insert_one(task | {"coredumpMountStatus": "FAILED",
+                                     "coredumpMountError": "CoredumpDirectoryPrepareFailed"})
+    result = (await resource_monitor_states(db, [row]))["cam"]
+    assert result["coredumpMonitorState"] == "FAILED"
+    assert result["coredumpMonitorReason"] == "本机核心转储目录准备失败"

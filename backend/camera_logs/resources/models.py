@@ -124,4 +124,4 @@ class CoredumpMonitorStatus(Model):
 
     active: bool = Field(description='资源当前是否存在有效的 Coredump 监控负责人。')
     ownerTask: CoredumpMonitorOwner | None = Field(default=None, description='当前负责资源级 Coredump 监控的采集任务摘要。')
-    mountStatus: str | None = Field(default=None, description='Coredump NFS 在设备侧最后一次观测到的挂载状态。')
+    mountStatus: str | None = Field(default=None, description='当前采集会话本次启用后最近120秒内的设备挂载状态，无有效结果时为空。')

@@ -50,7 +50,13 @@ def test_coredump_monitor_status_rejects_each_stale_owner_component(
     assert response.json() == {"active": False, "ownerTask": None, "mountStatus": None}
 
 
-def test_coredump_monitor_status_accepts_telnet_device_owner(resource_client):
+@pytest.mark.parametrize(("change", "expected"), [
+    ({}, "MOUNTED"),
+    ({"sessionId": "reconnected"}, None),
+    ({"coredumpCheckedAt": now() - timedelta(minutes=3)}, None),
+    ({"coredumpMountSessionId": None}, None),
+])
+def test_coredump_monitor_status_accepts_telnet_device_owner(resource_client, change, expected):
     """Telnet 设备任务使用同一资源租约，并作为有效的 Coredump owner 展示。"""
     repo = resource_client.app.state.repo
     stamp = now()
@@ -64,15 +70,15 @@ def test_coredump_monitor_status_accepts_telnet_device_owner(resource_client):
         "id": "owner", "name": "Telnet 值守", "resourceId": "camera", "runId": "run-a", "generation": 4,
         "nodeId": "node-a", "protocol": "TELNET_DEVICE", "enableCoredumpMonitor": True,
         "desiredState": "RUNNING", "status": "COLLECTING", "coredumpMountStatus": "MOUNTED",
-        "coredumpMountRunId": "run-a",
-    })
+        "coredumpMountRunId": "run-a", "sessionId": "s", "coredumpMountSessionId": "s", "coredumpCheckedAt": stamp,
+    } | change)
     resource_client.portal.call(repo.db.nodes.insert_one, {"id": "node-a", "heartbeat": stamp})
 
     response = resource_client.get("/api/v1/resources/camera/coredump-monitor")
 
     assert response.status_code == 200, response.text
     assert response.json() == {
-        "active": True, "ownerTask": {"id": "owner", "name": "Telnet 值守"}, "mountStatus": "MOUNTED",
+        "active": True, "ownerTask": {"id": "owner", "name": "Telnet 值守"}, "mountStatus": expected,
     }
 
 

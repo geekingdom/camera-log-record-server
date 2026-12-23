@@ -37,7 +37,7 @@ from camera_logs.resources.lifecycle import (
 )
 from camera_logs.resources.listing import page_resources
 from camera_logs.resources.models import CoredumpMonitorStatus, ResourceInput, ResourcePatch
-from camera_logs.resources.monitor_state import resource_monitor_states
+from camera_logs.resources.monitor_state import current_coredump_result, resource_monitor_states
 from camera_logs.resources.sharing import (
     authorize_resource_operation,
     resource_is_shared,
@@ -328,7 +328,9 @@ def install_resource_routes(app, repo, listing):
                 {"protocol": "SSH", "$or": [{"sshTarget": {"$exists": False}}, {"sshTarget": "HOST"}]},
             ],
             "desiredState": "RUNNING", "status": "COLLECTING", "resourceDeleted": {"$ne": True},
-        }, {"id": 1, "name": 1, "coredumpMountStatus": 1, "coredumpMountRunId": 1})
+            "deletedAt": None,
+        }, {"id": 1, "name": 1, "runId": 1, "sessionId": 1, "coredumpMountStatus": 1,
+            "coredumpMountRunId": 1, "coredumpMountSessionId": 1, "coredumpCheckedAt": 1})
         if owner is None:
             return inactive
         node = await repo().db.nodes.find_one({
@@ -338,7 +340,7 @@ def install_resource_routes(app, repo, listing):
             return inactive
         return {"active": True, "ownerTask": {"id": owner["id"], "name": owner.get("name", "")},
                 "mountStatus": owner.get("coredumpMountStatus")
-                if owner.get("coredumpMountRunId") == resource.get("coredumpLeaseRunId") else None}
+                if current_coredump_result(resource, owner, timestamp) else None}
 
     @app.post("/api/v1/resources/authenticate")
     async def authenticate_resource(body: ResourceInput, user: User):

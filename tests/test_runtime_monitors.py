@@ -2,15 +2,17 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, create_autospec
 
 import pytest
 from camera_logs.collection import runtime_monitors
+from camera_logs.collection.collector import Collector
 
 
 def monitor_runtime():
     """只创建监控装配所需状态，不建立真实协议连接或访问设备。"""
-    collector = SimpleNamespace(_closed=asyncio.Event(), start_coredump_monitor=Mock())
+    collector = create_autospec(Collector, instance=True)
+    collector._closed = asyncio.Event()
     runtime = SimpleNamespace(
         collector=collector, stopping=False, retired=False,
         task={"id": "task", "resourceId": "resource", "protocol": "SSH", "sshTarget": "HOST"},
@@ -34,7 +36,7 @@ async def test_ineligible_connection_never_attaches_coredump_monitor(task_update
     runtime.task.update(task_updates)
     runtime.repo.settings.nfs_server_ip = "10.0.0.1"
 
-    await runtime_monitors.attach_coredump_monitor(runtime, collector, retry_seconds=0)
+    await asyncio.wait_for(runtime_monitors.attach_coredump_monitor(runtime, collector, retry_seconds=0), 1)
 
     runtime.coredump_target.assert_not_awaited()
     runtime.on_coredump.assert_not_awaited()
@@ -45,7 +47,7 @@ async def test_source_query_failure_retries_without_closing_collector():
     """查询来源暂时失败后，后台重试成功并绑定原采集器。"""
     runtime, collector = monitor_runtime()
     runtime.coredump_target.side_effect = [RuntimeError("temporary database failure"), "10.0.0.1:/exports/device"]
-    await runtime_monitors.attach_coredump_monitor(runtime, collector, retry_seconds=0)
+    await asyncio.wait_for(runtime_monitors.attach_coredump_monitor(runtime, collector, retry_seconds=0), 1)
     assert runtime.coredump_target.await_count == 2
     collector.start_coredump_monitor.assert_called_once()
     assert not collector._closed.is_set()
@@ -55,7 +57,7 @@ async def test_missing_source_can_be_discovered_later():
     """非NFS节点启动后若另一节点登记来源，现有连接也应进入共享监控。"""
     runtime, collector = monitor_runtime()
     runtime.coredump_target.side_effect = [None, "10.0.0.1:/exports/device"]
-    await runtime_monitors.attach_coredump_monitor(runtime, collector, retry_seconds=0)
+    await asyncio.wait_for(runtime_monitors.attach_coredump_monitor(runtime, collector, retry_seconds=0), 1)
     assert runtime.coredump_target.await_count == 2
     collector.start_coredump_monitor.assert_called_once()
 
@@ -69,7 +71,7 @@ async def test_old_collector_cannot_attach_after_source_query():
         return "10.0.0.1:/exports/device"
 
     runtime.coredump_target.side_effect = replaced
-    await runtime_monitors.attach_coredump_monitor(runtime, collector, retry_seconds=0)
+    await asyncio.wait_for(runtime_monitors.attach_coredump_monitor(runtime, collector, retry_seconds=0), 1)
     collector.start_coredump_monitor.assert_not_called()
 
 
@@ -115,3 +117,18 @@ async def test_ineligible_connection_does_not_start_optional_monitor_tasks(monke
     await runtime_monitors.monitor_session(runtime, collector)
 
     assert started == []
+
+
+async def test_attach_error_reports_once_and_recovers_in_same_session(caplog):
+    """重复装配异常只公开受控原因，上报失败也不能让当前会话失去重试机会。"""
+    runtime, collector = monitor_runtime()
+    runtime.coredump_target.return_value = "192.0.2.1:/exports/device"
+    collector.start_coredump_monitor.side_effect = [TypeError(), TypeError(), None]
+    runtime.on_coredump.side_effect = TimeoutError()
+
+    await asyncio.wait_for(runtime_monitors.attach_coredump_monitor(runtime, collector, retry_seconds=0), 1)
+
+    runtime.on_coredump.assert_awaited_once_with("FAILED", "节点启动挂载监控失败，正在重试")
+    assert caplog.text.count("可选Coredump监控装配失败") == 1
+    assert collector.start_coredump_monitor.call_count == 3
+    assert not collector._closed.is_set()

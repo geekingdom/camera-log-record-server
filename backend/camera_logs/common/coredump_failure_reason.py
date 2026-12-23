@@ -4,7 +4,10 @@
 透传异常正文、设备输出、地址、NFS 路径、命令或认证材料。
 """
 
+ATTACH_FAILURE_REASON = "节点启动挂载监控失败，正在重试"
+
 COREDUMP_FAILURE_REASONS = frozenset({
+    ATTACH_FAILURE_REASON,
     "设备未提供可解析的挂载表",
     "设备配置后未确认 NFS 挂载",
     "本机核心转储目录准备失败",
