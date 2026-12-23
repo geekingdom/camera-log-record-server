@@ -199,6 +199,12 @@ async def test_full_recovery_is_background_work_and_does_not_hold_the_pump(tmp_p
 def test_full_recovery_rejects_truncated_gzip_trailer(tmp_path):
     """tar 成员读取完成不等于 gzip 校验完成，截断 trailer 必须保持受阻。"""
     target, _ = published(tmp_path)
+    # 旧版 metadata 没有压缩字节证据时，仍须实际读到 gzip trailer 而非只凭成员结束。
+    metadata = target.with_name(target.name + '.metadata.json')
+    document = json.loads(metadata.read_text(encoding='utf-8'))
+    document.pop('archiveSha256')
+    document.pop('archiveBytes')
+    metadata.write_text(json.dumps(document), encoding='utf-8')
     target.write_bytes(target.read_bytes()[:-8])
     with pytest.raises(ArchiveIntegrityError, match="cannot be fully verified"):
         verify_stable_archive(target)
@@ -212,6 +218,18 @@ def test_full_recovery_rejects_metadata_member_with_unusable_identity(tmp_path):
     document["members"][0]["hourStart"] = "not-an-iso-hour"
     metadata.write_text(json.dumps(document), encoding="utf-8")
     with pytest.raises((ArchiveIntegrityError, MetadataCorruptError)):
+        verify_stable_archive(target)
+
+
+def test_recovery_rejects_mismatched_public_compressed_byte_proof(tmp_path):
+    """恢复不得接受指向不同公开 tar 大小的 metadata 下载凭据。"""
+    target, _ = published(tmp_path)
+    metadata = target.with_name(target.name + '.metadata.json')
+    document = json.loads(metadata.read_text(encoding='utf-8'))
+    document['archiveBytes'] += 1
+    metadata.write_text(json.dumps(document), encoding='utf-8')
+
+    with pytest.raises(ArchiveIntegrityError, match='compressed-byte proof'):
         verify_stable_archive(target)
 
 

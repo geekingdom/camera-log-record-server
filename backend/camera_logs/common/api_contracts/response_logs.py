@@ -75,7 +75,7 @@ ARTIFACT_LOG_SEGMENT = obj("实际写入下载制品的单个冻结日志分卷�
 JOB = obj("异步下载或检索作业公开投影。", {
     "id": field("string", "作业标识。"), "kind": field("string", "DOWNLOAD 或 SEARCH。"),
     "status": field("string", "作业状态：QUEUED 等待节点领取，RUNNING 正在执行，SUCCEEDED 已成功生成结果，FAILED 执行失败，CANCELLED 已取消，EXPIRED 在执行期限内未完成。"),
-    "progress": field("integer", "执行进度为 0 至 100 的百分比。下载按收集来源（0–19）、固定和校验（20–29）、生成小时包（30–84）、发布制品（85–98）推进。100 表示作业成功，不含浏览器传输。"),
+    "progress": field("integer", "执行进度为 0 至 100 的百分比。下载按收集来源（0–19）、固定压缩来源（20–24）、校验归档（25–29）、生成小时包（30–84）、发布制品（85–98）推进。100 表示作业成功，不含浏览器传输。"),
     "actor": field("string", "提交者标识。"), "createdBy": field("string", "下载任务创建人标识快照；旧作业可能为空。", nullable=True),
     "createdByName": field("string", "下载任务创建人展示名快照；后续改名或删除不回写，旧作业可能为空。", nullable=True), "taskId": field("string", "所属任务。"),
     "nodeId": field("string", "处理节点。"), "taskName": field("string", "冻结任务名。"),

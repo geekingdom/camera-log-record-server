@@ -72,7 +72,7 @@ async def test_failed_debug_is_not_retried_in_same_session():
 
     await monitor_mount(send, report, "10.0.0.1:/srv/core/10.0.0.34", interval=0)
     assert commands == ["debug"]
-    assert events == [("FAILED", "RuntimeError")]
+    assert events == [("FAILED", "设备挂载检查失败")]
 
 
 async def test_guard_stops_monitor_before_any_debug_or_mount_command():
@@ -170,3 +170,34 @@ async def test_collector_monitor_uses_existing_sender_lifecycle(tmp_path, monkey
     assert task is not None
     task.cancel()
     assert (await asyncio.gather(task, return_exceptions=True))[0] is not None
+
+
+async def test_changed_source_while_mount_queued_rejects_old_command_and_adopts_new_lease():
+    """在发送配置前切换租约来源，只允许下轮复查新的来源，不发送过期配置。"""
+    old, new = "10.0.0.1:/srv/core/10.0.0.34", "10.0.0.2:/srv/core/10.0.0.34"
+    current = old
+    cleanup = CoredumpMountCleanup(lambda: True)
+    statuses = []
+    sent = []
+
+    async def guard():
+        return True
+
+    async def send(command, *, session_guard):
+        nonlocal current
+        if command.startswith("gdbcfg"):
+            current = new
+        await session_guard()
+        sent.append(command)
+        return ABSENT if current == old else PRESENT.replace(old.encode(), new.encode())
+
+    async def report(status, reason):
+        statuses.append((status, reason))
+        if status == "MOUNTED" or len(statuses) > 2:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await monitor_mount(send, report, lambda: current, guard=guard, cleanup=cleanup, interval=0)
+    assert statuses == [("FAILED", "采集会话或挂载租约已变更"), ("MOUNTED", None)]
+    assert sent == ["debug", "mount", "mount"]
+    assert cleanup._target == new

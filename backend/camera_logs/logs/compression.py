@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import json
 import logging
@@ -410,11 +411,14 @@ def _hash_stream(stream, limiter=None):
 
 class _ProgressReader:
     """为 tar 的 gzip 元数据遍历补充真实读取进度，避免 getmembers 长读被误判卡死。"""
-    def __init__(self, source, phase: str):
-        self.source, self.phase = source, phase
+    def __init__(self, source, phase: str, digest=None):
+        self.source, self.phase, self.digest, self.bytes = source, phase, digest, 0
 
     def read(self, size=-1):
         data = self.source.read(size)
+        if self.digest is not None:
+            self.digest.update(data)
+        self.bytes += len(data)
         advance_progress(self.phase, len(data))
         return data
 
@@ -513,31 +517,50 @@ def publish_hour_archive(segments: Iterable[dict], target: Path, background_rate
         # tar 已替换而元数据尚未替换时，原始分卷仍在。以成员名和摘要复核后把
         # 缺失的成员补进旁路清单，重试不会重复写入 tar。
         members = old_members + additions
-        # 单遍顺序解压并逐成员完整SHA核验，不先getnames扫描一次再回卷解压。
+        # 发布前只解压一次，同时校验正文和压缩字节。断电重试可能使原清单
+        # 与包顺序不同，校验后按实际 tar 顺序发布清单，避免顺序差异阻塞归档。
         expected = {str(member["logName"]): member for member in members}
         if len(expected) != len(members):
             raise OSError("小时归档元数据包含重复成员")
-        checked = set()
-        with partial.open("rb") as source, tarfile.open(fileobj=_ProgressReader(source, "VERIFY"), mode="r|gz") as bundle:
-            for info in bundle:
-                member = expected.get(info.name)
-                if not info.isfile() or member is None or info.name in checked or not info.name.endswith(".log"):
-                    raise OSError("小时归档成员不符合日志合同")
-                stream = bundle.extractfile(info)
-                if stream is None or _hash_stream(stream, limiter) != (member["sha256"], member["rawSize"]):
-                    raise OSError("小时归档正文校验失败")
-                checked.add(info.name)
-        if checked != set(expected):
+        compressed_digest = hashlib.sha256()
+        members = []
+        with partial.open("rb") as source:
+            verified_source = _ProgressReader(source, "VERIFY", compressed_digest)
+            with gzip.GzipFile(fileobj=verified_source, mode="rb") as decoded:
+                with tarfile.open(fileobj=decoded, mode="r|", bufsize=128 * 1024) as bundle:
+                    for info in bundle:
+                        member = expected.pop(info.name, None)
+                        if not info.isfile() or member is None or not info.name.endswith(".log"):
+                            raise OSError("小时归档成员不符合日志合同")
+                        stream = bundle.extractfile(info)
+                        if stream is None or _hash_stream(stream, limiter) != (member["sha256"], member["rawSize"]):
+                            raise OSError("小时归档正文校验失败")
+                        members.append(member)
+                # 通过解压器读到 EOF，验证 gzip CRC 并计入完整尾部的原始字节。
+                while decoded.read(1024 * 1024):
+                    pass
+            archive_sha256, archive_bytes = compressed_digest.hexdigest(), verified_source.bytes
+        if expected:
             raise OSError("小时归档成员缺失")
         with partial.open("rb") as handle:
             os.fsync(handle.fileno())
         publish_archive_file(partial, target)
-        _write_json_atomic(metadata_path, {"formatVersion": 2, "members": members})
         directory = os.open(target.parent, os.O_RDONLY)
         try:
             os.fsync(directory)
         finally:
             os.close(directory)
+        # 摘要来自上方已完整验证的 partial；公开后只作 O(1) 大小确认。随后
+        # persist_verified 捕获 target 的 inode/大小/mtime，因而下载凭据总会与
+        # 实际公开版本共同进入同一份持久 receipt，而不增加第三次完整磁盘读取。
+        if target.stat().st_size != archive_bytes:
+            raise OSError("公开小时归档字节数与已验证包不一致")
+        _write_json_atomic(metadata_path, {
+            "formatVersion": 2,
+            "archiveSha256": archive_sha256,
+            "archiveBytes": archive_bytes,
+            "members": members,
+        })
         from camera_logs.logs.archive_receipts import persist_verified
         persist_verified(target, members)
         for segment in all_segments:

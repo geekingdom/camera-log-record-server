@@ -76,9 +76,9 @@ class CoredumpMountCleanup:
             raise RuntimeError("核心转储清理目标尚未配置")
         self._mount_attempted = True
 
-    def reopen(self) -> None:
-        """资源在同一采集会话内重新启用时允许下一轮挂载再次登记清理。"""
-        if self._finished:
+    def reopen(self, leased_target: str | None = None) -> None:
+        """已重新取得租约后，丢弃上一任来源的卸载责任，等待新来源实际检查。"""
+        if self._finished or (leased_target is not None and self._target != leased_target):
             self._finished = False
             self._mount_attempted = False
 

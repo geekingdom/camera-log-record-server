@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 
 from camera_logs.collection.coredump_lease import _eligible_coredump_task_query
+from camera_logs.common.coredump_failure_reason import normalize_coredump_failure_reason
 from camera_logs.common.database import now
 
 
@@ -48,15 +49,23 @@ def _state(resource, prefix, tasks, online, stamp, candidates, failures):
     return state if stamp - timedelta(seconds=120) <= checked <= stamp else "STALE"
 
 
+def _coredump_failure_reason(state, task):
+    """只为当前 FAILED 状态生成白名单原因，未知错误统一收敛避免秘密外泄。"""
+    if state != "FAILED" or task is None:
+        return None
+    return normalize_coredump_failure_reason(task.get("coredumpMountError"))
+
+
 async def resource_monitor_states(db, documents):
     """独立于内联任务截断，只保留当前页租约持有者，最多两次查询。"""
     ids = [row["id"] for row in documents if row.get("enableCoredumpMonitor") or row.get("enableResourceMonitor")]
     owners = {row.get(prefix + "LeaseTaskId") for row in documents for prefix in ("coredump", "resourceMonitor")}
-    candidates, failures, tasks, online = set(), set(), {}, set()
+    candidates, failure_tasks, tasks, online = set(), {}, {}, set()
     stamp = now()
     if ids:
         query = {**_eligible_coredump_task_query({"$in": ids}), "deletedAt": None}
         fields = ("id", "resourceId", "nodeId", "runId", "generation", "sessionId", "coredumpMountStatus",
+                  "coredumpMountError",
                   "coredumpMountRunId", "coredumpMountSessionId", "coredumpCheckedAt")
         async for task in db.tasks.find(query, {key: 1 for key in fields}):
             candidates.add(task["resourceId"])
@@ -66,12 +75,24 @@ async def resource_monitor_states(db, documents):
                     and task.get("coredumpMountSessionId") == task["sessionId"]
                     and task.get("coredumpMountRunId") == task.get("runId")
                     and _utc(task.get("coredumpCheckedAt")) >= stamp - timedelta(seconds=120)):
-                failures.add(task["resourceId"])
+                previous = failure_tasks.get(task["resourceId"])
+                # 同一资源的多个候选连接可并发报告失败；目录应解释最近一次，
+                # 同时不因无租约的目录准备/节点配置失败而丢失真实现象。
+                if previous is None or (_utc(task["coredumpCheckedAt"]), task["id"]) > (
+                        _utc(previous["coredumpCheckedAt"]), previous["id"]):
+                    failure_tasks[task["resourceId"]] = task
         if tasks:
             nodes = {"id": {"$in": list({task.get("nodeId") for task in tasks.values()})},
                      "heartbeat": {"$gte": stamp - timedelta(seconds=15)}}
             online = {node["id"] async for node in db.nodes.find(nodes, {"id": 1})}
-    return {row["id"]: {
-        key: _state(row, prefix, tasks, online, stamp, candidates, failures)
-        for key, prefix in (("coredumpMonitorState", "coredump"), ("resourceMonitorState", "resourceMonitor"))
-    } for row in documents}
+    states = {}
+    for row in documents:
+        coredump_state = _state(row, "coredump", tasks, online, stamp, candidates, failure_tasks)
+        states[row["id"]] = {
+            "coredumpMonitorState": coredump_state,
+            "coredumpMonitorReason": _coredump_failure_reason(
+                coredump_state, failure_tasks.get(row["id"]),
+            ),
+            "resourceMonitorState": _state(row, "resourceMonitor", tasks, online, stamp, candidates, failure_tasks),
+        }
+    return states

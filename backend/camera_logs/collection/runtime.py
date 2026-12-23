@@ -93,6 +93,12 @@ class SessionRuntime:
 
     async def coredump_guard(self):
         """在每次可选设备控制前续租资源，并确认本运行仍拥有任务及健康资源。"""
+        # 未配置本地导出的会话只是复用资源当前来源。每次竞争前重新读取，避免 A→C
+        # 迁移后拿旧 A 缓存续租，更不能把过期租约下的旧 target 写回数据库。
+        if self.collector is not None and not getattr(self.collector, "_coredump_target_local", False):
+            winner = await self.coredump_target()
+            if winner:
+                self.collector._coredump_target = winner
         result = await guard_coredump_monitor(
             self.repo,
             self.task,
@@ -100,15 +106,20 @@ class SessionRuntime:
                                         or self.collector._closed.is_set()),
             report_status=self.on_coredump,
             mount_target=getattr(self.collector, "_coredump_target", None),
+            source_node_id=(self.task.get("nodeId") if getattr(self.collector, "_coredump_target_local", False)
+                            else None),
         )
-        if result is None and self.collector is not None:
-            winner = await self.coredump_target()
-            if winner:
-                self.collector._coredump_target = winner
         return result
 
+    async def coredump_monitor_enabled(self):
+        """只读核验资源仍启用挂载监控；不领取租约，也不影响关闭阶段清理。"""
+        resource = await self.repo.db.resources.find_one(
+            {"id": self.task.get("resourceId"), "deletedAt": None}, {"enableCoredumpMonitor": 1},
+        )
+        return bool(resource and resource.get("enableCoredumpMonitor", False))
+
     async def coredump_target(self):
-        """接管会话读取资源中已固定的设备侧 NFS 来源，避免覆盖旧导出。"""
+        """读取现任租约来源；本节点配置来源由租约领取时原子决定是否迁移。"""
         resource = await self.repo.db.resources.find_one(
             {"id": self.task.get("resourceId")}, {"coredumpLeaseTarget": 1},
         )

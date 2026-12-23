@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -171,7 +172,8 @@ def _version(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def pin_hour_sources(sources: list[Source], directory: Path, *, max_source_bytes: int | None = None) -> list[Source]:
+def pin_hour_sources(sources: list[Source], directory: Path, *, max_source_bytes: int | None = None,
+                     defer_indexes: bool = False) -> list[Source]:
     """校验前固定本地源归档 inode，校验和打包始终读取同一版本。"""
     pinned = {}
     copied = {}
@@ -198,12 +200,19 @@ def pin_hour_sources(sources: list[Source], directory: Path, *, max_source_bytes
                         # 完整、可复用的 READY 包跨盘只复制一次压缩字节。版本改变
                         # 则拒绝使用该副本，不能把前一版清单用于新发布的文件。
                         before = _version(path)
-                        if reusable_hour_archive(groups[path]) is not None:
+                        group = groups[path]
+                        # 跨盘且旧清单不能证明可直接发布时，仍可一次固定共享包。
+                        # 固定不代表授权发布：校验后只导出冻结成员。小范围选择仍只取所选水位。
+                        shared = (len(group) > 1 and all(item[0].get("status") == "READY" for item in group)
+                                  and before[2] <= sum(item[0].get("bytes", 0) for item in group)
+                                  and (max_source_bytes is None or used + before[2] <= max_source_bytes))
+                        if shared or reusable_hour_archive(group) is not None:
+                            digest = hashlib.sha256()
                             copy_limited(path, target, max_output_bytes=(
-                                None if max_source_bytes is None else max_source_bytes - used))
+                                None if max_source_bytes is None else max_source_bytes - used), on_chunk=processed, on_data=digest.update)
                             if _version(path) != before or target.stat().st_size != before[2]:
                                 raise SourceReadError(str(frozen["id"]), OSError("复制期间归档版本变化"))
-                            copied[path] = (before, _version(target))
+                            copied[path] = ((before, _version(target)), digest.hexdigest())
                         else:
                             # 跨挂载点只复制所选成员，不能为小水位复制整个大型小时包。
                             snapshot(path, target, int(frozen.get("bytes", file.get("bytes", 0))),
@@ -221,32 +230,39 @@ def pin_hour_sources(sources: list[Source], directory: Path, *, max_source_bytes
                         raise ValueError("export source storage limit exceeded")
                     pinned[path] = target
                 if path in copied:
-                    file["_downloadCopyVersions"] = copied[path]
+                    file["_downloadCopyVersions"], file["_downloadCopyDigest"] = copied[path]
                 path = pinned[path]
-                # READY 包本体和旁路索引都必须指向固定版本。索引不可用不阻断正文导出，
-                # 由重组阶段生成 unknown-time 名，绝不改读可能被发布替换的原路径。
-                file["_downloadIndexPinned"] = True
-                source_index = Path(str(file.get("indexPath") or ""))
-                if source_index.is_file():
-                    target_index = path.parent / source_index.name
-                    if not target_index.exists():
-                        try:
-                            os.link(source_index, target_index)
-                        except OSError:
-                            size = source_index.stat().st_size
-                            if max_source_bytes is not None and used + size > max_source_bytes:
-                                raise ValueError("export source storage limit exceeded")
-                            copy_limited(source_index, target_index,
-                                         max_output_bytes=None if max_source_bytes is None else max_source_bytes - used)
-                        used += target_index.stat().st_size
-                        if max_source_bytes is not None and used > max_source_bytes:
-                            target_index.unlink(missing_ok=True)
-                            raise ValueError("export source storage limit exceeded")
-                    file["_downloadIndexPath"] = str(target_index)
+                if not defer_indexes:
+                    used = pin_rebuild_index(file, path, used, max_source_bytes)
         except FileNotFoundError as error:
             raise SourceReadError(str(frozen["id"]), error) from error
         result.append((frozen, file, path, temporary))
     return result
+
+
+def pin_rebuild_index(file, path, used, max_source_bytes):
+    """仅在需要重新切片时固定旁路索引，完整下载无需触碰逐块索引。"""
+    # READY 包本体和旁路索引都必须指向固定版本。索引不可用不阻断正文导出，
+    # 由重组阶段生成 unknown-time 名，绝不改读可能被发布替换的原路径。
+    file["_downloadIndexPinned"] = True
+    source_index = Path(str(file.get("indexPath") or ""))
+    if source_index.is_file():
+        target_index = path.parent / source_index.name
+        if not target_index.exists():
+            try:
+                os.link(source_index, target_index)
+            except OSError:
+                size = source_index.stat().st_size
+                if max_source_bytes is not None and used + size > max_source_bytes:
+                    raise ValueError("export source storage limit exceeded")
+                copy_limited(source_index, target_index,
+                             max_output_bytes=None if max_source_bytes is None else max_source_bytes - used)
+            used += target_index.stat().st_size
+            if max_source_bytes is not None and used > max_source_bytes:
+                target_index.unlink(missing_ok=True)
+                raise ValueError("export source storage limit exceeded")
+        file["_downloadIndexPath"] = str(target_index)
+    return used
 
 
 def hour_export_name(job: dict[str, Any], hour: object) -> str:
@@ -362,7 +378,8 @@ def write_hour_archive(destination: Path, sources: list[Source], *, task_name: o
     return destination.stat().st_size
 
 
-def reusable_hour_archive(sources: list[Source], *, max_member_bytes: int | None = None) -> Path | None:
+def reusable_hour_archive(sources: list[Source], *, max_member_bytes: int | None = None,
+                          proof: dict | None = None) -> Path | None:
     """以已发布旁路清单确认完整选择的固定 READY 包，避免为 ZIP STORE 再解压全部正文。"""
     max_member_bytes = MAX_MEMBER_BYTES if max_member_bytes is None else max_member_bytes
     if not isinstance(max_member_bytes, int) or isinstance(max_member_bytes, bool) or max_member_bytes <= 0:
@@ -441,8 +458,13 @@ def reusable_hour_archive(sources: list[Source], *, max_member_bytes: int | None
                     or not str(member.get("logName", "")).endswith(".log")
                     or not isinstance(member.get("rawSize"), int) or member["rawSize"] != expected_bytes
                     or member["rawSize"] > max_member_bytes or not expected_hash
-                    or member.get("sha256") != expected_hash):
+                    or member.get("sha256") != expected_hash
+                    or (frozen.get("sha256") and frozen["sha256"] != expected_hash)):
                 return None
+        if proof is not None and ("archiveSha256" in metadata or "archiveBytes" in metadata):
+            proof.update(digest=metadata.get("archiveSha256"), size=metadata.get("archiveBytes"))
+            if identity(canonical_before) != identity(pinned_before):
+                proof["copied"] = sources[0][1].get("_downloadCopyDigest")
         return path
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return None

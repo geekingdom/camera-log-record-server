@@ -14,6 +14,7 @@ const resources = [
   { id: "serial-fixture", name: "串口服务器 A", kind: "SERIAL_SERVER", ip: "192.0.2.40", version: 1, description: longResourceDescription },
   { id: "empty-remark-resource", name: "无备注资源", kind: "SERIAL_SERVER", ip: "192.0.2.41", version: 1, description: null },
   { id: "monitor-state-resource", name: "监控状态设备", kind: "HIKVISION_NETWORK", ip: "192.0.2.42", version: 1, healthStatus: "ONLINE", enableCoredumpMonitor: true, coredumpMonitorState: "HEALTHY", enableResourceMonitor: true, resourceMonitorState: "PARTIAL" },
+  { id: "monitor-failed-resource", name: "挂载异常监控设备", kind: "HIKVISION_NETWORK", ip: "192.0.2.44", version: 1, healthStatus: "ONLINE", enableCoredumpMonitor: true, coredumpMonitorState: "FAILED", coredumpMonitorReason: "设备配置后未确认 NFS 挂载", enableResourceMonitor: true, resourceMonitorState: "HEALTHY" },
   // 旧服务响应没有状态字段时必须按已保存开关显示“待确认”，而非误报正常。
   { id: "monitor-fallback-resource", name: "旧响应监控设备", kind: "HIKVISION_NETWORK", ip: "192.0.2.43", version: 1, healthStatus: "ONLINE", enableCoredumpMonitor: true, enableResourceMonitor: false },
 ];
@@ -133,6 +134,15 @@ try {
   await monitorStateRow.waitFor();
   assert.equal((await monitorStateRow.locator("td").nth(coredumpStatusColumn).innerText()).trim(), "正常");
   assert.equal((await monitorStateRow.locator("td").nth(resourceMonitorStatusColumn).innerText()).trim(), "部分异常");
+  const failedMonitorRow = resourceTable.getByRole("row").filter({ hasText: "挂载异常监控设备" });
+  const failedMonitorCell = failedMonitorRow.locator("td").nth(coredumpStatusColumn);
+  assert.equal((await failedMonitorCell.innerText()).trim(), "异常");
+  await failedMonitorCell.evaluate(cell => cell.scrollIntoView({ block: "center", inline: "center" }));
+  await failedMonitorCell.getByText("异常", { exact: true }).hover();
+  await page.getByRole("tooltip").filter({ hasText: "设备配置后未确认 NFS 挂载" }).waitFor();
+  await page.screenshot({ path: "output/playwright/coredump-monitor-reason.png", animations: "disabled" });
+  assert.equal(await failedMonitorCell.evaluate(element => getComputedStyle(element).textAlign), "center", "Coredump 监控内容必须居中");
+  assert.equal(await monitorStateRow.locator("td").nth(resourceMonitorStatusColumn).evaluate(element => getComputedStyle(element).textAlign), "center", "CPU 与内存监控内容必须居中");
   const monitorFallbackRow = resourceTable.getByRole("row").filter({ hasText: "旧响应监控设备" });
   assert.equal((await monitorFallbackRow.locator("td").nth(coredumpStatusColumn).innerText()).trim(), "待确认");
   assert.equal((await monitorFallbackRow.locator("td").nth(resourceMonitorStatusColumn).innerText()).trim(), "未启用");

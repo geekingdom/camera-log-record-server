@@ -1,5 +1,11 @@
 # 当前状态总表
 
+## 小时原包下载与跨节点挂载诊断（2026-12-07，本机验收完成）
+
+- logs/compression、hour_download、download_stages、jobs、remote_hour 和 node/files 支持完整压缩包校验与复用，跨盘避免逐片重复快照，跨节点支持有序清单核对。分阶段日志记录实际固定、校验、准备和发布耗时。
+- collection/coredump_monitor、coredump_lease 与 runtime 按租约切换 NFS 来源。resources/monitor_state 按最近有效会话给出白名单现象，ResourceWorkspace 两列居中并显示异常悬浮提示。
+- 后端 2601 项、前端 313 项、构建、Ruff、桌面及移动浏览器、真实双 Worker、Mongo 租约、真实 WebSocket 与下载通过。[相同大小不同耗时的对照与验证边界](history/2026-12-07-hour-download-mount.md)。待最终提交 CI，公司现场按作业编号复核实际分支和设备 NFS 回显。
+
 ## 资源监控、节点停用与恢复、大归档下载（2026-12-07，本机验收完成）
 
 - 采集连接重连复查挂载，缺失时配置后复查，异常独立退避；资源列表按当前会话、租约和实际采样判定两种监控状态。

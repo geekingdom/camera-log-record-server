@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from camera_logs.collection import coredump_monitor
 from camera_logs.collection.coredump_monitor import monitor_mount, run_monitor
 
 TARGET = "10.0.0.1:/exports/10.0.0.2"
@@ -100,9 +101,72 @@ async def test_invalid_mount_output_does_not_trigger_reconfiguration():
         return b"mount\r\n# "
 
     async def report(status, error):
-        assert (status, error) == ("FAILED", "MountNotConfirmed")
+        assert (status, error) == ("FAILED", "设备未提供可解析的挂载表")
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
         await monitor_mount(send, report, TARGET)
     assert commands == ["debug", "mount"]
+
+
+async def test_mount_command_echo_is_not_treated_as_a_mount_table():
+    """设备回显形似挂载行时保持未确认，不能据此向设备重复配置。"""
+    commands = []
+
+    async def send(command, **kwargs):
+        commands.append(command)
+        return f"mount {TARGET} on /core type nfs (rw)\n# ".encode()
+
+    async def report(status, error):
+        assert (status, error) == ("FAILED", "设备未提供可解析的挂载表")
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await monitor_mount(send, report, TARGET)
+    assert commands == ["debug", "mount"]
+
+
+async def test_configured_but_absent_mount_has_distinct_safe_reason():
+    """已下发配置后的完整表缺失必须和空/回显表区分，且不泄露设备输出。"""
+    commands = []
+
+    async def send(command, **kwargs):
+        commands.append(command.split()[0])
+        return ABSENT
+
+    async def report(status, error):
+        assert (status, error) == ("FAILED", "设备配置后未确认 NFS 挂载")
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await monitor_mount(send, report, TARGET)
+    assert commands == ["debug", "mount", "gdbcfg", "mount"]
+
+
+async def test_disabled_monitor_does_not_prepare_local_directory(tmp_path):
+    """来源准备仅作只读开关检查，禁用时不创建目录也不领取租约。"""
+    directory = tmp_path / "10.0.0.2"
+    collector = SimpleNamespace(task={"ip": "10.0.0.2"}, task_id="t")
+
+    async def disabled():
+        return False
+
+    await run_monitor(collector, "10.0.0.1", str(tmp_path), lambda *_: None,
+                      monitor_enabled=disabled, wait_after_false=False)
+    assert not directory.exists()
+
+
+async def test_directory_prepare_failure_has_distinct_safe_reason(tmp_path, monkeypatch):
+    """本机目录异常只提供稳定概述，不能把路径或 OS 异常暴露给 API。"""
+    collector = SimpleNamespace(task={"ip": "10.0.0.2"}, task_id="t")
+
+    def broken_directory(_directory):
+        raise PermissionError(str(tmp_path / "sensitive-path"))
+
+    async def report(status, error):
+        assert (status, error) == ("FAILED", "本机核心转储目录准备失败")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(coredump_monitor, "_ensure_directory", broken_directory)
+    with pytest.raises(asyncio.CancelledError):
+        await run_monitor(collector, "10.0.0.1", str(tmp_path), report, wait_after_false=True, interval=0)

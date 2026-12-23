@@ -79,6 +79,22 @@ def test_index_change_invalidates_fast_verification(tmp_path):
         load_verified(target)
 
 
+def test_published_metadata_records_public_compressed_byte_proof_without_tar_member(tmp_path):
+    """下载方可只流式读取公开 gzip 字节校验，证明字段绝不成为内部 tar 成员。"""
+    import tarfile
+
+    target, _ = published(tmp_path)
+    metadata = json.loads(target.with_name(target.name + '.metadata.json').read_text(encoding='utf-8'))
+
+    assert metadata['archiveBytes'] == target.stat().st_size
+    assert metadata['archiveSha256'] == hashlib.sha256(target.read_bytes()).hexdigest()
+    with tarfile.open(target, 'r:gz') as archive:
+        assert archive.getnames() == [metadata['members'][0]['logName']]
+    # 快速恢复只核对已绑定的版本与旁路，不得重新解压 tar。
+    members, size, _receipt_version = load_verified(target)
+    assert members == metadata['members'] and size == metadata['archiveBytes']
+
+
 def test_acknowledge_cannot_delete_new_publication(tmp_path):
     target, _ = published(tmp_path)
     version = signature(receipt_path(target))

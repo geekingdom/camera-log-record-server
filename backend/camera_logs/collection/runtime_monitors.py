@@ -2,8 +2,10 @@
 
 import asyncio
 import logging
+import time
 
 from camera_logs.collection.coredump_lease import bound_coredump_cleanup_guard, release_coredump_lease
+from camera_logs.common.coredump_failure_reason import MISSING_NFS_SOURCE_REASON
 from camera_logs.common.resource_monitoring import supports_resource_monitoring
 from camera_logs.resource_metrics.runtime import monitor_loop, release_resource_monitor_lease
 
@@ -20,7 +22,7 @@ async def attach_coredump_monitor(runtime, collector, *, retry_seconds=5):
     """等待本地NFS或已登记来源；数据库失败仅重试装配，不访问新设备连接。"""
     if not supports_resource_monitoring(runtime.task):
         return
-    missing_reported = False
+    last_missing_reported = float("-inf")
     while _active(runtime, collector):
         try:
             source = await runtime.coredump_target()
@@ -32,16 +34,18 @@ async def attach_coredump_monitor(runtime, collector, *, retry_seconds=5):
                     settings.nfs_server_ip, str(settings.nfs_root), runtime.on_coredump,
                     guard=runtime.coredump_guard,
                     cleanup_guard=bound_coredump_cleanup_guard(runtime, collector),
-                    resolve_target=runtime.coredump_target, wait_after_false=True,
+                    resolve_target=runtime.coredump_target, monitor_enabled=runtime.coredump_monitor_enabled,
+                    wait_after_false=True,
                 )
                 return
-            if not missing_reported:
+            # 状态读取端会淘汰过旧故障；持续无来源仍应以有限频率刷新公开原因。
+            if time.monotonic() - last_missing_reported >= min(60, max(retry_seconds, 1) * 12):
                 enabled = await runtime.repo.db.resources.find_one(
                     {"id": runtime.task.get("resourceId"), "enableCoredumpMonitor": True}, {"id": 1},
                 )
                 if enabled and _active(runtime, collector):
-                    await runtime.on_coredump("FAILED", "节点未配置 NFS_SERVER_IP，等待资源 NFS 来源")
-                    missing_reported = True
+                    await runtime.on_coredump("FAILED", MISSING_NFS_SOURCE_REASON)
+                    last_missing_reported = time.monotonic()
         except asyncio.CancelledError:
             raise
         except Exception:

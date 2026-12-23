@@ -144,6 +144,10 @@ function monitorLabel(value: ResourceMonitorState) { return monitorStateLabels[v
 function monitorTone(value: ResourceMonitorState) {
   return ({ DISABLED: "info", WAITING: "warning", CHECKING: "", HEALTHY: "success", FAILED: "danger", STALE: "warning", PARTIAL: "warning" }[value] ?? "info");
 }
+function coredumpMonitorReason(resource: Resource) {
+  return monitorState(resource, "coredumpMonitorState", "enableCoredumpMonitor") === "FAILED"
+    ? (resource.coredumpMonitorReason || "设备挂载检查失败") : "";
+}
 function owns(resource?: Resource) { return Boolean(resource && canManageOwnedRecord(props.userId, props.isAdmin, resource.createdBy)); }
 function expiredOwn(resource?: Resource) { return Boolean(resource && props.permissionsExpired && resource.createdBy === props.userId); }
 function permitted(resource?: Resource) { return Boolean(resource && (expiredOwn(resource) || (props.canWrite && canManageSharedResourceRecord(props.userId, props.isAdmin, resource.createdBy, resource.sharedUserIds)))); }
@@ -321,8 +325,26 @@ defineExpose({ reload: load });
     <el-table-column label="设备身份" prop="deviceIdentity" sortable="custom" min-width="270"><template #default="{ row }"><div class="resource-device-meta"><strong>{{ row.model || (row.kind === 'SERIAL_SERVER' ? '串口服务器' : '-') }}</strong><span>序列号 {{ row.subSerialNumber || '-' }}</span><span>软件 {{ row.softwareVersion || '-' }}</span></div></template></el-table-column>
     <el-table-column label="设备认证" prop="health" sortable="custom" min-width="175"><template #default="{ row }"><template v-if="row.kind === 'HIKVISION_NETWORK'"><el-tag :type="healthTone(row.healthStatus)" size="small">{{ healthLabel(row.healthStatus) }}</el-tag><small class="resource-subtle">检查 {{ formatDate(row.healthCheckedAt) }}</small></template><span v-else>-</span></template></el-table-column>
     <el-table-column label="任务" prop="tasks" sortable="custom" width="120" align="right"><template #default="{ row }"><div class="resource-task-count"><strong>{{ row.taskCount ?? 0 }}</strong><span><Activity :size="13" />{{ row.activeTaskCount ?? 0 }} 采集中</span></div></template></el-table-column>
-    <el-table-column label="Coredump 挂载状态" min-width="145"><template #default="{ row }"><el-tag v-if="row.kind === 'HIKVISION_NETWORK'" :type="monitorTone(monitorState(row, 'coredumpMonitorState', 'enableCoredumpMonitor'))" size="small">{{ monitorLabel(monitorState(row, 'coredumpMonitorState', 'enableCoredumpMonitor')) }}</el-tag><span v-else>-</span></template></el-table-column>
-    <el-table-column label="CPU 与内存监控状态" min-width="155"><template #default="{ row }"><el-tag v-if="row.kind === 'HIKVISION_NETWORK'" :type="monitorTone(monitorState(row, 'resourceMonitorState', 'enableResourceMonitor'))" size="small">{{ monitorLabel(monitorState(row, 'resourceMonitorState', 'enableResourceMonitor')) }}</el-tag><span v-else>-</span></template></el-table-column>
+    <el-table-column label="Coredump 挂载状态" min-width="145" align="center" header-align="center">
+      <template #default="{ row }">
+        <el-tooltip v-if="row.kind === 'HIKVISION_NETWORK'" :disabled="!coredumpMonitorReason(row)"
+                    :content="coredumpMonitorReason(row)" :show-after="150">
+          <el-tag :type="monitorTone(monitorState(row, 'coredumpMonitorState', 'enableCoredumpMonitor'))" size="small">
+            {{ monitorLabel(monitorState(row, 'coredumpMonitorState', 'enableCoredumpMonitor')) }}
+          </el-tag>
+        </el-tooltip>
+        <span v-else>-</span>
+      </template>
+    </el-table-column>
+    <el-table-column label="CPU 与内存监控状态" min-width="155" align="center" header-align="center">
+      <template #default="{ row }">
+        <el-tag v-if="row.kind === 'HIKVISION_NETWORK'"
+                :type="monitorTone(monitorState(row, 'resourceMonitorState', 'enableResourceMonitor'))" size="small">
+          {{ monitorLabel(monitorState(row, 'resourceMonitorState', 'enableResourceMonitor')) }}
+        </el-tag>
+        <span v-else>-</span>
+      </template>
+    </el-table-column>
     <el-table-column label="创建用户" prop="creator" sortable="custom" min-width="130"><template #default="{ row }">{{ row.createdByName || row.createdBy || "未知" }}</template></el-table-column>
     <el-table-column label="创建时间（北京时间）" prop="createdAt" sortable="custom" min-width="180"><template #default="{ row }">{{ formatDate(row.createdAt) }}</template></el-table-column>
     <el-table-column label="删除时间（北京时间）" prop="deletedAt" sortable="custom" min-width="180"><template #default="{ row }">{{ formatDate(row.deletedAt) }}</template></el-table-column>

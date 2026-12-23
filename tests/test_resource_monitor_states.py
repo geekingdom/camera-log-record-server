@@ -45,6 +45,7 @@ def test_current_monitor_results_are_visible_beyond_inline_task_limit(resource_c
         assert item["tasksTruncated"] and item["tasks"][0]["id"] == "a"
         assert item["resourceMonitorState"] == "PARTIAL"
         assert item["coredumpMonitorState"] == "HEALTHY"
+        assert item["coredumpMonitorReason"] is None
         assert "resourceMonitorResult" not in item
 
 
@@ -58,7 +59,9 @@ async def test_monitor_evidence_is_session_bound(changes, expected):
     row, task, node = _rows()
     await db.nodes.insert_one(node)
     await db.tasks.insert_one(task | changes)
-    assert set((await resource_monitor_states(db, [row]))["cam"].values()) == {expected}
+    states = (await resource_monitor_states(db, [row]))["cam"]
+    assert {states["resourceMonitorState"], states["coredumpMonitorState"]} == {expected}
+    assert states["coredumpMonitorReason"] is None
 
 
 async def test_sampling_failure_and_recovery_are_independent_of_mount():
@@ -78,11 +81,62 @@ async def test_sampling_failure_and_recovery_are_independent_of_mount():
     collector = SimpleNamespace(_closed=asyncio.Event(), session_id="s", ensure_ash_for_monitor=fail)
     runtime = SimpleNamespace(task=task, collector=collector, repo=SimpleNamespace(db=db), stopping=False, retired=False)
     await sample_once(runtime, collector)
-    assert await states() == {"resourceMonitorState": "FAILED", "coredumpMonitorState": "HEALTHY"}
+    assert await states() == {"resourceMonitorState": "FAILED", "coredumpMonitorState": "HEALTHY",
+                              "coredumpMonitorReason": None}
     await db.resources.update_one({}, {"$set": {"resourceMonitorResult.status": "OK",
                                                  "coredumpLeaseUntil": now() - timedelta(seconds=1)}})
-    assert await states() == {"resourceMonitorState": "HEALTHY", "coredumpMonitorState": "STALE"}
+    assert await states() == {"resourceMonitorState": "HEALTHY", "coredumpMonitorState": "STALE",
+                              "coredumpMonitorReason": None}
     await db.nodes.update_one({}, {"$set": {"heartbeat": now() - timedelta(seconds=16)}})
-    assert set((await states()).values()) == {"STALE"}
+    stale = await states()
+    assert {stale["resourceMonitorState"], stale["coredumpMonitorState"]} == {"STALE"}
+    assert stale["coredumpMonitorReason"] is None
     await db.resources.update_one({}, {"$set": {"enableResourceMonitor": False, "enableCoredumpMonitor": False}})
-    assert set((await states()).values()) == {"DISABLED"}
+    disabled = await states()
+    assert {disabled["resourceMonitorState"], disabled["coredumpMonitorState"]} == {"DISABLED"}
+    assert disabled["coredumpMonitorReason"] is None
+
+
+@pytest.mark.parametrize(("error", "expected"), [
+    ("设备配置后未确认 NFS 挂载", "设备配置后未确认 NFS 挂载"),
+    ("MountNotConfirmed", "设备配置后未确认 NFS 挂载"),
+    ("unexpected secret=never-return-this", "设备挂载检查失败"),
+])
+async def test_failed_coredump_reason_is_current_and_whitelisted(error, expected):
+    """列表只展示当前 FAILED 会话的受控现象，不能回传任务异常原文。"""
+    db = AsyncMongoMockClient().db
+    row, task, node = _rows()
+    task.update({"coredumpMountStatus": "FAILED", "coredumpMountError": error})
+    await db.nodes.insert_one(node)
+    await db.tasks.insert_one(task)
+
+    states = (await resource_monitor_states(db, [row]))["cam"]
+
+    assert states["coredumpMonitorState"] == "FAILED"
+    assert states["coredumpMonitorReason"] == expected
+    assert "secret" not in states["coredumpMonitorReason"]
+    task["coredumpMountSessionId"] = "old-session"
+    await db.tasks.replace_one({"id": task["id"]}, task)
+    assert (await resource_monitor_states(db, [row]))["cam"]["coredumpMonitorReason"] is None
+
+
+async def test_unleased_recent_coredump_failures_use_the_latest_safe_reason():
+    """目录准备失败尚未取得租约时仍须可见；多个候选以最新检查解释异常。"""
+    db = AsyncMongoMockClient().db
+    row, task, node = _rows()
+    for prefix in ("coredumpLease", "resourceMonitorLease"):
+        for suffix in ("TaskId", "RunId", "Generation", "NodeId", "Until"):
+            row.pop(prefix + suffix)
+    older = task | {"id": "old", "coredumpMountStatus": "FAILED",
+                    "coredumpMountError": "CoredumpDirectoryPrepareFailed",
+                    "coredumpCheckedAt": now() - timedelta(seconds=10)}
+    newer = task | {"id": "new", "coredumpMountStatus": "FAILED",
+                    "coredumpMountError": "设备未提供可解析的挂载表",
+                    "coredumpCheckedAt": now() - timedelta(seconds=2)}
+    await db.nodes.insert_one(node)
+    await db.tasks.insert_many([older, newer])
+
+    states = (await resource_monitor_states(db, [row]))["cam"]
+
+    assert states["coredumpMonitorState"] == "FAILED"
+    assert states["coredumpMonitorReason"] == "设备未提供可解析的挂载表"

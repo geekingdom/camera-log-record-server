@@ -6,6 +6,8 @@ import re
 from ipaddress import ip_address
 from pathlib import Path
 
+from camera_logs.common.coredump_failure_reason import public_coredump_failure_reason
+
 logger = logging.getLogger(__name__)
 
 
@@ -25,17 +27,28 @@ def mount_target(server: str, root: str, device: str) -> tuple[Path, str]:
     return directory, f"{host}:{directory}"
 
 
+class MountTableUnavailable(RuntimeError):
+    """本轮输出为空、回显或格式无法证明设备提供了挂载表。"""
+
+
 class MountNotConfirmed(RuntimeError):
-    """配置已发送，但本轮完整挂载表尚未证实目标存在。"""
+    """已发送配置，但后续可解析挂载表仍未出现目标。"""
+
+
+class CoredumpDirectoryPrepareFailed(RuntimeError):
+    """本节点导出目录无法安全创建或检查。"""
 
 
 def mounted(output: bytes, target: str) -> bool:
     """仅接受设备实际输出的完整 NFS 行，忽略命令回显、相似目录与其它文件系统。"""
     pattern = re.compile(rb"^" + re.escape(target.encode()) + rb"[ \t]+on[ \t]+.+? type nfs4?(?:[ \t(]|$)")
     lines = [line.strip() for line in output.splitlines()]
+    # 部分固件会回显 ``mount <source> on ... type nfs``。其文本形状恰似
+    # 挂载表，但首词是命令而非远端来源；把它当作表会导致错误地重配设备。
+    lines = [line for line in lines if not re.match(rb"^(?:mount|gdbcfg)\b", line)]
     if not any(re.match(rb"^\S+\s+on\s+.+? type \S+", line) for line in lines):
         # 输出为空或固件格式不支持时，不能推断挂载缺失后反复配置设备。
-        raise MountNotConfirmed
+        raise MountTableUnavailable
     return any(pattern.match(line) for line in lines)
 
 
@@ -49,10 +62,13 @@ async def monitor_mount(send, report, target, *, interval: float = 60, guard=Non
     ready = False
     failures = 0
 
+    source = None
+
     async def send_guard():
         """排队后重新确认控制权，区分未发出的命令和已经尝试的调试握手。"""
         try:
-            if not guard or await guard():
+            # 队列等待期间可能发生跨节点接管，禁止把已拼好的旧来源写入新租约。
+            if (not guard or await guard()) and (source is None or target() == source):
                 return
         except Exception as error:
             raise CoredumpMonitorLost from error
@@ -74,8 +90,9 @@ async def monitor_mount(send, report, target, *, interval: float = 60, guard=Non
                 confirmed = False
                 await asyncio.sleep(min(interval, 5))
                 continue
+            source = target()
             if cleanup is not None:
-                cleanup.reopen()
+                cleanup.reopen(source)
             if not ready:
                 if debug_attempted:
                     # 不自动重复提交口令。人工或其它受控流程成功切换 ASH 后继续检查。
@@ -92,7 +109,6 @@ async def monitor_mount(send, report, target, *, interval: float = 60, guard=Non
                         debug_attempted = True
                         raise
                 ready = True
-            source = target()
             present = mounted(await send("mount", session_guard=send_guard), source)
             if cleanup is not None:
                 # 接管断线遗留的有效挂载也需在停止时按租约清理。
@@ -109,7 +125,7 @@ async def monitor_mount(send, report, target, *, interval: float = 60, guard=Non
             confirmed = True
             failures = 0
         except Exception as error:  # noqa: BLE001 - 不记录可能包含设备口令的异常正文。
-            await report("FAILED", type(error).__name__)
+            await report("FAILED", public_coredump_failure_reason(error))
             if debug_attempted and not ready and ash_ready is None:
                 return
             failures = min(6, failures + 1)
@@ -124,24 +140,32 @@ def _ensure_directory(directory: Path) -> None:
 
 
 async def run_monitor(collector, server: str, root: str, report, *, guard=None, cleanup=None,
-                      resolve_target=None, wait_after_false: bool = False, interval=60):
+                      resolve_target=None, monitor_enabled=None, wait_after_false: bool = False, interval=60):
     """重新连接后复核已固定的本机目录，不为其它节点的来源创建本地目录。"""
     while True:
         try:
-            if guard and wait_after_false and not await guard():
+            # 来源准备不领取租约；仅以只读资源开关阻止已禁用/删除资源创建目录。
+            if monitor_enabled is not None and not await monitor_enabled():
+                if not wait_after_false:
+                    return
                 await asyncio.sleep(min(interval, 5))
                 continue
             target = await resolve_target() if resolve_target is not None else None
-            if not target or server:
+            if server:
                 directory, local_target = mount_target(server, root, collector.task["ip"])
-                if not target or target == local_target:
+                # 有本节点导出配置时，本运行明确申请自己的来源。租约层只会在
+                # 旧负责人退出或到期后原子改写来源，不能在 A 仍持有时抢占。
+                try:
                     await asyncio.to_thread(_ensure_directory, directory)
-                    target = local_target
+                except Exception as error:  # 公共状态不暴露本机目录或系统异常正文。
+                    raise CoredumpDirectoryPrepareFailed from error
+                target = local_target
             collector._coredump_target = target
+            collector._coredump_target_local = bool(server)
             break
         except Exception as error:  # noqa: BLE001 - 来源读取和目录准备故障仅重试监控，不泄露设备信息。
             logger.warning("coredump 来源准备失败 task=%s error=%s", collector.task_id, type(error).__name__)
-            await report("FAILED", type(error).__name__)
+            await report("FAILED", public_coredump_failure_reason(error))
             if not wait_after_false:
                 return
             await asyncio.sleep(min(interval, 10))
@@ -160,7 +184,7 @@ async def run_monitor(collector, server: str, root: str, report, *, guard=None, 
 
 
 def start_monitor(collector, server: str, root: str, report, *, guard=None, cleanup_guard=None,
-                  resolve_target=None, wait_after_false: bool = False) -> None:
+                  resolve_target=None, monitor_enabled=None, wait_after_false: bool = False) -> None:
     """为采集器创建唯一监控控制器和协程，仍由其现有 SSH 会话发送命令。"""
     from .coredump_cleanup import CoredumpMountCleanup
 
@@ -173,6 +197,8 @@ def start_monitor(collector, server: str, root: str, report, *, guard=None, clea
     kwargs = {"guard": guard, "cleanup": collector._coredump_cleanup}
     if resolve_target is not None:
         kwargs["resolve_target"] = resolve_target
+    if monitor_enabled is not None:
+        kwargs["monitor_enabled"] = monitor_enabled
     if wait_after_false:
         kwargs["wait_after_false"] = True
     collector._coredump_monitor = asyncio.create_task(run_monitor(collector, server, root, report, **kwargs))

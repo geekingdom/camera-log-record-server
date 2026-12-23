@@ -24,6 +24,7 @@ RESOURCE = obj("设备资源公开详情；凭据密文、内部路径和资源�
     "version": field("integer", "资源乐观锁版本。"), "enableCoredumpMonitor": field("boolean", "是否启用 Core 监控。"),
     "coredumpMonitorState": field("string", "设备 NFS 挂载检查结果。DISABLED 未启用、WAITING 等待采集、CHECKING 待复核、HEALTHY 当前会话已确认挂载、FAILED 检查失败、STALE 心跳或租约失效或检查超过120秒。",
                                   enum=["DISABLED", "WAITING", "CHECKING", "HEALTHY", "FAILED", "STALE"]),
+    "coredumpMonitorReason": field("string", "仅在 coredumpMonitorState=FAILED 时返回的最近一次当前会话挂载失败现象；同资源多连接失败时取最近检查。服务端兼容旧错误码并白名单映射，不含设备地址、NFS 路径、命令、密码、令牌、响应正文或异常原文。", nullable=True),
     "resourceMonitorState": field("string", "CPU 与内存采样结果。DISABLED 未启用、WAITING 等待采集、CHECKING 待采样、HEALTHY 成功、PARTIAL 部分异常、FAILED 失败或空样本、STALE 心跳或租约失效或采样超过120秒。",
                                   enum=["DISABLED", "WAITING", "CHECKING", "HEALTHY", "FAILED", "STALE", "PARTIAL"]),
     "enableResourceMonitor": field("boolean", "是否启用资源指标监控。"),
@@ -56,7 +57,7 @@ RESOURCE_LIST_PAGE = page(RESOURCE)
 
 RESOURCE_CREATED = obj("批量创建后直接返回的资源记录；不含详情读取时计算的任务统计。", {
     key: value for key, value in RESOURCE["properties"].items()
-    if key not in {"resourceMonitorState", "coredumpMonitorState", "hasCoredumps", "taskCount", "activeTaskCount", "unsettledTaskCount", "tasks", "tasksTruncated", "tasksUrl"}
+    if key not in {"resourceMonitorState", "coredumpMonitorState", "coredumpMonitorReason", "hasCoredumps", "taskCount", "activeTaskCount", "unsettledTaskCount", "tasks", "tasksTruncated", "tasksUrl"}
 }, ("id", "name", "kind", "ip", "version", "createdAt", "updatedAt", "createdBy"))
 
 AUTH_RECORD = obj("资源认证历史聚合段。", {

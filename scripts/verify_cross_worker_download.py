@@ -222,9 +222,25 @@ async def main() -> None:
             await database.files.insert_many(files)
             # 先在完全独立的临时副本复刻修复前的打开顺序，避免为了证明旧问题破坏真实源。
             assert_legacy_collision(base / "legacy-reproduction")
-            jobs = (("cross-download-single", [files[1]]), ("cross-download-multi", files))
+            jobs = (("cross-download-single", [files[1]]), ("cross-download-multi", files),
+                    ("cross-download-direct", files))
             completed = []
             for job_id, selected in jobs:
+                if job_id == "cross-download-direct":
+                    # 前两次覆盖无证明的历史快照，本次给两个独立节点补齐新发布合同。
+                    for item in selected:
+                        digest, size = source_fingerprints[item["id"]]
+                        extra = {"archiveGroupId": item["id"], "archiveBytes": size,
+                                 "sha256": payloads[item["archiveName"]], "segmentNumber": 1}
+                        item.update(extra)
+                        await database.files.update_one({"id": item["id"]}, {"$set": extra})
+                        member = {"logName": item["archiveMember"], "sourceLogName": item["archiveMember"],
+                                  "sha256": item["sha256"], "rawSize": item["bytes"],
+                                  "firstReceivedAt": item["hour"], "lastReceivedAt": item["hour"]}
+                        Path(item["path"] + ".metadata.json").write_text(json.dumps({
+                            "formatVersion": 2, "members": [member], "archiveBytes": size,
+                            "archiveSha256": digest,
+                        }), encoding="utf-8")
                 await database.jobs.insert_one({"id": job_id, "kind": "DOWNLOAD", "status": "QUEUED", "progress": 0,
                                                 "nodeId": "download-a", "taskId": task_id, "taskName": task_name,
                                                 "taskIp": task_ip, "actor": "verification", "files": selected,
@@ -244,6 +260,13 @@ async def main() -> None:
                 if hashlib.sha256(streamed.read_bytes()).digest() != hashlib.sha256(result.read_bytes()).digest():
                     raise AssertionError("执行 Worker 流式下载字节与已发布制品不一致")
                 verify_output(streamed, expected, base / "verified" / job_id)
+                if job_id == "cross-download-direct":
+                    with zipfile.ZipFile(streamed) as bundle:
+                        for item in selected:
+                            entry = bundle.getinfo(item["archiveName"])
+                            if (entry.compress_type != zipfile.ZIP_STORED
+                                    or bundle.read(entry) != Path(item["path"]).read_bytes()):
+                                raise AssertionError("跨节点整小时下载未原样打包已发布文件")
                 if (external_temp / job_id).exists():
                     raise AssertionError("下载临时目录未清理")
                 completed.append(job_id)

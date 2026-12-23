@@ -4,7 +4,8 @@ import { downloadPreparationProgress } from "./downloadProgress";
 describe("downloadPreparationProgress", () => {
   it.each([
     [0, "收集来源"], [19, "收集来源"],
-    [20, "固定来源并校验"], [29, "固定来源并校验"],
+    [20, "固定归档来源"], [24, "固定归档来源"],
+    [25, "校验归档完整性"], [29, "校验归档完整性"],
     [30, "生成小时包"], [84, "生成小时包"],
     [85, "发布单包或写入 ZIP"], [98, "发布单包或写入 ZIP"],
     [100, "制品准备完成"],

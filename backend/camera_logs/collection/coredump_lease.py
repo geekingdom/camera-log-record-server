@@ -51,7 +51,8 @@ def _eligible_coredump_task_query(resource_id, *, exclude_task_id=None):
     return query
 
 
-async def guard_coredump_monitor(repo, task, *, session_active, report_status, mount_target=None):
+async def guard_coredump_monitor(repo, task, *, session_active, report_status, mount_target=None,
+                                 source_node_id=None):
     """续租已启用且认证有效的资源，并返回当前会话的控制结果。
 
     ``None`` 表示同资源已有负责人，调用者仅等待重试而不新建 SSH/Telnet 连接。
@@ -72,26 +73,30 @@ async def guard_coredump_monitor(repo, task, *, session_active, report_status, m
     # HTTP 健康检查和 SSH/Telnet 日志连接相互独立；有效采集仍可监控设备侧 coredump。
     if not resource or resource.get("deletedAt") is not None or not resource.get("enableCoredumpMonitor", False):
         return False
-    if mount_target and not resource.get("coredumpLeaseTarget"):
-        # 首次来源用缺失字段 CAS 固定；并发候选随后必须读取赢家，绝不能覆盖来源节点。
-        await repo.db.resources.update_one(
-            {"id": resource_id, "coredumpLeaseTarget": {"$exists": False}},
-            {"$set": {"coredumpLeaseTarget": mount_target, "coredumpLeaseSourceNodeId": task.get("nodeId")}},
-        )
-        resource = await repo.db.resources.find_one({"id": resource_id}, {"coredumpLeaseTarget": 1}) or resource
-    if mount_target and resource.get("coredumpLeaseTarget") not in {None, mount_target}:
-        return None
     timestamp = now()
+    owner = {"coredumpLeaseTaskId": task["id"], "coredumpLeaseRunId": task["runId"],
+             "coredumpLeaseGeneration": task.get("generation"), "coredumpLeaseNodeId": task.get("nodeId")}
+    expired = {"$or": [{"coredumpLeaseUntil": {"$exists": False}},
+                         {"coredumpLeaseUntil": {"$lte": timestamp}}]}
+    source_matches = {"$or": [{"coredumpLeaseTarget": {"$exists": False}},
+                               {"coredumpLeaseTarget": None}, {"coredumpLeaseTarget": mount_target}]}
+    # 来源不同只能随无主/过期租约迁移；同一 owner 的会话不能在已尝试挂载后
+    # 改写来源，以免清理器把 A 的挂载误认为 B 的挂载。
+    # 复用外部来源时，读取至领取之间若发生迁移，必须等下一轮刷新再发送。
+    source_claim = {"coredumpLeaseTarget": mount_target} if mount_target else {}
+    if mount_target and source_node_id is not None:
+        source_claim = {"$or": [source_matches, expired]}
+    lease_claim = {"$or": [expired, owner]}
+    update = {"coredumpLeaseTaskId": task["id"], "coredumpLeaseRunId": task["runId"],
+              "coredumpLeaseGeneration": task.get("generation"), "coredumpLeaseNodeId": task.get("nodeId"),
+              "coredumpLeaseUntil": timestamp + timedelta(seconds=70)}
+    if mount_target and source_node_id is not None:
+        update["coredumpLeaseTarget"] = mount_target
+        update["coredumpLeaseSourceNodeId"] = source_node_id
     lease = await repo.db.resources.find_one_and_update(
-        {"id": resource_id, "deletedAt": None, "enableCoredumpMonitor": True, "$or": [
-            {"coredumpLeaseUntil": {"$exists": False}},
-            {"coredumpLeaseUntil": {"$lte": timestamp}},
-            {"coredumpLeaseTaskId": task["id"], "coredumpLeaseRunId": task["runId"],
-             "coredumpLeaseGeneration": task.get("generation"), "coredumpLeaseNodeId": task.get("nodeId")},
-        ]},
-        {"$set": {"coredumpLeaseTaskId": task["id"], "coredumpLeaseRunId": task["runId"],
-                  "coredumpLeaseGeneration": task.get("generation"), "coredumpLeaseNodeId": task.get("nodeId"),
-                  "coredumpLeaseUntil": timestamp + timedelta(seconds=70)}},
+        {"id": resource_id, "deletedAt": None, "enableCoredumpMonitor": True,
+         "$and": [lease_claim, source_claim]},
+        {"$set": update},
         return_document=ReturnDocument.AFTER,
     )
     return True if lease is not None else None

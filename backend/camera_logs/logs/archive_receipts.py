@@ -27,6 +27,19 @@ class ArchiveIntegrityError(ValueError):
     """tar 或外置索引的全文校验失败，目录登记必须保持受阻。"""
 
 
+def _validate_archive_proof(document: dict, archive_bytes: int) -> None:
+    """校验新旁路中的压缩字节凭据；历史 metadata 缺失整组字段仍可恢复。"""
+    digest, size = document.get('archiveSha256'), document.get('archiveBytes')
+    if digest is None and size is None:
+        return
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(character not in '0123456789abcdef' for character in digest)
+            or not isinstance(size, int) or isinstance(size, bool) or size < 0):
+        raise MetadataCorruptError('archive compressed-byte proof is invalid')
+    if size != archive_bytes:
+        raise ArchiveIntegrityError('archive compressed-byte proof does not match public file')
+
+
 @dataclass(frozen=True)
 class VerifiedArchive:
     """全文校验期间捕获的稳定版本；不得据此重新采样或重写 pending 收据。"""
@@ -77,6 +90,7 @@ def load_verified(target: Path) -> tuple[list[dict], int, list[int]]:
     members = document.get('members')
     if document.get('formatVersion') != 2 or not isinstance(members, list) or not members:
         raise ValueError('invalid archive metadata')
+    _validate_archive_proof(document, proof['archiveSignature'][2])
     indexes = proof.get('indexSignatures')
     if not isinstance(indexes, dict):
         raise TypeError('invalid archive index proof')
@@ -125,6 +139,7 @@ def _safe_members(target: Path) -> tuple[list[dict], dict[str, list[int]]]:
                 'logName', 'indexName', 'indexSha256', 'indexBytes'}
     if not isinstance(document, dict) or document.get('formatVersion') != 2 or not isinstance(members, list) or not members:
         raise MetadataCorruptError('archive metadata members are invalid')
+    _validate_archive_proof(document, signature(target)[2])
     expected, sources, indexes, copied = set(), set(), {}, []
     for item in members:
         if not isinstance(item, dict) or not required <= item.keys():

@@ -11,6 +11,7 @@ from camera_logs.collection.coredump_lease import (
     record_coredump_status,
     release_coredump_lease,
 )
+from camera_logs.collection.runtime import SessionRuntime
 from camera_logs.common.config import Settings
 from camera_logs.common.database import Repository, now
 from cryptography.fernet import Fernet
@@ -79,6 +80,123 @@ async def test_coredump_cleanup_keeps_mount_for_successor_despite_http_failure(t
     assert await guard_coredump_cleanup(repo, owner, session_active=lambda: True) is False
     stored = await repo.db.resources.find_one({"id": "resource-a"})
     assert stored["coredumpLeaseUntil"].replace(tzinfo=UTC) <= now()
+
+
+async def test_expired_a_lease_migrates_source_to_b_without_affecting_collection(tmp_path):
+    """A 的过期租约只允许 B 原子接管并切换来源，采集任务状态不被挂载流程改写。"""
+    repo = Repository(AsyncMongoMockClient().camera_logs, Settings(
+        _env_file=None, encryption_key=Fernet.generate_key().decode(), log_root=tmp_path, node_id="node-b"))
+    old_target, new_target = "10.0.0.1:/exports/device", "10.0.0.2:/exports/device"
+    owner_a = {"id": "task-a", "runId": "run-a", "generation": 1, "nodeId": "node-a",
+               "resourceId": "resource-a", "protocol": "SSH", "sshTarget": "HOST",
+               "desiredState": "RUNNING", "status": "COLLECTING"}
+    owner_b = {"id": "task-b", "runId": "run-b", "generation": 2, "nodeId": "node-b",
+               "resourceId": "resource-a", "protocol": "SSH", "sshTarget": "HOST",
+               "desiredState": "RUNNING", "status": "COLLECTING"}
+    await repo.db.tasks.insert_many([owner_a, owner_b])
+    await repo.db.resources.insert_one({"id": "resource-a", "deletedAt": None, "enableCoredumpMonitor": True,
+                                        "coredumpLeaseTarget": old_target, "coredumpLeaseSourceNodeId": "node-a",
+                                        "coredumpLeaseTaskId": owner_a["id"], "coredumpLeaseRunId": owner_a["runId"],
+                                        "coredumpLeaseGeneration": owner_a["generation"], "coredumpLeaseNodeId": "node-a",
+                                        "coredumpLeaseUntil": now() - timedelta(seconds=1)})
+
+    assert await guard_coredump_monitor(
+        repo, owner_b, session_active=lambda: True, report_status=lambda *_: None, mount_target=new_target,
+        source_node_id="node-b",
+    ) is True
+    resource = await repo.db.resources.find_one({"id": "resource-a"})
+    assert resource["coredumpLeaseTarget"] == new_target
+    assert resource["coredumpLeaseSourceNodeId"] == "node-b"
+    assert resource["coredumpLeaseTaskId"] == owner_b["id"]
+    assert (await repo.db.tasks.find_one({"id": owner_a["id"]}))["status"] == "COLLECTING"
+
+
+async def test_live_a_lease_rejects_b_source_migration(tmp_path):
+    """A 仍续租时 B 只能等待，绝不能提前覆盖来源或向设备写入新来源。"""
+    repo = Repository(AsyncMongoMockClient().camera_logs, Settings(
+        _env_file=None, encryption_key=Fernet.generate_key().decode(), log_root=tmp_path, node_id="node-b"))
+    owner_a = {"id": "task-a", "runId": "run-a", "generation": 1, "nodeId": "node-a",
+               "resourceId": "resource-a", "protocol": "SSH", "sshTarget": "HOST",
+               "desiredState": "RUNNING", "status": "COLLECTING"}
+    owner_b = {"id": "task-b", "runId": "run-b", "generation": 2, "nodeId": "node-b",
+               "resourceId": "resource-a", "protocol": "SSH", "sshTarget": "HOST",
+               "desiredState": "RUNNING", "status": "COLLECTING"}
+    await repo.db.tasks.insert_many([owner_a, owner_b])
+    await repo.db.resources.insert_one({"id": "resource-a", "deletedAt": None, "enableCoredumpMonitor": True,
+                                        "coredumpLeaseTarget": "10.0.0.1:/exports/device",
+                                        "coredumpLeaseTaskId": owner_a["id"], "coredumpLeaseRunId": owner_a["runId"],
+                                        "coredumpLeaseGeneration": owner_a["generation"], "coredumpLeaseNodeId": "node-a",
+                                        "coredumpLeaseUntil": now() + timedelta(seconds=60)})
+
+    assert await guard_coredump_monitor(
+        repo, owner_b, session_active=lambda: True, report_status=lambda *_: None,
+        mount_target="10.0.0.2:/exports/device",
+    ) is None
+    resource = await repo.db.resources.find_one({"id": "resource-a"})
+    assert resource["coredumpLeaseTarget"] == "10.0.0.1:/exports/device"
+    assert resource["coredumpLeaseTaskId"] == owner_a["id"]
+
+
+async def test_unconfigured_b_reuses_latest_source_without_rewriting_source_node(tmp_path):
+    """B 未配置本地导出时先刷新 A→C 最新来源，接管也不得将缓存 A 写回。"""
+    repo = Repository(AsyncMongoMockClient().camera_logs, Settings(
+        _env_file=None, encryption_key=Fernet.generate_key().decode(), log_root=tmp_path, node_id="node-b"))
+    owner_b = {"id": "task-b", "runId": "run-b", "generation": 2, "nodeId": "node-b",
+               "resourceId": "resource-a", "protocol": "SSH", "sshTarget": "HOST",
+               "desiredState": "RUNNING", "status": "COLLECTING"}
+    await repo.db.tasks.insert_one(owner_b)
+    await repo.db.resources.insert_one({"id": "resource-a", "deletedAt": None, "enableCoredumpMonitor": True,
+                                        "coredumpLeaseTarget": "10.0.0.3:/exports/device",
+                                        "coredumpLeaseSourceNodeId": "node-c",
+                                        "coredumpLeaseUntil": now() - timedelta(seconds=1)})
+
+    runtime = object.__new__(SessionRuntime)
+    runtime.repo, runtime.task = repo, owner_b
+    runtime.stopping = runtime.retired = False
+    runtime.collector = SimpleNamespace(_closed=SimpleNamespace(is_set=lambda: False),
+                                        _coredump_target="10.0.0.1:/exports/device",
+                                        _coredump_target_local=False)
+    assert await runtime.coredump_guard() is True
+    resource = await repo.db.resources.find_one({"id": "resource-a"})
+    assert resource["coredumpLeaseTarget"] == "10.0.0.3:/exports/device"
+    assert resource["coredumpLeaseSourceNodeId"] == "node-c"
+    assert resource["coredumpLeaseTaskId"] == owner_b["id"]
+    assert runtime.collector._coredump_target == "10.0.0.3:/exports/device"
+
+
+async def test_runtime_guard_keeps_local_b_target_after_wait_then_migrates(tmp_path):
+    """真实运行时 guard 首次等待 A 时保留 B 目标，待 A 租约结束才以 B 原子接管。"""
+    repo = Repository(AsyncMongoMockClient().camera_logs, Settings(
+        _env_file=None, encryption_key=Fernet.generate_key().decode(), log_root=tmp_path, node_id="node-b"))
+    owner_a = {"id": "task-a", "runId": "run-a", "generation": 1, "nodeId": "node-a",
+               "resourceId": "resource-a", "protocol": "SSH", "sshTarget": "HOST",
+               "desiredState": "RUNNING", "status": "COLLECTING"}
+    owner_b = {"id": "task-b", "runId": "run-b", "generation": 2, "nodeId": "node-b",
+               "resourceId": "resource-a", "protocol": "SSH", "sshTarget": "HOST",
+               "desiredState": "RUNNING", "status": "COLLECTING"}
+    await repo.db.tasks.insert_many([owner_a, owner_b])
+    await repo.db.resources.insert_one({"id": "resource-a", "deletedAt": None, "enableCoredumpMonitor": True,
+                                        "coredumpLeaseTarget": "10.0.0.1:/exports/device",
+                                        "coredumpLeaseSourceNodeId": "node-a",
+                                        "coredumpLeaseTaskId": owner_a["id"], "coredumpLeaseRunId": owner_a["runId"],
+                                        "coredumpLeaseGeneration": owner_a["generation"], "coredumpLeaseNodeId": "node-a",
+                                        "coredumpLeaseUntil": now() + timedelta(seconds=60)})
+    runtime = object.__new__(SessionRuntime)
+    runtime.repo, runtime.task = repo, owner_b
+    runtime.stopping = runtime.retired = False
+    runtime.collector = SimpleNamespace(_closed=SimpleNamespace(is_set=lambda: False),
+                                        _coredump_target="10.0.0.2:/exports/device",
+                                        _coredump_target_local=True)
+
+    assert await runtime.coredump_guard() is None
+    assert runtime.collector._coredump_target == "10.0.0.2:/exports/device"
+    assert runtime.collector._coredump_target_local is True
+
+    await repo.db.resources.update_one({"id": "resource-a"}, {"$set": {"coredumpLeaseUntil": now() - timedelta(seconds=1)}})
+    assert await runtime.coredump_guard() is True
+    resource = await repo.db.resources.find_one({"id": "resource-a"})
+    assert resource["coredumpLeaseTarget"] == "10.0.0.2:/exports/device"
+    assert resource["coredumpLeaseSourceNodeId"] == "node-b"
 
 
 async def test_coredump_mounted_event_deduplicates_by_session_but_keeps_status_fresh(tmp_path):

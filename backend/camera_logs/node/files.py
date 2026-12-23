@@ -9,6 +9,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import os
 import uuid
 from collections.abc import Awaitable, Callable
@@ -27,6 +28,7 @@ from camera_logs.logs.download_availability import download_available
 from camera_logs.logs.export_readers import ExportReader
 from camera_logs.logs.file_reads import FileReads
 from camera_logs.logs.job_threads import job_thread
+from camera_logs.logs.remote_hour import complete_hour_proof
 
 
 def _root(runtime: Any, repo: Any) -> Path:
@@ -251,9 +253,55 @@ def install_node_routes(app: Any, repo: Any, runtime: Any) -> FileReads:
         return response
 
     @app.get("/internal/archive/{identifier}")
-    async def archive(identifier: str, _: None = Depends(internal), bytes: int | None = Query(default=None, ge=0), includeIndex: bool = Query(default=False)):
+    async def archive(identifier: str, _: None = Depends(internal),
+                      bytes: int | None = Query(default=None, ge=0, description="快照正文冻结字节数；省略时使用记录的水位。"),
+                      includeIndex: bool = Query(default=False, description="是否将旁路索引放入内部快照，完整小时包不允许启用。"),
+                      completeHour: str | None = Query(default=None, description="传 v2 请求已校验的完整小时包，省略时读取原归档或分卷快照。"),
+                      complete_hour_fingerprint: str | None = Header(
+                          default=None, alias="X-Camera-Complete-Hour-Members-Sha256",
+                          description="完整小时包请求必填，有序冻结成员清单的 SHA-256。")):
+        """返回单分卷快照；v2 完整小时请求另以不泄露成员的摘要绑定原始包。"""
         file = await get_file(identifier)
         path = _path(runtime, repo, file, require_exists=False)
+        if completeHour is not None:
+            # 旧节点不认识该查询参数；新节点只接受明确 v2，且绝不把 metadata
+            # 正文、物理路径或成员名单放到 HTTP 响应中。
+            if completeHour != "v2" or bytes is not None or includeIndex or not complete_hour_fingerprint:
+                raise HTTPException(409, "完整小时归档条件不满足")
+            group = file.get("archiveGroupId")
+            task_id, hour = file.get("taskId"), file.get("hour")
+            if (not isinstance(group, str) or not group or not isinstance(task_id, str) or not task_id
+                    or hour is None):
+                raise HTTPException(409, "完整小时归档条件不满足")
+            records = [record async for record in repo.db.files.find({
+                # 现有小时目录查询索引以任务、小时和节点收敛；archiveGroupId 仅用于
+                # 排除恰好同名的旧发布组，不能单独扫描全库。
+                "taskId": task_id, "hour": hour, "nodeId": repo.settings.node_id,
+                "status": "READY", "archiveGroupId": group,
+            })]
+            try:
+                same_archive = [record for record in records if _path(runtime, repo, record, require_exists=False) == path]
+                from camera_logs.logs.hour_download import MAX_METADATA_BYTES
+                from camera_logs.logs.segment_size import configured_log_segment_bytes
+
+                metadata_path = path.with_name(path.name + ".metadata.json")
+                if len(same_archive) != len(records) or metadata_path.stat().st_size > MAX_METADATA_BYTES:
+                    raise ValueError("完整小时归档条件不满足")
+                metadata = await reads.run(lambda: json.loads(metadata_path.read_text(encoding="utf-8")))
+                proof = complete_hour_proof(same_archive, metadata, await configured_log_segment_bytes(repo))
+                if proof is None or proof[0] != complete_hour_fingerprint or path.stat().st_size != proof[2]:
+                    raise ValueError("完整小时归档条件不满足")
+                from camera_logs.logs.archive_access import gzip_header_has_filename
+                if await reads.run(gzip_header_has_filename, path):
+                    raise ValueError("完整小时归档条件不满足")
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                raise HTTPException(409, "完整小时归档条件不满足") from None
+            return FileResponse(path, media_type="application/gzip", filename="archive.tar.gz", headers={
+                "X-Camera-Complete-Hour-Members-Sha256": proof[0],
+                "X-Camera-Archive-Sha256": proof[1],
+                "X-Camera-Archive-Bytes": str(proof[2]),
+                "Cache-Control": "private, no-store",
+            })
         if bytes is None and not includeIndex and file.get("status") == "READY" and path.suffixes[-2:] == [".tar", ".gz"]:
             path = _path(runtime, repo, file)
             return FileResponse(path, media_type="application/gzip", filename=path.name)

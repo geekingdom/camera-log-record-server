@@ -37,7 +37,8 @@ export function downloadPreparationProgress(progress?: number, status?: string):
     return { phase: `后端报告的进度值无效（${progress}%）` };
   }
   if (progress <= 19) return { percentage: progress, phase: "收集来源" };
-  if (progress <= 29) return { percentage: progress, phase: "固定来源并校验" };
+  if (progress <= 24) return { percentage: progress, phase: "固定归档来源" };
+  if (progress <= 29) return { percentage: progress, phase: "校验归档完整性" };
   if (progress <= 84) return { percentage: progress, phase: "生成小时包" };
   if (progress <= 98) return { percentage: progress, phase: "发布单包或写入 ZIP" };
   if (progress === 100) return { percentage: progress, phase: "制品准备完成" };

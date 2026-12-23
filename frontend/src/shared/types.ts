@@ -26,6 +26,8 @@ export interface Resource extends ResourceAuthentication {
   enableResourceMonitor?: boolean;
   /** Coredump NFS 挂载监控的当前任务汇总状态；旧服务未返回时由前端按开关显示待确认或未启用。 */
   coredumpMonitorState?: ResourceMonitorState;
+  /** 仅当前会话 Coredump 挂载失败时的服务端脱敏现象；绝不包含设备输出或连接秘密。 */
+  coredumpMonitorReason?: string | null;
   /** CPU 和内存监控的当前任务汇总状态；旧服务未返回时由前端按开关显示待确认或未启用。 */
   resourceMonitorState?: ResourceMonitorState;
   version?: number;

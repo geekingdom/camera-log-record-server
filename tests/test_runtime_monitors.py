@@ -17,6 +17,7 @@ def monitor_runtime():
         repo=SimpleNamespace(settings=SimpleNamespace(nfs_server_ip="", nfs_root="/exports"),
                              db=SimpleNamespace(resources=SimpleNamespace(find_one=AsyncMock(return_value=None)))),
         coredump_target=AsyncMock(), coredump_guard=AsyncMock(), on_coredump=AsyncMock(),
+        coredump_monitor_enabled=AsyncMock(return_value=True),
     )
     return runtime, collector
 
