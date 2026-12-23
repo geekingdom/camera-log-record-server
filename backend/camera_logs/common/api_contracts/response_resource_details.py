@@ -22,6 +22,10 @@ RESOURCE = obj("设备资源公开详情；凭据密文、内部路径和资源�
     "createdBy": field("string", "资源创建者标识。"), "createdByName": field("string", "资源创建者展示名。"),
     "sharedUserIds": array("显式共享的有效平台用户ID；空列表不共享，权限仍受用户作用域限制，不能删除资源。", field("string", "指定共享用户ID。")),
     "version": field("integer", "资源乐观锁版本。"), "enableCoredumpMonitor": field("boolean", "是否启用 Core 监控。"),
+    "coredumpMonitorState": field("string", "设备 NFS 挂载检查结果。DISABLED 未启用、WAITING 等待采集、CHECKING 待复核、HEALTHY 当前会话已确认挂载、FAILED 检查失败、STALE 心跳或租约失效或检查超过120秒。",
+                                  enum=["DISABLED", "WAITING", "CHECKING", "HEALTHY", "FAILED", "STALE"]),
+    "resourceMonitorState": field("string", "CPU 与内存采样结果。DISABLED 未启用、WAITING 等待采集、CHECKING 待采样、HEALTHY 成功、PARTIAL 部分异常、FAILED 失败或空样本、STALE 心跳或租约失效或采样超过120秒。",
+                                  enum=["DISABLED", "WAITING", "CHECKING", "HEALTHY", "FAILED", "STALE", "PARTIAL"]),
     "enableResourceMonitor": field("boolean", "是否启用资源指标监控。"),
     "authenticatedAt": field("string", "最近成功认证时间。", nullable=True),
     "healthStatus": field("string", "最近网络设备认证状态：ONLINE 成功，AUTH_FAILED 凭据被拒绝，OFFLINE 无法连接，ERROR 为其它认证或协议错误；串口服务器可省略。", nullable=True),
@@ -52,7 +56,7 @@ RESOURCE_LIST_PAGE = page(RESOURCE)
 
 RESOURCE_CREATED = obj("批量创建后直接返回的资源记录；不含详情读取时计算的任务统计。", {
     key: value for key, value in RESOURCE["properties"].items()
-    if key not in {"hasCoredumps", "taskCount", "activeTaskCount", "unsettledTaskCount", "tasks", "tasksTruncated", "tasksUrl"}
+    if key not in {"resourceMonitorState", "coredumpMonitorState", "hasCoredumps", "taskCount", "activeTaskCount", "unsettledTaskCount", "tasks", "tasksTruncated", "tasksUrl"}
 }, ("id", "name", "kind", "ip", "version", "createdAt", "updatedAt", "createdBy"))
 
 AUTH_RECORD = obj("资源认证历史聚合段。", {

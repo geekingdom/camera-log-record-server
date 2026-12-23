@@ -116,6 +116,7 @@ try {
   await pageUi.getByRole("button", { name: "收起分卷", exact: true }).click();
   assert.equal(await pageUi.getByText("2026/10/16 19:30:00 至 2026/10/16 19:31:00", { exact: true }).count(), 0, "收起后只保留前两段摘要");
   assert.equal(await pageUi.getByText("已完成", { exact: true }).count(), 1, "成功制品必须显示已完成状态");
+  assert.equal(await pageUi.getByText("100% · 制品准备完成", { exact: true }).count(), 2, "成功制品的 100% 必须明确表示服务端制品准备完成");
   assert.equal(await pageUi.getByText("已过期", { exact: true }).count(), 1, "成功但过期的制品必须明确标记为已过期");
   const expiredButton = pageUi.getByLabel("重新下载 expired-download");
   assert.equal(await expiredButton.isDisabled(), true, "过期制品必须禁用重复下载");
@@ -146,7 +147,8 @@ try {
   await pageUi.getByRole("tab", { name: "下载记录", exact: true }).click();
   await pageUi.getByText("归档缺少可用片段", { exact: true }).first().waitFor();
   assert.equal(await pageUi.getByText("ready.tar.gz", { exact: true }).count(), 0, "切换任务后旧任务迟到响应不得覆盖当前历史");
-  assert.equal(await pageUi.getByText("47%", { exact: true }).count(), 1, "运行中作业必须展示服务端进度");
+  assert.equal(await pageUi.getByText("47% · 生成小时包", { exact: true }).count(), 1, "DOWNLOAD 30-84% 必须按后端真实阶段展示小时包生成");
+  assert.equal(await pageUi.getByText("作业失败，未收到有效的最终进度", { exact: true }).count(), 19, "失败作业不能伪装为仍在制品准备中");
   await pageUi.getByRole("tab", { name: "小时归档与检索", exact: true }).click();
   await pageUi.getByText("服务未启用索引，本次检索将扫描原文。", { exact: true }).waitFor();
   await pageUi.getByText("未覆盖的分卷仍会按原文确认结果。", { exact: true }).waitFor();

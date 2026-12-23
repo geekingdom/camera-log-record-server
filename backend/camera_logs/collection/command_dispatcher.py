@@ -84,6 +84,10 @@ class CommandDispatcher:
         self._capture: _Capture | None = None
         self.sending_future: asyncio.Future[None] | None = None
 
+    def ash_ready(self) -> bool:
+        """仅在当前会话已独立确认 ASH 且可安全输入时允许监控恢复。"""
+        return self._debug.mode == "ASH" and self.can_send_shell_keepalive()
+
     def can_send_shell_keepalive(self) -> bool:
         """仅在已确认 shell 且未进入 PSH 恢复时允许生成保活输入。"""
         return not self._command_blocked and self._debug.command_safe

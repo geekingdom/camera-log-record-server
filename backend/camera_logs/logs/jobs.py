@@ -27,6 +27,7 @@ from camera_logs.logs.archive_access import (
     snapshot,
 )
 from camera_logs.logs.download_availability import artifact_retention
+from camera_logs.logs.download_stages import inspect_pinned_sources, processed, stage
 from camera_logs.logs.export_locks import ExportLock
 from camera_logs.logs.export_output import write_zip
 from camera_logs.logs.export_writer import (  # noqa: F401 - 保留既有 writer helper 导入路径。
@@ -40,7 +41,6 @@ from camera_logs.logs.hour_download import (
     hour_export_name,
     pin_hour_sources,
     reusable_hour_archive,
-    source_member,
     write_hour_archive,
 )
 from camera_logs.logs.job_completion import complete_job
@@ -83,17 +83,6 @@ def _record_unavailable(unavailable: list[dict[str, Any]], frozen: dict[str, Any
     item = _unavailable_source(frozen, error)
     if item.get("fileId") is None or not any(existing.get("fileId") == item["fileId"] for existing in unavailable):
         unavailable.append(item)
-
-
-def _validate_archive_source(source: Source) -> None:
-    """只预读来源 tar/member 的必要元数据；不把输出盘、配额问题伪装为来源故障。"""
-    frozen, file, path, _temporary = source
-    try:
-        with source_member(path, file.get("archiveMember")) as (member, _stream):
-            if int(frozen.get("bytes", member.size)) > member.size:
-                raise OSError("日志字节数小于冻结水位")
-    except (OSError, EOFError, tarfile.TarError, FileNotFoundError) as error:
-        raise SourceReadError(str(frozen["id"]), error) from error
 
 
 def _root(repo: Any) -> Path:
@@ -212,9 +201,10 @@ async def _archive(
     scratch_name: str | None = None,
     include_index: bool = False,
     max_output_bytes: int | None = None,
+    *, resolved_file: dict[str, Any] | None = None,
 ) -> tuple[Path, bool]:
     """查找已封存归档或建立固定水位快照，返回路径及是否为临时文件。"""
-    file = await _file_doc(repo, frozen)
+    file = resolved_file if resolved_file is not None else await _file_doc(repo, frozen)
     local = file.get("nodeId") == repo.settings.node_id
     target = scratch / (scratch_name or _archive_name(file, str(file["id"]), use_path=local))
     try:
@@ -252,7 +242,7 @@ def _expired(job: dict[str, Any]) -> bool:
 class JobProgress:
     """按冻结片段推进作业进度，避免高频扫描或复制逐块写入数据库。
 
-    冻结字节数可用时以字节为权重；全部为零时按文件数平均推进。运行中最大
+    下载来源收集仅计前20%，其余由校验、重组和输出分阶段推进。检索运行中最大
     只报告 99，最终的 100 与 SUCCEEDED 在同一次条件更新中提交，失败和取消
     因而不会被错误地显示为完成。
     """
@@ -272,7 +262,11 @@ class JobProgress:
             return
         self.completed += self.weights[self.position]
         self.position += 1
-        candidate = min(99, self.completed * 100 // self.total)
+        ceiling, fraction = (20, 20) if self.job.get("kind") == "DOWNLOAD" else (99, 100)
+        await self.publish(min(ceiling, self.completed * fraction // self.total))
+
+    async def publish(self, candidate: int) -> None:
+        """通过原执行令牌和租约发布单调进度，100 只由成功终态提交。"""
         if candidate <= self.persisted:
             return
         query = {"id": self.job["id"], "status": "RUNNING"}
@@ -283,7 +277,7 @@ class JobProgress:
             query["executionToken"] = {"$exists": False}
         changed = await self.repo.db.jobs.update_one(
             query,
-            {"$set": {"progress": candidate}},
+            {"$max": {"progress": candidate}},
         )
         if changed.modified_count:
             self.persisted = candidate
@@ -337,7 +331,7 @@ async def _download(repo: Any, job: dict[str, Any]) -> dict[str, Any]:
                 # 保留旁路索引并在 pin_hour_sources 中固定，才能继续使用完整包快路径。
                 include_index = not local or frozen.get("status") != "READY"
                 path, temporary = await _archive(repo, frozen, scratch, scratch_name, include_index,
-                                                 OUTPUT_LIMIT - snapshot_bytes)
+                                                 OUTPUT_LIMIT - snapshot_bytes, resolved_file=file)
                 if temporary:
                     snapshot_bytes += path.stat().st_size
                 sources.append((frozen, file, path, temporary))
@@ -354,19 +348,9 @@ async def _download(repo: Any, job: dict[str, Any]) -> dict[str, Any]:
         if unavailable and not job.get("allowPartial", False):
             await repo.db.jobs.update_one({"id": job["id"]}, {"$set": {"unavailableSources": unavailable}})
             raise FileNotFoundError("selected archive is unavailable")
-        checked: list[Source] = []
-        for source in sources:
-            try:
-                await job_thread(_validate_archive_source, source)
-                checked.append(source)
-            except SourceReadError as error:
-                _record_unavailable(unavailable, source[0], error.cause)
-        if unavailable and not job.get("allowPartial", False):
-            await repo.db.jobs.update_one({"id": job["id"]}, {"$set": {"unavailableSources": unavailable}})
-            raise FileNotFoundError("selected archive is unavailable")
-        if not checked:
-            await repo.db.jobs.update_one({"id": job["id"]}, {"$set": {"unavailableSources": unavailable}})
-            raise FileNotFoundError("no selected archives are available")
+        if progress:
+            await progress.publish(20)
+        checked = sources.copy()
         pin_attempt = 0
         while True:
             pinned_directory = scratch / f"pinned-{pin_attempt}"
@@ -392,87 +376,102 @@ async def _download(repo: Any, job: dict[str, Any]) -> dict[str, Any]:
                     await repo.db.jobs.update_one({"id": job["id"]}, {"$set": {"unavailableSources": unavailable}})
                     raise FileNotFoundError("no selected archives are available") from error
                 pin_attempt += 1
-        if sum(path.stat().st_size for path in {item[2] for item in sources}) > OUTPUT_LIMIT:
+        source_bytes = sum(path.stat().st_size for path in {item[2] for item in sources})
+        if source_bytes > OUTPUT_LIMIT:
             raise ValueError("export output exceeds 20GB limit")
+        async with stage(progress, 21, 30, source_bytes):
+            errors = await job_thread(inspect_pinned_sources, sources)
+        if errors:
+            for frozen, error in errors:
+                _record_unavailable(unavailable, frozen, error)
+            broken_ids = {frozen["id"] for frozen, _ in errors}
+            sources = [source for source in sources if source[0]["id"] not in broken_ids]
+            if not sources or not job.get("allowPartial", False):
+                await repo.db.jobs.update_one({"id": job["id"]}, {"$set": {"unavailableSources": unavailable}})
+                raise FileNotFoundError("selected archive is unavailable")
         by_hour: dict[str, list[Source]] = {}
         for source in sources:
             by_hour.setdefault(str(source[0].get("hour") or source[1].get("hour") or "unknown-hour"), []).append(source)
         hourly: list[tuple[Path, str]] = []
         written_sources: list[Source] = []
         hourly_bytes = 0
-        for hour, members in sorted(by_hour.items()):
-            if await _cancelled(repo, job["id"]):
-                raise asyncio.CancelledError()
-            filename = hour_export_name(job, hour)
-            # 十 MiB 是历史默认，保持既有一参调用以兼容同进程诊断/验证替身；
-            # 非默认平台值才要求复用校验同时验证成员大小上限。
-            reusable = await job_thread(
-                reusable_hour_archive, members,
-                **({} if segment_bytes == DEFAULT_LOG_SEGMENT_MIB * MIB else {"max_member_bytes": segment_bytes}),
-            )
-            if reusable is not None and not await job_thread(gzip_header_has_filename, reusable):
-                hourly_bytes += reusable.stat().st_size
-                if hourly_bytes > OUTPUT_LIMIT:
-                    raise ValueError("export output exceeds 20GB limit")
-                hourly.append((reusable, filename))
-                written_sources.extend(members)
-                continue
-            # 远端/冻结快照按原归档名落入 scratch；该名字与用户小时包名相同。
-            # 重组产物必须使用独立目录，不能在打开输出时截断仍待读取的源 tar。
-            hourly_path = scratch / "rebuilt" / filename
-            members_to_write = members
-            while True:
-                try:
-                    await job_thread(write_hour_archive, hourly_path, members_to_write,
-                                     task_name=job.get("taskName") or job.get("taskId"),
-                                     device_ip=job.get("taskIp"), max_output_bytes=OUTPUT_LIMIT - hourly_bytes,
-                                     max_member_bytes=segment_bytes)
-                    break
-                except SourceReadError as error:
-                    source_ids = [str(frozen.get("id")) for frozen, _file, _path, _temporary in members_to_write]
-                    _log.warning("小时归档来源读取失败 jobId=%s hour=%s sourceFileIds=%s sourceCount=%s error=%s",
-                                 job["id"], hour, source_ids[:8], len(source_ids), type(error.cause).__name__)
-                    broken = next((member for member in members_to_write if str(member[0]["id"]) == error.file_id), None)
-                    if broken is None:
-                        raise
-                    _record_unavailable(unavailable, broken[0], error.cause)
-                    await job_thread(hourly_path.unlink, missing_ok=True)
-                    if not job.get("allowPartial", False):
-                        await repo.db.jobs.update_one({"id": job["id"]}, {"$set": {"unavailableSources": unavailable}})
-                        raise FileNotFoundError("selected archive is unavailable") from error
-                    members_to_write = [member for member in members_to_write if member is not broken]
-                    if not members_to_write:
+        raw_bytes = sum(int(source[0].get("bytes", 0)) for source in sources)
+        async with stage(progress, 30, 85, raw_bytes):
+            for hour, members in sorted(by_hour.items()):
+                if await _cancelled(repo, job["id"]):
+                    raise asyncio.CancelledError()
+                filename = hour_export_name(job, hour)
+                # 十 MiB 是历史默认，保持既有一参调用以兼容同进程诊断/验证替身；
+                # 非默认平台值才要求复用校验同时验证成员大小上限。
+                reusable = await job_thread(
+                    reusable_hour_archive, members,
+                    **({} if segment_bytes == DEFAULT_LOG_SEGMENT_MIB * MIB else {"max_member_bytes": segment_bytes}),
+                )
+                if reusable is not None and not await job_thread(gzip_header_has_filename, reusable):
+                    hourly_bytes += reusable.stat().st_size
+                    if hourly_bytes > OUTPUT_LIMIT:
+                        raise ValueError("export output exceeds 20GB limit")
+                    hourly.append((reusable, filename))
+                    processed(sum(int(source[0].get("bytes", 0)) for source in members))
+                    written_sources.extend(members)
+                    continue
+                # 远端/冻结快照按原归档名落入 scratch；该名字与用户小时包名相同。
+                # 重组产物必须使用独立目录，不能在打开输出时截断仍待读取的源 tar。
+                hourly_path = scratch / "rebuilt" / filename
+                members_to_write = members
+                while True:
+                    try:
+                        await job_thread(write_hour_archive, hourly_path, members_to_write,
+                                         task_name=job.get("taskName") or job.get("taskId"),
+                                         device_ip=job.get("taskIp"), max_output_bytes=OUTPUT_LIMIT - hourly_bytes,
+                                         max_member_bytes=segment_bytes)
                         break
-                except Exception:
-                    # 输出、压缩或容量异常不可归属为某个输入源，也绝不能触发部分重试。
-                    source_ids = [str(frozen.get("id")) for frozen, _file, _path, _temporary in members_to_write]
-                    _log.exception("hour archive rebuild failed jobId=%s hour=%s sourceFileIds=%s sourceCount=%s",
-                                   job["id"], hour, source_ids[:8], len(source_ids))
-                    raise
-            if not members_to_write:
-                continue
-            hourly_bytes += hourly_path.stat().st_size
-            hourly.append((hourly_path, filename))
-            written_sources.extend(members_to_write)
+                    except SourceReadError as error:
+                        source_ids = [str(frozen.get("id")) for frozen, _file, _path, _temporary in members_to_write]
+                        _log.warning("小时归档来源读取失败 jobId=%s hour=%s sourceFileIds=%s sourceCount=%s error=%s",
+                                     job["id"], hour, source_ids[:8], len(source_ids), type(error.cause).__name__)
+                        broken = next((member for member in members_to_write if str(member[0]["id"]) == error.file_id), None)
+                        if broken is None:
+                            raise
+                        _record_unavailable(unavailable, broken[0], error.cause)
+                        await job_thread(hourly_path.unlink, missing_ok=True)
+                        if not job.get("allowPartial", False):
+                            await repo.db.jobs.update_one({"id": job["id"]}, {"$set": {"unavailableSources": unavailable}})
+                            raise FileNotFoundError("selected archive is unavailable") from error
+                        members_to_write = [member for member in members_to_write if member is not broken]
+                        if not members_to_write:
+                            break
+                    except Exception:
+                        # 输出、压缩或容量异常不可归属为某个输入源，也绝不能触发部分重试。
+                        source_ids = [str(frozen.get("id")) for frozen, _file, _path, _temporary in members_to_write]
+                        _log.exception("hour archive rebuild failed jobId=%s hour=%s sourceFileIds=%s sourceCount=%s",
+                                       job["id"], hour, source_ids[:8], len(source_ids))
+                        raise
+                if not members_to_write:
+                    continue
+                hourly_bytes += hourly_path.stat().st_size
+                hourly.append((hourly_path, filename))
+                written_sources.extend(members_to_write)
         if not hourly:
             await repo.db.jobs.update_one({"id": job["id"]}, {"$set": {"unavailableSources": unavailable}})
             raise FileNotFoundError("no selected archives are available")
         await job_thread(output.mkdir, parents=True, exist_ok=True)
         result_path: Path
-        if len(hourly) == 1:
-            source, filename = hourly[0]
-            result_path = output / filename
-            try:
-                await job_thread(os.link, source, result_path)
-                size = result_path.stat().st_size
-            except OSError:
-                size = await job_thread(copy_limited, source, result_path, max_output_bytes=OUTPUT_LIMIT)
-        else:
-            task_component = safe_filename_component(str(job.get("taskName") or job.get("taskId") or job["id"]), fallback=job["id"])
-            filename = f"{task_component}-hours.zip"
-            destination = output / filename
-            size = await job_thread(write_zip, destination, hourly, OUTPUT_LIMIT)
-            result_path = destination
+        async with stage(progress, 85, 98, hourly_bytes):
+            if len(hourly) == 1:
+                source, filename = hourly[0]
+                result_path = output / filename
+                try:
+                    await job_thread(os.link, source, result_path)
+                    size = result_path.stat().st_size
+                except OSError:
+                    size = await job_thread(copy_limited, source, result_path, max_output_bytes=OUTPUT_LIMIT, on_chunk=processed)
+            else:
+                task_component = safe_filename_component(str(job.get("taskName") or job.get("taskId") or job["id"]), fallback=job["id"])
+                filename = f"{task_component}-hours.zip"
+                destination = output / filename
+                size = await job_thread(write_zip, destination, hourly, OUTPUT_LIMIT)
+                result_path = destination
         if size > OUTPUT_LIMIT:
             raise ValueError("export output exceeds 20GB limit")
         return {"resultPath": str(result_path), "filename": filename,

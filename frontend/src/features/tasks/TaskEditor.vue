@@ -276,7 +276,8 @@ watch(
     void loadTemplatePage(1);
     resourceKind.value = task?.protocol === "TELNET_SERIAL" || props.initialResource?.kind === "SERIAL_SERVER" ? undefined : "HIKVISION_NETWORK";
     void loadResources(1, "");
-    autoStart.value = false;
+    // 仅新建任务默认立即启动；编辑既有任务绝不因打开编辑器而改变其运行意图。
+    autoStart.value = !task && permissions.can("tasks:control");
     serialServerMode.value = task?.serialServerResourceId ? "resource" : "custom";
     portTouched.value = Boolean(task);
     try {
@@ -298,6 +299,9 @@ watch(
       await defaultPromise;
       if (current !== generation || !open.value) return;
       resources.value = [...selected, ...resources.value.filter(item => !selectedIds.includes(item.id))];
+      // 初始资源在同一响应式批次内进入草稿时，watch 可能只观察到最终快照；显式触发一次
+      // 凭据预填，确保资源快捷入口与手工选择入口使用相同的安全读取路径。
+      void applyResourceCredential(resources.value.find(item => item.id === form.value.resourceId));
     } catch (error) {
       ElMessage.error(error instanceof Error ? error.message : "读取任务失败");
     } finally {
@@ -511,7 +515,7 @@ async function save() {
                 </el-select>
                 <small v-if="props.task?.resourceId" class="inline-option">已关联任务不能转移资源</small>
                 <small v-else-if="resourceLocked" class="inline-option">从当前资源创建的任务不能切换资源</small>
-                <small v-else-if="networkResourceUnavailable" class="inline-option">当前认证未成功，只能创建 Telnet 串口任务</small>
+                <small v-if="networkResourceUnavailable" class="inline-option">当前认证未成功，只能创建 Telnet 串口任务</small>
               </el-form-item>
               <template v-else-if="serial">
                 <el-form-item label="关联设备资源" prop="resourceId">

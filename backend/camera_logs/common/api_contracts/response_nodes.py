@@ -162,6 +162,7 @@ NODE_CONFIG_FIELDS = {
     "url": field("string", "管理员登记的节点服务地址；发现项为上报地址。"),
     "capacity": field("integer", "管理员配置或 Worker 上报的最大并发采集运行数，不是当前运行数。"),
     "accepting": field("boolean", "管理员准入开关或发现节点的实际准入状态。"),
+    "drainingTasks": field("integer", "因管理员将 accepting 设为 false 而等待本机安全关闭和重新调度的任务数；0 表示当前没有此类迁移等待。"),
     "version": field("integer", "管理配置乐观锁版本；未登记发现项为 0。"),
     "registered": field("boolean", "是否已有管理员登记配置。"),
     "inputRateLimitMiB": field("integer", "输入速率准入阈值，MiB/s；0 表示禁用。"),

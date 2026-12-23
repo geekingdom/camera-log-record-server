@@ -211,7 +211,7 @@ async def test_history_cursor_is_time_ordered_and_never_returns_raw_capture():
     """历史 API 数据仅含结构化指标，游标按采样时间稳定续页。"""
     database = AsyncMongoMockClient().db
     store = ResourceMetricStore(database)
-    start = datetime(2026, 9, 11, 1, tzinfo=UTC)
+    start = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
     for minute in range(3):
         await store.save(
             "resource-1",

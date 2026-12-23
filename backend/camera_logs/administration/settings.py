@@ -4,6 +4,7 @@
 避免心跳覆盖人工设置，也避免登记请求伪造在线节点。
 """
 
+from inspect import isawaitable
 from ipaddress import ip_address
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -216,6 +217,7 @@ def _public_node_config(config: dict, node: dict | None, current=None) -> dict:
         "reportedAt": _reported_at(node),
         "performanceRecommendation": performance_recommendation(node, current),
         "workerRestart": None,
+        "drainingTasks": 0,
         **routing_config(config),
     }
     if node:
@@ -252,6 +254,23 @@ def _public_discovered_node(node: dict, current=None) -> dict:
         "writeAdmission": node.get("writeAdmission"),
         **routing_config({}),
     }
+
+
+async def _draining_task_counts(repo, node_ids: list[str]) -> dict[str, int]:
+    """一次聚合统计各节点仍持有精确旧归属的安全排空任务数。"""
+    if not node_ids:
+        return {}
+    # PyMongo Async 返回 awaitable cursor，当前 Motor 兼容层则直接返回 cursor；
+    # 两者均须只执行一次聚合，不能退化成按节点逐个 count。
+    cursor = repo.db.tasks.aggregate([
+        {"$match": {"status": "BLOCKED", "nodeId": {"$in": node_ids},
+                    "admissionDrainNodeId": {"$in": node_ids},
+                    "$expr": {"$eq": ["$nodeId", "$admissionDrainNodeId"]}}},
+        {"$group": {"_id": "$admissionDrainNodeId", "count": {"$sum": 1}}},
+    ])
+    if isawaitable(cursor):
+        cursor = await cursor
+    return {str(item["_id"]): int(item["count"]) async for item in cursor}
 
 
 async def _platform_settings(repo, *, session=None) -> dict:
@@ -376,6 +395,10 @@ def install_settings_routes(app):
             current_restarts.setdefault(restart["nodeId"], public_restart_request(restart))
         for item in items:
             item["workerRestart"] = current_restarts.get(item["id"])
+        draining = await _draining_task_counts(repo, [item["id"] for item in items])
+        for item in items:
+            # 任务仍保留旧归属期间才计数；安全收尾后 nodeId 清空，等待重新调度不再算排空。
+            item["drainingTasks"] = draining.get(item["id"], 0)
         return {"items": items}
 
     @app.post("/api/v1/admin/nodes", status_code=201)
@@ -427,6 +450,48 @@ def install_settings_routes(app):
                 session=session,
             )
             if document:
+                # 同一事务内先关闭持久准入，再将当前精确归属转为等待本机安全收尾。
+                # 调度领取也写 node_configs，故并发领取会重试并看到 accepting=false。
+                if previous.get("accepting", True) and document.get("accepting") is False:
+                    # Collector 在调用任何连接工厂前，必须以完整 owner CAS 将任务写为
+                    # CONNECTING。故事务内仍为 PENDING 的精确归属可证明尚未调用工厂；
+                    # 直接交还调度保留运行意图与预算，不能把它标 BLOCKED 后永久等待。
+                    pending = [task async for task in repo.db.tasks.find(
+                        {"nodeId": node_id, "desiredState": "RUNNING", "deletedAt": None,
+                         "resourceDeleted": {"$ne": True}, "status": "PENDING"}, session=session,
+                    )]
+                    for task in pending:
+                        released = await repo.db.tasks.update_one(
+                            {"id": task["id"], "runId": task["runId"], "generation": task.get("generation"),
+                             "nodeId": node_id, "status": "PENDING", "desiredState": "RUNNING"},
+                            {"$set": {"nodeId": None, "status": "STOPPED", "error": None,
+                                      "restartRequested": False, "updatedAt": now()}}, session=session,
+                        )
+                        if not released.matched_count:
+                            continue
+                        await repo.db.endpoint_locks.delete_one(
+                            {"taskId": task["id"], "runId": task["runId"]}, session=session,
+                        )
+                        await repo.db.runs.update_one(
+                            {"id": task["runId"], "taskId": task["id"], "endedAt": None},
+                            {"$set": {"endedAt": now(), "endReason": "NODE_ADMISSION_DISABLED"}}, session=session,
+                        )
+                        for old, new in (("SENDING", "UNKNOWN"), ("QUEUED", "CANCELLED")):
+                            await repo.db.commands.update_many(
+                                {"taskId": task["id"], "runId": task["runId"], "status": old},
+                                {"$set": {"status": new, "completedAt": now()}}, session=session,
+                            )
+                    await repo.db.tasks.update_many(
+                        {"nodeId": node_id, "desiredState": "RUNNING", "deletedAt": None,
+                         "resourceDeleted": {"$ne": True},
+                         "status": {"$in": ["CONNECTING", "COLLECTING", "RECONNECTING"]}},
+                        {"$set": {"status": "BLOCKED",
+                                  "error": "节点已停用，等待本机安全关闭后迁移",
+                                  "admissionDrainNodeId": node_id,
+                                  "admissionDrainRequestedAt": now(),
+                                  "admissionDrainConfigVersion": document["version"]}},
+                        session=session,
+                    )
                 return document
             if await repo.db.node_configs.find_one({"id": node_id, "deletedAt": None}, session=session):
                 raise HTTPException(409, "节点配置已被其他管理员修改，请刷新后重试")
@@ -434,7 +499,9 @@ def install_settings_routes(app):
 
         document = await audited_mutation(repo, user["id"], "update_node_config", node_id, commit)
         heartbeat = await repo.db.nodes.find_one({"id": node_id})
-        return _public_node_config(document, heartbeat)
+        response = _public_node_config(document, heartbeat)
+        response["drainingTasks"] = (await _draining_task_counts(repo, [node_id])).get(node_id, 0)
+        return response
 
     @app.delete("/api/v1/admin/nodes/{node_id}", status_code=204)
     async def remove_node(node_id: Annotated[str, ApiPath(description='节点管理列表返回的 Worker 节点 ID，与该节点 NODE_ID 配置一致。')], request: Request, user: User, version: int = Query(ge=0, description='删除或更新对象时必须提供的当前版本号。')):

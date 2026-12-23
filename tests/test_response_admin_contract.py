@@ -20,7 +20,7 @@ from camera_logs.common.api_contracts.response_nodes import (
     NODE_CONFIG_FIELDS,
     WRITE_ADMISSION,
 )
-from camera_logs.common.database import now
+from camera_logs.common.database import now, public
 from camera_logs.node.performance_runtime import update_performance
 from camera_logs.node.telemetry import TelemetrySampler
 from camera_logs.node.write_pressure import write_admission
@@ -45,6 +45,12 @@ def assert_documented(value, schema, path="$reponse"):
         assert "items" in schema, path
         for item in value:
             assert_documented(item, schema["items"], f"{path}[]")
+
+
+def test_internal_node_admission_drain_fence_is_not_public():
+    """迁移围栏仅供 Worker 和恢复事务使用，公开任务响应不得泄露。"""
+    assert public({"id": "task", "admissionDrainNodeId": "node",
+                   "admissionDrainRequestedAt": now(), "admissionDrainConfigVersion": 2}) == {"id": "task"}
 
 
 @pytest.mark.parametrize(

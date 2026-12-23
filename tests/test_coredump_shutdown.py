@@ -146,9 +146,15 @@ async def test_new_collector_in_same_run_restarts_coredump_monitor_after_cleanup
 
     async def enqueue(command, _newline, **_kwargs):
         commands.append(command)
-        if command == "mount":
+        if command.startswith("gdbcfg"):
             mounted.set()
             raise asyncio.CancelledError
+
+    async def capture(command, **kwargs):
+        assert command == "mount"
+        return b"rootfs on / type rootfs (rw)\n"
+
+    new_collector.capture_monitor_command = capture
 
     async def guard():
         return True

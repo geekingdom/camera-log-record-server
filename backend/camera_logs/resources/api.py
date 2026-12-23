@@ -37,6 +37,7 @@ from camera_logs.resources.lifecycle import (
 )
 from camera_logs.resources.listing import page_resources
 from camera_logs.resources.models import CoredumpMonitorStatus, ResourceInput, ResourcePatch
+from camera_logs.resources.monitor_state import resource_monitor_states
 from camera_logs.resources.sharing import (
     authorize_resource_operation,
     resource_is_shared,
@@ -68,6 +69,7 @@ async def _resource_view(repo, document, user: dict | None = None, task_limit: i
                          summary_present: bool = False):
     """返回有界任务列表，以及用于展示采集和删除风险的两类独立摘要。"""
     item = _resource_public(document)
+    item.update((await resource_monitor_states(repo().db, [document]))[document["id"]])
     item.setdefault("sharedUserIds", [])
     item["hasCoredumps"] = await _resource_has_coredumps(repo, item["id"]) if has_coredumps is None else has_coredumps
     # 资源详情与列表统计统一排除软删除任务；历史任务由 tasks?includeDeleted=true 显式读取。
@@ -125,9 +127,11 @@ async def _resource_list_views(repo, documents, task_limit: int):
             cursor = await cursor
         async for group in cursor:
             tasks[group["_id"]] = [{key: task[key] for key in task_fields if key in task} for task in group["tasks"]]
+    states = await resource_monitor_states(repo().db, documents)
     items = []
     for document in documents:
         item = _resource_public(document)
+        item.update(states[document["id"]])
         item.setdefault("sharedUserIds", [])
         item["tasks"] = tasks[item["id"]]
         item["tasksTruncated"] = item["taskCount"] > len(item["tasks"])
@@ -479,6 +483,10 @@ def install_resource_routes(app, repo, listing):
         update = {"name": checked.name, "description": checked.description, "updatedAt": now(),
                   "enableCoredumpMonitor": checked.enableCoredumpMonitor,
                   "enableResourceMonitor": checked.enableResourceMonitor}
+        if checked.enableCoredumpMonitor and not old.get("enableCoredumpMonitor"):
+            update["coredumpEnabledAt"] = update["updatedAt"]
+        if checked.enableResourceMonitor and not old.get("enableResourceMonitor"):
+            update["resourceMonitorEnabledAt"] = update["updatedAt"]
         if body.sharedUserIds is not None:
             update["sharedUserIds"] = list(dict.fromkeys(body.sharedUserIds))
         if checked.kind == "HIKVISION_NETWORK":

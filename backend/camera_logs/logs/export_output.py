@@ -4,6 +4,7 @@ import zipfile
 from pathlib import Path
 
 from camera_logs.logs.archive_access import LimitedWriter, read_limiter
+from camera_logs.logs.download_stages import processed
 
 type ZipSource = Path | tuple[Path, str]
 
@@ -20,4 +21,5 @@ def write_zip(destination: Path, hourly: list[ZipSource], limit: int) -> int:
                     while data := source.read(1024 * 1024):
                         read_limiter.consume(len(data))
                         entry.write(data)
+                        processed(len(data))
     return destination.stat().st_size

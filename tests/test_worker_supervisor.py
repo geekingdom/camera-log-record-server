@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 from camera_logs.common.config import Settings
 from camera_logs.common.database import Repository
-from camera_logs.node import worker_supervisor
+from camera_logs.node import worker_supervisor, worker_supervisor_process
 from camera_logs.node.worker_supervisor import (
     CleanupProgress,
     Supervisor,
@@ -64,6 +64,89 @@ def test_child_process_state_never_treats_cross_host_journal_as_exit(monkeypatch
     journal = {"child": {"pid": 42, "createTime": 100.0, "host": "host-a", "boot": "boot-a"}}
 
     assert child_process_state(journal, host="host-b", boot="boot-b") == "FOREIGN_HOST"
+
+
+def test_child_process_state_self_fences_only_a_proven_restarted_container(monkeypatch):
+    """DMI 不可读时，随机容器身份加 namespace 跨代才证明旧 PID 已随容器终止。"""
+    monkeypatch.setattr(worker_supervisor_process, "_machine", lambda: None)
+    monkeypatch.setattr(worker_supervisor_process, "_is_docker_container", lambda: True)
+    journal = {"child": {
+        "pid": 42, "createTime": 100.0, "host": "container-a", "boot": "old-boot",
+        "pidNamespace": 101, "machine": None, "containerIdentity": "a" * 64,
+    }}
+
+    assert child_process_state(
+        journal, host="container-a", boot="new-boot", pid_namespace=202, container_identity="a" * 64,
+    ) == "EXITED"
+    # 共享 LOG_ROOT 上的旧日志、重新创建的容器和旧版本 journal 都没有同一私有证明。
+    assert child_process_state(
+        journal, host="container-a", boot="new-boot", pid_namespace=202, container_identity="b" * 64,
+    ) == "FOREIGN_HOST"
+    assert child_process_state(
+        {"child": journal["child"] | {"containerIdentity": None}}, host="container-a", boot="new-boot",
+        pid_namespace=202, container_identity="a" * 64,
+    ) == "FOREIGN_HOST"
+    monkeypatch.setattr(worker_supervisor_process, "_is_docker_container", lambda: False)
+    assert child_process_state(
+        journal, host="container-a", boot="new-boot", pid_namespace=202, container_identity="a" * 64,
+    ) == "FOREIGN_HOST"
+
+
+@pytest.mark.parametrize("phase", ["CHILD_RUNNING", "DRAINING", "PREPARING", "STOPPING", "EXIT_CONFIRMED", "STARTING"])
+def test_container_self_fence_state_is_uniform_for_every_persisted_phase(tmp_path, monkeypatch, phase):
+    """阶段机只能消费统一的 EXITED 证明，不能为任一阶段另开超时/boot 放行口。"""
+    supervisor = Supervisor(SimpleNamespace(), _settings(tmp_path))
+    supervisor.journal = _journal(phase)
+    supervisor.journal["child"] |= {"containerIdentity": "a" * 64, "pidNamespace": 101}
+    monkeypatch.setattr(worker_supervisor_process, "_machine", lambda: None)
+    monkeypatch.setattr(worker_supervisor_process, "_is_docker_container", lambda: True)
+    monkeypatch.setattr(worker_supervisor_process, "_host", lambda: "host-a")
+    monkeypatch.setattr(worker_supervisor_process, "_boot", lambda: "new-boot")
+    monkeypatch.setattr(worker_supervisor_process, "_pid_namespace", lambda: 202)
+    monkeypatch.setattr(worker_supervisor_process, "_container_identity", lambda: "a" * 64)
+
+    assert supervisor.state() == "EXITED"
+
+
+@pytest.mark.asyncio
+async def test_self_fenced_running_child_only_enters_existing_recovery_protocol(tmp_path, monkeypatch):
+    """自围栏只提供物理退出前提；收据仍必须经原有 prepare/complete 两阶段生成。"""
+    repo, settings = await _repository(tmp_path)
+    await repo.db.nodes.insert_one({"id": settings.node_id, "workerInstanceId": "old-instance"})
+    supervisor = Supervisor(repo, settings)
+    supervisor.journal = _journal("CHILD_RUNNING")
+    supervisor.journal["child"] |= {"containerIdentity": "a" * 64, "pidNamespace": 101, "machine": None}
+    monkeypatch.setattr(worker_supervisor_process, "_host", lambda: "host-a")
+    monkeypatch.setattr(worker_supervisor_process, "_boot", lambda: "new-boot")
+    monkeypatch.setattr(worker_supervisor_process, "_pid_namespace", lambda: 202)
+    monkeypatch.setattr(worker_supervisor_process, "_container_identity", lambda: "a" * 64)
+    monkeypatch.setattr(worker_supervisor_process, "_machine", lambda: None)
+    monkeypatch.setattr(worker_supervisor_process, "_is_docker_container", lambda: True)
+    monkeypatch.setattr(worker_supervisor, "_system_request", AsyncMock(return_value={
+        "id": "self-fenced", "targetWorkerInstanceId": "old-instance",
+    }))
+
+    await supervisor.running()
+
+    assert supervisor.journal["phase"] == "DRAINING"
+    assert supervisor.journal["requestTargetInstanceId"] == "old-instance"
+    assert supervisor.journal["oldChild"]["containerIdentity"] == "a" * 64
+
+
+@pytest.mark.asyncio
+async def test_corrupt_journal_never_uses_self_fence_to_spawn(tmp_path, monkeypatch):
+    """损坏 JSON 没有 child 身份可绑定，必须留现场并拒绝新 child。"""
+    settings = _settings(tmp_path)
+    supervisor_journal_path(settings).parent.mkdir(parents=True)
+    supervisor_journal_path(settings).write_text("{not-json", encoding="utf-8")
+    supervisor = Supervisor(SimpleNamespace(), settings)
+    spawn = AsyncMock()
+    monkeypatch.setattr(supervisor, "spawn", spawn)
+
+    with pytest.raises(RuntimeError, match="损坏或阶段未知"):
+        await supervisor.step()
+
+    spawn.assert_not_called()
 
 
 def test_cleanup_progress_resets_stall_timer_when_physical_cleanup_advances():
@@ -263,3 +346,46 @@ def test_worker_start_gate_rejects_missing_or_mismatched_journal(tmp_path, monke
     gate.write_text(json.dumps({"targetInstanceId": "other", "child": {"pid": os.getpid()}}))
     with pytest.raises(RuntimeError, match="未持久确认"):
         wait_for_supervisor_gate()
+
+
+def test_corrupt_journal_can_use_only_checked_same_inode_copy(tmp_path, monkeypatch):
+    """模拟支持 xattr 的卷。损坏副本、其它 inode 或无副本均不得冒认原实例。"""
+    settings = _settings(tmp_path)
+    copies = {}
+
+    def save(fd, name, value):
+        copies[os.fstat(fd).st_ino, name] = value
+
+    def load(fd, name):
+        return copies.get((os.fstat(fd).st_ino, name), b"")
+
+    monkeypatch.setattr(os, "setxattr", save, raising=False)
+    monkeypatch.setattr(os, "getxattr", load, raising=False)
+    worker_supervisor_process._write_journal(settings, _journal("CHILD_RUNNING"))
+    path = supervisor_journal_path(settings)
+    path.write_bytes(b"{")
+    assert worker_supervisor_process._read_journal(settings) == _journal("CHILD_RUNNING")
+    key = next(iter(copies))
+    copies[key] = copies[key][:-1]
+    assert worker_supervisor_process._read_journal(settings) == {"phase": "CORRUPT"}
+    worker_supervisor_process._write_journal(settings, _journal("STARTING"))
+    path.write_bytes(b"")
+    assert worker_supervisor_process._read_journal(settings) == _journal("STARTING")
+    def missing_copy(*args):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(os, "getxattr", missing_copy)
+    assert worker_supervisor_process._read_journal(settings) == {"phase": "CORRUPT"}
+    path.unlink()
+    assert worker_supervisor_process._read_journal(settings) is None
+
+
+async def test_transient_corrupt_state_does_not_stay_cached(tmp_path):
+    """卷恢复后重新识别有效状态，不能永久缓存损坏或凭文件消失另起进程。"""
+    settings = _settings(tmp_path)
+    supervisor = Supervisor(SimpleNamespace(), settings)
+    supervisor.journal = {"phase": "CORRUPT"}
+    worker_supervisor_process._write_journal(settings, _journal("CHILD_RUNNING"))
+    await supervisor.step()
+    assert supervisor.journal == _journal("CHILD_RUNNING")
+    assert supervisor.child is None

@@ -34,7 +34,7 @@ async def record_coredump_status(repo, task, collector, status, error, logger):
     try:
         await repo.db.tasks.update_one(owner_filter(task), {"$set": {
             "coredumpMountStatus": status, "coredumpMountError": error,
-            "coredumpMountRunId": task["runId"], "coredumpCheckedAt": now()}})
+            "coredumpMountSessionId": session_id, "coredumpMountRunId": task["runId"], "coredumpCheckedAt": now()}})
     except Exception:  # 可选监控状态不能反向中断日志会话。
         logger.exception("coredump 任务状态记录失败 task=%s", task["id"])
 

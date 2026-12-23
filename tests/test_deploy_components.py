@@ -624,3 +624,28 @@ def test_endpoint_rejects_wildcard_targets_and_invalid_ports(address):
 def test_endpoint_accepts_dns_ipv6_and_https(address):
     """允许 DNS、明确 IPv6 地址与 HTTPS 默认端口。"""
     component.endpoint(address, "NODE_URL")
+
+
+@pytest.mark.parametrize("change", [
+    {}, {"oldHost": "d" * 12}, {"phase": "STARTING"}, {"oldNamespace": None}, {"boot": "-" * 36},
+    {"oldBoot": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "oldNamespace": 2}, {"instanceId": ""}, {"pidMode": "host"},
+])
+def test_worker_refused_port_requires_matching_private_container_generation(monkeypatch, change):
+    """仅同一容器明确跨代时允许从旧监督记录提取 begin 候选，不能据此直接停机。"""
+    identifier = "c" * 64
+    payload = {"offline": True, "host": identifier[:12], "oldHost": identifier[:12],
+               "boot": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "oldBoot": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "namespace": 2, "oldNamespace": 1,
+               "phase": "CHILD_RUNNING", "instanceId": "f" * 32} | change
+
+    def run(command, deadline, **kwargs):
+        if command[:3] == ["docker", "exec", identifier]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+        assert command[:2] == ["docker", "inspect"]
+        return subprocess.CompletedProcess(command, 0, f'"{identifier[:12]}" "{payload.get("pidMode", "")}"', "")
+
+    monkeypatch.setattr(component, "_run", run)
+    if change:
+        with pytest.raises(RuntimeError):
+            component._worker_instance([], identifier, time.monotonic() + 10)
+    else:
+        assert component._worker_instance([], identifier, time.monotonic() + 10) == "f" * 32

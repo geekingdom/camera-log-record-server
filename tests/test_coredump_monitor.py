@@ -7,6 +7,9 @@ from camera_logs.collection.collector import Collector
 from camera_logs.collection.coredump_cleanup import CoredumpMountCleanup
 from camera_logs.collection.coredump_monitor import monitor_mount, mount_target
 
+PRESENT = b"10.0.0.1:/srv/core/10.0.0.34 on /core type nfs (rw)\n"
+ABSENT = b"rootfs on / type rootfs (rw)\n"
+
 
 def test_target_uses_device_ip_and_rejects_shell_syntax():
     """目录按设备 IP 隔离，不能注入额外命令。"""
@@ -24,6 +27,7 @@ async def test_monitor_mounts_once_then_checks_and_cancels():
 
     async def send(command, **kwargs):
         commands.append((command, kwargs))
+        return PRESENT if len(commands) > 2 else ABSENT
 
     async def report(status, error):
         events.append((status, error))
@@ -32,7 +36,7 @@ async def test_monitor_mounts_once_then_checks_and_cancels():
 
     with pytest.raises(asyncio.CancelledError):
         await monitor_mount(send, report, "10.0.0.1:/srv/core/10.0.0.34", interval=0)
-    assert [command.split()[0] for command, _ in commands] == ["debug", "gdbcfg", "mount", "mount"]
+    assert [command.split()[0] for command, _ in commands] == ["debug", "mount", "gdbcfg", "mount", "mount"]
     assert events == [("MOUNTED", None), ("MOUNTED", None)]
 
 
@@ -42,8 +46,7 @@ async def test_monitor_recovers_missing_mount_without_repeating_debug():
 
     async def send(command, **kwargs):
         commands.append(command.split()[0])
-        if commands == ["debug", "gdbcfg", "mount", "mount"]:
-            raise TimeoutError
+        return ABSENT if len(commands) in {2, 5} else PRESENT
 
     async def report(status, error):
         events.append(status)
@@ -52,7 +55,7 @@ async def test_monitor_recovers_missing_mount_without_repeating_debug():
 
     with pytest.raises(asyncio.CancelledError):
         await monitor_mount(send, report, "10.0.0.1:/srv/core/10.0.0.34", interval=0)
-    assert commands == ["debug", "gdbcfg", "mount", "mount", "gdbcfg", "mount"]
+    assert commands == ["debug", "mount", "gdbcfg", "mount", "mount", "gdbcfg", "mount"]
     assert events == ["MOUNTED", "REMOUNTING", "MOUNTED"]
 
 
@@ -129,8 +132,9 @@ async def test_waiting_competitor_replaces_cleanup_target_before_first_mount_att
 
     async def send(command, **_kwargs):
         commands.append(command)
-        if command == "mount":
+        if commands.count("mount") == 2:
             raise asyncio.CancelledError
+        return ABSENT
 
     async def report(*_args):
         return None

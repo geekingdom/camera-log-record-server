@@ -241,16 +241,58 @@ def _require_same_container(record, deadline):
         raise RuntimeError("旧 Worker 容器已重启或身份变化，保留部署 journal")
 
 
+def _offline_instance(container, payload, deadline):
+    """仅认默认 Docker 容器的跨代记录。这里只取得候选身份，不能代替 begin 和退出证明。"""
+    result = _run(["docker", "inspect", "--format",
+                   "{{json .Config.Hostname}} {{json .HostConfig.PidMode}}", container], deadline)
+    # Docker 默认主机名等于容器短 ID。自定义主机名、共享 PID 空间或另一容器的
+    # 数据卷不能证明旧进程属于将被停止的容器，不能据此签发恢复证明。
+    host = container[:12]
+    if (result.returncode or not re.fullmatch(r"[0-9a-f]{64}", container)
+            or result.stdout.strip() != f'"{host}" ""'
+            or payload.get("host") != host or payload.get("oldHost") != host):
+        raise RuntimeError("旧 Worker 未就绪，无法确认监督记录属于本容器的独立 PID 空间")
+    old_boot, boot = payload.get("oldBoot"), payload.get("boot")
+    old_ns, namespace = payload.get("oldNamespace"), payload.get("namespace")
+    # Linux 会复用 PID namespace inode。同一私有容器中新 PID 1 晚于旧 child
+    # 同样证明跨代，比较保留一秒余量，不能仅靠连接被拒绝兜底。
+    init_time, old_time = payload.get("initTime"), payload.get("oldTime")
+    newer_init = (type(init_time) in (int, float) and type(old_time) in (int, float)
+                  and 0 < old_time < init_time - 1)
+    if (not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value) for value in (old_boot, boot))
+            or not all(type(value) is int and value > 0 for value in (old_ns, namespace))
+            or (old_boot == boot and old_ns == namespace and not newer_init)
+            or payload.get("phase") != "CHILD_RUNNING"
+            or not re.fullmatch(r"[0-9a-f]{32}", str(payload.get("instanceId", "")))):
+        raise RuntimeError("旧 Worker 未就绪且缺少同容器跨代证据，未停止容器")
+    return payload["instanceId"]
+
+
 def _worker_instance(prefix, container, deadline):
     """在精确旧容器内调用受认证内部端点，读取实例围栏而不输出内部令牌。"""
     code = '''import json
+from urllib.error import URLError
 from urllib.request import Request, urlopen
 from camera_logs.common.config import Settings
 s = Settings()
 r = Request("http://127.0.0.1:" + str(s.node_port) + "/internal/worker-ready",
             headers={"Authorization": "Bearer " + s.internal_token})
-with urlopen(r, timeout=3) as response:
-    body = json.load(response)
+try:
+    with urlopen(r, timeout=3) as response:
+        body = json.load(response)
+except URLError as error:
+    if not isinstance(error.reason, ConnectionRefusedError):
+        raise
+    # 兼容尚未升级的旧镜像。仅导出核验必要字段，禁止回传配置、令牌或整份 journal。
+    import psutil
+    from camera_logs.node.worker_supervisor_process import _boot, _host, _pid_namespace, _read_journal
+    state = _read_journal(s) or {}
+    child = state.get("child") or {}
+    print(json.dumps({"initTime": psutil.Process(1).create_time(), "oldTime": child.get("createTime"),
+                      "offline": True, "phase": state.get("phase"), "instanceId": state.get("targetInstanceId"),
+                      "host": _host(), "oldHost": child.get("host"), "boot": _boot(), "oldBoot": child.get("boot"),
+                      "namespace": _pid_namespace(), "oldNamespace": child.get("pidNamespace")}))
+    raise SystemExit(0)
 if body.get("ready") is not True or not isinstance(body.get("instanceId"), str) or not body["instanceId"]:
     raise RuntimeError("worker-ready 缺少实例身份")
 print(json.dumps({"instanceId": body["instanceId"]}))'''
@@ -261,6 +303,8 @@ print(json.dumps({"instanceId": body["instanceId"]}))'''
     try:
         payload = json.loads(result.stdout.splitlines()[-1])
         instance = payload["instanceId"]
+        if payload.get("offline") is True:
+            return _offline_instance(container, payload, deadline)
     except (IndexError, KeyError, TypeError, ValueError) as error:
         raise RuntimeError("旧 Worker worker-ready 未返回有效实例身份") from error
     if not isinstance(instance, str) or not instance:

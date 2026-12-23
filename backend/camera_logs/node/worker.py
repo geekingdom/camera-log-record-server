@@ -372,7 +372,9 @@ class Worker:
             await runtime.stop()
         changed = await self.repo.db.tasks.update_one(
             {**owner_filter(task), "desiredState": "PAUSED"},
-            {"$set": {"status": "PAUSED", "nodeId": None, "pausedAt": now()}},
+            {"$set": {"status": "PAUSED", "nodeId": None, "pausedAt": now()},
+             "$unset": {"admissionDrainNodeId": "", "admissionDrainRequestedAt": "",
+                        "admissionDrainConfigVersion": ""}},
         )
         if not changed.matched_count:
             await self.release(runtime)
@@ -462,7 +464,9 @@ class Worker:
             owner_filter(task),
             {
                 "$set": update,
-                "$unset": {"plannedRestart": "", "plannedRestartNodeId": "", "plannedRestartToken": ""},
+                "$unset": {"plannedRestart": "", "plannedRestartNodeId": "", "plannedRestartToken": "",
+                           "admissionDrainNodeId": "", "admissionDrainRequestedAt": "",
+                           "admissionDrainConfigVersion": ""},
             },
         )
         await self.repo.db.tasks.find_one_and_update(

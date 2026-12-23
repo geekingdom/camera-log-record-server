@@ -33,6 +33,9 @@ await context.route("**/api/v1/**", async route => {
   const request = route.request();
   const url = new URL(request.url());
   const { pathname } = url;
+  // 资源快捷入口经受审计的 POST 读取凭据，不允许任何其它写入。
+  if (request.method() === "POST" && pathname === `/api/v1/resources/${networkResource.id}/credential`)
+    return json(route, { username: "fixture", password: "" });
   if (request.method() !== "GET") throw new Error(`不应写入夹具数据：${request.method()} ${pathname}`);
   if (pathname === "/api/v1/auth/me") return json(route, { user: administrator });
   if (pathname === "/api/v1/announcements/latest") return json(route, { item: null });

@@ -276,6 +276,19 @@ async def sample_once(runtime: Any, collector: Any) -> None:
         runtime.task["resourceId"], sample, retention_days=config["retentionDays"]
     )
 
+    # 仅保存成功落库的本连接结果摘要，续租和开始执行均不能代表已采到数据。
+    task = runtime.task
+    await runtime.repo.db.resources.update_one(
+        {"id": task["resourceId"], "deletedAt": None, "enableResourceMonitor": True,
+         "resourceMonitorLeaseTaskId": task["id"], "resourceMonitorLeaseRunId": task["runId"],
+         "resourceMonitorLeaseGeneration": task.get("generation"), "resourceMonitorLeaseNodeId": task.get("nodeId"),
+         "resourceMonitorLeaseUntil": {"$gt": now()}},
+        {"$set": {"resourceMonitorResult": {
+            "sessionId": getattr(collector, "session_id", None), "runId": task["runId"],
+            "completedAt": now(), "status": sample["status"] if sample["values"] else "FAILED",
+        }}},
+    )
+
 
 async def monitor_loop(runtime: Any, collector: Any) -> None:
     """每分钟采样一次；一轮失败不会阻断采集、命令或下一轮重试。"""

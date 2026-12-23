@@ -20,6 +20,7 @@ COMMAND = {"id": "command-example", "taskId": "task-example", "kind": "MANUAL", 
 COMMON_COMMAND = {"id": "common-command-example", "command": "ifconfig", "description": "查看网络地址",
                   "enabled": True, "version": 1, "createdAt": STAMP, "updatedAt": STAMP}
 NODE = {"id": "collector-01", "url": "http://192.0.2.20:18081", "capacity": 100, "accepting": True,
+        "drainingTasks": 0,
         "isGeneralNode": True, "resourceNetworks": [], "writeLatencyLimitMs": 200,
         "performance": {"mode": "AUTO", "bufferMiB": 64, "writeConcurrency": 4, "batchKiB": 256,
                         "flushIntervalMs": 100, "readMiBPerSecond": 50},

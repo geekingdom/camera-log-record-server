@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // 资源编辑器只处理设备 HTTP 认证；采集任务的 SSH/Telnet 凭据始终由任务单独维护。
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { ElMessage, type FormInstance } from "element-plus";
-import { Activity, Fingerprint, KeyRound, Network, Server, ShieldCheck } from "lucide-vue-next";
+import { Activity, CircleAlert, Fingerprint, KeyRound, Network, Server, ShieldCheck } from "lucide-vue-next";
 import { api } from "../../shared/api";
 import { confirmAction } from "../../shared/confirm";
 import { usePermissions } from "../../shared/permissions";
@@ -12,7 +12,8 @@ import ResourceShareRecipients from "./ResourceShareRecipients.vue";
 
 const open = defineModel<boolean>({ required: true });
 const props = defineProps<{ resource?: Resource; canEdit?: boolean; permissionsExpired?: boolean }>();
-const emit = defineEmits<{ saved: [] }>();
+// 仅首次成功创建的网络资源向工作区交出快照；由工作区依照当前任务权限决定是否询问创建任务。
+const emit = defineEmits<{ saved: [created?: Resource] }>();
 const permissions = usePermissions();
 const canSave = computed(() => props.resource
   ? Boolean(props.canEdit) && (permissions.can("resources:write") || props.permissionsExpired)
@@ -36,6 +37,11 @@ const fingerprint = computed(() => JSON.stringify([form.value.kind, form.value.i
 let verifiedFingerprint = "";
 let authenticationGeneration = 0;
 let formGeneration = 0;
+// 组件卸载后仍可能收到不可取消的保存/认证响应；使其失效，不能借共享 modelValue 影响后来打开的新抽屉。
+onBeforeUnmount(() => {
+  ++formGeneration;
+  ++authenticationGeneration;
+});
 const rules = computed(() => ({
   name: props.resource ? [{ required: true, whitespace: true, message: "请输入资源名称", trigger: "blur" }] : [],
   ip: [{ required: true, message: "请输入 IP 地址", trigger: "blur" }],
@@ -48,6 +54,14 @@ function invalidateAuthentication() {
     authenticating.value = false;
     authenticated.value = undefined;
   }
+}
+/** 用户主动关闭时立即失效进行中的认证和保存；不能让旧请求借重新打开的共享 modelValue 回写。 */
+function closeEditor() {
+  ++formGeneration;
+  ++authenticationGeneration;
+  authenticating.value = false;
+  saving.value = false;
+  open.value = false;
 }
 watch(fingerprint, invalidateAuthentication);
 watch(isNetwork, (network) => {
@@ -95,7 +109,8 @@ watch(() => [open.value, props.resource] as const, async ([visible, resource]) =
     } finally { if (current === formGeneration) loading.value = false; }
   } else loading.value = false;
 // 懒加载编辑器在首次挂载时已经打开，需要立即读取原资源，不能只等下次变更。
-}, { immediate: true });
+// 关闭后立即递增代次：用户在同一渲染批次内重开抽屉时，也必须隔离前一次保存的迟到响应。
+}, { immediate: true, flush: "sync" });
 async function authenticate() {
   if (!canSave.value) return;
   if (authenticating.value || saving.value) return;
@@ -131,16 +146,18 @@ async function save() {
     const payload = isNetwork.value ? { ...form.value, name: form.value.name.trim() || form.value.ip } : {
       name: form.value.name.trim() || form.value.ip, description: form.value.description || null, kind: form.value.kind, ip: form.value.ip, sharedUserIds: form.value.sharedUserIds,
     };
+    let created: Resource | undefined;
     if (props.resource) {
       const resourceId = props.resource.id;
       if (!(await confirmAction(`确认保存资源“${form.value.name}”的修改？`, "确认编辑资源"))) return;
       if (current !== formGeneration || !open.value) return;
       await api.updateResource(resourceId, { ...payload, version: editVersion.value });
-    } else await api.createResource(payload);
-    emit("saved");
-    if (current === formGeneration && open.value) {
-      ElMessage.success("资源已保存"); open.value = false;
-    }
+    } else created = await api.createResource(payload);
+    // 抽屉关闭、重开或重新载入后到达的旧保存结果不能刷新新表单，更不能触发后续建任务确认。
+    if (current !== formGeneration || !open.value) return;
+    emit("saved", created);
+    ElMessage.success("资源已保存");
+    open.value = false;
   } catch (error) {
     if (current === formGeneration && open.value)
       ElMessage.error(error instanceof Error ? error.message : "保存资源失败");
@@ -162,7 +179,7 @@ async function save() {
         </div>
       </section>
       <section v-if="isNetwork" class="form-section resource-editor-section">
-        <div class="resource-section-heading"><span class="resource-section-icon"><Activity :size="18" /></span><div><h2>资源监控</h2><p>采集开关属于设备资源，所有可读用户可查看已采集的历史趋势</p></div></div>
+        <div class="resource-section-heading"><span class="resource-section-icon"><Activity :size="18" /></span><div><h2>资源监控</h2><p>采集开关属于设备资源，所有可读用户可查看已采集的历史趋势</p></div><el-tooltip content="Coredump 和 CPU/内存监控均依赖正常运行的采集任务；没有采集任务时不会单独监控，任务须使用主机 SSH 或设备 Telnet 采集。" placement="top"><button type="button" class="resource-monitor-help" aria-label="资源监控依赖说明"><CircleAlert :size="18" /></button></el-tooltip></div>
         <div class="resource-monitor-options">
           <div><strong>Coredump 监控</strong><small>采集设备产生的 Coredump 文件</small></div>
           <el-switch v-model="form.enableCoredumpMonitor" aria-label="启用 Coredump 监控" />
@@ -185,11 +202,12 @@ async function save() {
         <div v-if="authenticated && verifiedFingerprint === fingerprint" class="resource-auth-result" role="status"><div class="resource-auth-title"><ShieldCheck :size="17" /><strong>本次认证结果</strong></div><div><span>设备型号</span><strong>{{ authenticated.model || "未返回" }}</strong></div><div><span>设备序列号</span><strong>{{ authenticated.subSerialNumber || "未返回" }}</strong></div><div><span>软件版本</span><strong>{{ authenticated.softwareVersion || "未返回" }}</strong></div></div>
       </section>
     </el-form>
-    <template #footer><el-button @click="open = false">关闭</el-button><el-button v-if="!showBatch" type="primary" :loading="saving" :disabled="loading || (requiresAuthenticationPreview && (!authenticated || verifiedFingerprint !== fingerprint))" @click="save">保存资源</el-button></template>
+    <template #footer><el-button @click="closeEditor">关闭</el-button><el-button v-if="!showBatch" type="primary" :loading="saving" :disabled="loading || (requiresAuthenticationPreview && (!authenticated || verifiedFingerprint !== fingerprint))" @click="save">保存资源</el-button></template>
   </el-drawer>
 </template>
 <style scoped>
 .resource-monitor-options { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px 16px; align-items: center; }
 .resource-monitor-options small { display: block; margin-top: 4px; color: var(--el-text-color-secondary); }
 .resource-create-mode { display: flex; gap: 8px; margin-bottom: 16px; }
+.resource-monitor-help { margin-left: auto; display: inline-flex; align-items: center; justify-content: center; padding: 2px; color: var(--el-color-warning); background: transparent; border: 0; cursor: help; }
 </style>

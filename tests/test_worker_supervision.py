@@ -98,6 +98,67 @@ async def test_tick_losing_instance_before_new_connection_does_not_claim_any_wor
     assert constructed == [] and claimed == []
 
 
+async def test_disabled_node_only_closes_its_active_exact_owner_for_migration(tmp_path, monkeypatch):
+    """停用标记让本机运行走已有关闭收据路径，不能由调度器直接释放。"""
+    worker, repo, runtime = await setup_worker(tmp_path, monkeypatch)
+    await repo.db.tasks.update_one({"id": "task"}, {"$set": {
+        "status": "BLOCKED", "admissionDrainNodeId": "node", "admissionDrainConfigVersion": 2,
+    }})
+    calls = []
+
+    async def finish(observed, action, **_kwargs):
+        calls.append((observed, action))
+
+    monkeypatch.setattr(worker, "finish_runtime", finish)
+    await worker.tick()
+    await asyncio.gather(*worker.releases.values())
+    assert calls == [(runtime, "recover")]
+
+
+async def test_disabled_node_never_releases_blocked_owner_without_local_runtime(tmp_path, monkeypatch):
+    """缺少 sessionId 或本机实例不能证明未连接，重启交接时必须继续等待。"""
+    worker, repo, _runtime = await setup_worker(tmp_path, monkeypatch)
+    worker.active.clear()
+    await repo.db.tasks.update_one({"id": "task"}, {"$set": {
+        "status": "BLOCKED", "admissionDrainNodeId": "node", "admissionDrainConfigVersion": 2,
+    }})
+    await worker.tick()
+    stored = await repo.db.tasks.find_one({"id": "task"})
+    assert stored["nodeId"] == "node"
+    assert stored["status"] == "BLOCKED"
+
+
+async def test_pause_during_disabled_node_drain_uses_latest_pause_intent(tmp_path, monkeypatch):
+    """停用后用户暂停优先；本机仍须先关旧连接，不能错误重新调度。"""
+    worker, repo, runtime = await setup_worker(tmp_path, monkeypatch)
+    await repo.db.tasks.update_one({"id": "task"}, {"$set": {
+        "status": "BLOCKED", "desiredState": "PAUSED", "admissionDrainNodeId": "node",
+    }})
+    calls = []
+
+    async def finish(observed, action, **_kwargs):
+        calls.append((observed, action))
+
+    monkeypatch.setattr(worker, "finish_runtime", finish)
+    await worker.tick()
+    await asyncio.gather(*worker.releases.values())
+    assert calls == [(runtime, "pause")]
+
+
+@pytest.mark.parametrize(("action", "desired"), [("pause", "PAUSED"), ("release", "STOPPED")])
+async def test_worker_terminal_actions_clear_node_admission_drain_markers(tmp_path, monkeypatch, action, desired):
+    """手动暂停或停止胜出时，旧节点排空标记不能泄露到后续恢复。"""
+    worker, repo, runtime = await setup_worker(tmp_path, monkeypatch)
+    await repo.db.tasks.update_one({"id": "task"}, {"$set": {
+        "desiredState": desired, "admissionDrainNodeId": "node",
+        "admissionDrainRequestedAt": now(), "admissionDrainConfigVersion": 2,
+    }})
+    await getattr(worker, action)(runtime, already_stopped=True)
+    task = await repo.db.tasks.find_one({"id": "task"})
+    assert all(key not in task for key in (
+        "admissionDrainNodeId", "admissionDrainRequestedAt", "admissionDrainConfigVersion"))
+
+
 async def test_slow_manual_lookup_does_not_block_control_snapshot(tmp_path, monkeypatch):
     """命令查询挂起时监督仍核对归属并刷新存活，同任务不重复排队。"""
     worker, _repo, runtime = await setup_worker(tmp_path, monkeypatch)

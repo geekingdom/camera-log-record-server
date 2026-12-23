@@ -73,6 +73,8 @@ async def test_run_job_persists_intermediate_fragment_progress_then_marks_succes
     intermediate = await repo.db.jobs.find_one({"id": job["id"]})
     assert intermediate["status"] == "RUNNING"
     assert 0 < intermediate["progress"] < 100
+    if kind == "DOWNLOAD":
+        assert intermediate["progress"] == 10
     release.set()
     assert (await running)["status"] == "SUCCEEDED"
     finished = await repo.db.jobs.find_one({"id": job["id"]})

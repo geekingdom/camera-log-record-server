@@ -10,7 +10,7 @@ import os
 import re
 import tarfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -23,6 +23,7 @@ from camera_logs.logs.archive_access import (
     gzip_tar_writer,
     snapshot,
 )
+from camera_logs.logs.download_stages import processed
 from camera_logs.logs.naming import safe_filename_component, segment_filename, segment_name_from_source
 from camera_logs.logs.order import ordered_files
 
@@ -54,6 +55,7 @@ class _SourceLimitedReader(LimitedReader):
             data = super().read(size)
             if remaining and not data:
                 raise EOFError("日志归档成员在冻结水位前结束")
+            processed(len(data))
             return data
         except Exception as error:
             raise SourceReadError(self.file_id, error) from error
@@ -163,9 +165,20 @@ def _receipt_cursor(path: Path, file: dict[str, Any], frozen_bytes: int) -> Iter
         yield _ReceiptCursor(_index_entries(source)) if source is not None else None
 
 
+def _version(path):
+    """绑定原子发布的具体文件，复制期间不能混用不同版本。"""
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 def pin_hour_sources(sources: list[Source], directory: Path, *, max_source_bytes: int | None = None) -> list[Source]:
     """校验前固定本地源归档 inode，校验和打包始终读取同一版本。"""
     pinned = {}
+    copied = {}
+    groups = {}
+    for source in sources:
+        if not source[3]:
+            groups.setdefault(source[2], []).append(source)
     result = []
     used = sum(path.stat().st_size for path in {path for _, _, path, temporary in sources if temporary})
     if max_source_bytes is not None and used > max_source_bytes:
@@ -182,21 +195,33 @@ def pin_hour_sources(sources: list[Source], directory: Path, *, max_source_bytes
                     try:
                         os.link(path, target)
                     except OSError:
-                        # 跨挂载点只复制所选成员，不能为小水位复制整个大型小时包。
-                        snapshot(path, target, int(frozen.get("bytes", file.get("bytes", 0))),
-                                 file_id=file.get("id"), archive_member=file.get("archiveMember"),
-                                 index_path=Path(str(file["indexPath"])) if file.get("indexPath") else None,
-                                 include_index=True,
-                                 max_output_bytes=None if max_source_bytes is None else max_source_bytes - used)
-                        used += target.stat().st_size
-                        result.append((frozen, file, target, True))
-                        continue
+                        # 完整、可复用的 READY 包跨盘只复制一次压缩字节。版本改变
+                        # 则拒绝使用该副本，不能把前一版清单用于新发布的文件。
+                        before = _version(path)
+                        if reusable_hour_archive(groups[path]) is not None:
+                            copy_limited(path, target, max_output_bytes=(
+                                None if max_source_bytes is None else max_source_bytes - used))
+                            if _version(path) != before or target.stat().st_size != before[2]:
+                                raise SourceReadError(str(frozen["id"]), OSError("复制期间归档版本变化"))
+                            copied[path] = (before, _version(target))
+                        else:
+                            # 跨挂载点只复制所选成员，不能为小水位复制整个大型小时包。
+                            snapshot(path, target, int(frozen.get("bytes", file.get("bytes", 0))),
+                                     file_id=file.get("id"), archive_member=file.get("archiveMember"),
+                                     index_path=Path(str(file["indexPath"])) if file.get("indexPath") else None,
+                                     include_index=True,
+                                     max_output_bytes=None if max_source_bytes is None else max_source_bytes - used)
+                            used += target.stat().st_size
+                            result.append((frozen, file, target, True))
+                            continue
                     # 硬链接不复制正文，但仍按固定后的 inode 大小保守计入源集合预算。
                     used += target.stat().st_size
                     if max_source_bytes is not None and used > max_source_bytes:
                         target.unlink()
                         raise ValueError("export source storage limit exceeded")
                     pinned[path] = target
+                if path in copied:
+                    file["_downloadCopyVersions"] = copied[path]
                 path = pinned[path]
                 # READY 包本体和旁路索引都必须指向固定版本。索引不可用不阻断正文导出，
                 # 由重组阶段生成 unknown-time 名，绝不改读可能被发布替换的原路径。
@@ -256,6 +281,31 @@ def source_member(path: Path, member_name: str | None) -> Iterator[tuple[tarfile
             stream.close()
 
 
+class _PinnedReader:
+    """复用相邻分卷的固定归档句柄，按扫描所得偏移顺读，最多占用一个输入句柄。"""
+
+    def __init__(self, stack):
+        self.stack = stack
+        self.path = self.archive = None
+
+    @contextmanager
+    def member(self, path, file):
+        info = file.get("_downloadMember")
+        if info is None:
+            with source_member(path, file.get("archiveMember")) as pair:
+                yield pair
+            return
+        if path != self.path:
+            self.stack.close()
+            self.archive = self.stack.enter_context(tarfile.open(path, "r:gz"))  # noqa: SIM115 - 由外层 ExitStack 统一释放。
+            self.path = path
+        stream = self.archive.extractfile(info)
+        if stream is None:
+            raise FileNotFoundError(info.name)
+        with stream:
+            yield info, stream
+
+
 def write_hour_archive(destination: Path, sources: list[Source], *, task_name: object | None = None,
                        device_ip: object | None = None, max_output_bytes: int | None = None,
                        max_member_bytes: int | None = None) -> int:
@@ -275,11 +325,12 @@ def write_hour_archive(destination: Path, sources: list[Source], *, task_name: o
     number = 1
     with destination.open("wb") as target, gzip_tar_writer(
         LimitedWriter(target, max_output_bytes, "export output exceeds size limit")
-    ) as output:
+    ) as output, ExitStack() as stack:
+        reader = _PinnedReader(stack)
         for document in ordered:
             frozen, file, path, _temporary = by_id[document["id"]]
             try:
-                with source_member(path, file.get("archiveMember")) as (member, stream):
+                with reader.member(path, file) as (member, stream):
                     frozen_bytes = int(frozen.get("bytes", member.size))
                     if frozen_bytes < 0 or member.size < frozen_bytes:
                         raise SourceReadError(str(frozen["id"]), OSError("日志字节数小于冻结水位"))
@@ -316,7 +367,7 @@ def reusable_hour_archive(sources: list[Source], *, max_member_bytes: int | None
     max_member_bytes = MAX_MEMBER_BYTES if max_member_bytes is None else max_member_bytes
     if not isinstance(max_member_bytes, int) or isinstance(max_member_bytes, bool) or max_member_bytes <= 0:
         return None
-    if not sources or any(temporary for _frozen, _file, _path, temporary in sources):
+    if not sources or any(temporary or not file.get("_downloadComplete", True) for _, file, _, temporary in sources):
         return None
     paths = {path for _frozen, _file, path, _temporary in sources}
     groups = {str(file.get("archiveGroupId") or "") for _frozen, file, _path, _temporary in sources}
@@ -337,7 +388,9 @@ def reusable_hour_archive(sources: list[Source], *, max_member_bytes: int | None
         # 绝不能把旧 tar 与新 metadata 混用。旧成员 archiveBytes 可在后续合并后陈旧，
         # 不能用它否定完整 metadata 和冻结摘要。
         if identity(canonical_before) != identity(pinned_before):
-            return None
+            copies = (identity(canonical_before), identity(pinned_before))
+            if any(file.get("_downloadCopyVersions") != copies for _, file, _, _ in sources):
+                return None
         metadata_path = canonical_path.with_name(canonical_path.name + ".metadata.json")
         metadata_before = metadata_path.stat()
         # 发布顺序固定为先原子替换 tar、再原子替换旁路清单。因此 tar 比清单更新
@@ -368,6 +421,9 @@ def reusable_hour_archive(sources: list[Source], *, max_member_bytes: int | None
         if [member.get("logName") if isinstance(member, dict) else None for member in members] != [
             document.get("archiveMember") for document in ordered
         ]:
+            return None
+        actual = sources[0][1].get("_downloadOrder")
+        if actual is not None and actual != [document["archiveMember"] for document in ordered]:
             return None
         for number, document in enumerate(ordered, start=1):
             match = re.search(r"(?:^|-)part-([0-9]+)\.log$", str(document.get("archiveMember") or ""))

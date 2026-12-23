@@ -13,6 +13,9 @@ const longTaskDescription = "采集任务备注过长验收文本：用于确认
 const resources = [
   { id: "serial-fixture", name: "串口服务器 A", kind: "SERIAL_SERVER", ip: "192.0.2.40", version: 1, description: longResourceDescription },
   { id: "empty-remark-resource", name: "无备注资源", kind: "SERIAL_SERVER", ip: "192.0.2.41", version: 1, description: null },
+  { id: "monitor-state-resource", name: "监控状态设备", kind: "HIKVISION_NETWORK", ip: "192.0.2.42", version: 1, healthStatus: "ONLINE", enableCoredumpMonitor: true, coredumpMonitorState: "HEALTHY", enableResourceMonitor: true, resourceMonitorState: "PARTIAL" },
+  // 旧服务响应没有状态字段时必须按已保存开关显示“待确认”，而非误报正常。
+  { id: "monitor-fallback-resource", name: "旧响应监控设备", kind: "HIKVISION_NETWORK", ip: "192.0.2.43", version: 1, healthStatus: "ONLINE", enableCoredumpMonitor: true, enableResourceMonitor: false },
 ];
 const taskRows = [
   { id: "long-remark-task", name: "长备注采集任务", protocol: "TELNET_SERIAL", ip: "192.0.2.40", port: 10001, resourceId: "serial-fixture", status: "STOPPED", desiredState: "STOPPED", version: 1, resourceSharedUserIds: [], description: longTaskDescription, resourceDeletedAt: "2026-11-01T00:00:00.000Z" },
@@ -43,7 +46,7 @@ await context.route("**/api/v1/**", async route => {
   if (method === "GET" && path === "/api/v1/resources") return json(route, { items: resources, total: resources.length, page: 1, pageSize: 20 });
   if (method === "GET" && path === "/api/v1/tasks") return json(route, { items: taskRows, total: taskRows.length, page: 1, pageSize: 20 });
   if (method === "GET" && path === "/api/v1/users/share-targets") return json(route, { items: [], total: 0, page: 1, pageSize: 100 });
-  if (method === "POST" && path === "/api/v1/resources/network-fixture/credential") return json(route, { username: "http-user", password: "http-password" });
+  if (method === "POST" && /^\/api\/v1\/resources\/network-fixture(?:-[ac])?\/credential$/.test(path)) return json(route, { username: "http-user", password: "http-password" });
   if (method === "GET" && path === "/api/v1/command-templates") return json(route, { items: [], total: 0, page: 1, pageSize: 20 });
   if (method === "GET" && path === "/api/v1/nodes") return json(route, { items: [], total: 0, page: 1, pageSize: 20 });
   if (method === "POST" && path === "/api/v1/resources/authenticate") {
@@ -60,7 +63,9 @@ await context.route("**/api/v1/**", async route => {
       saveStarted();
       await new Promise(resolve => { releaseSave = resolve; });
     }
-    const created = { id: "network-fixture", ...payload, model: "DS-2CD", subSerialNumber: "SN-fixture", softwareVersion: "V5.7", version: 1 };
+    // 每次创建均应获得独立资源 ID；否则测试替身会把后创建的 C 错当成 B 的关联资源。
+    const createdId = payload.ip === "192.0.2.21" ? "network-fixture" : payload.ip === "192.0.2.22" ? "network-fixture-c" : "network-fixture-a";
+    const created = { id: createdId, ...payload, model: "DS-2CD", subSerialNumber: "SN-fixture", softwareVersion: "V5.7", version: 1 };
     delete created.password; resources.unshift(created); return json(route, created, 201);
   }
   if (method === "POST" && path === "/api/v1/tasks") {
@@ -120,6 +125,17 @@ try {
   await page.getByRole("heading", { name: "设备资源", exact: true }).waitFor();
   const resourceTable = page.locator(".resource-table");
   const resourceRemarkColumn = assertAdjacentColumns(await tableHeaderLabels(resourceTable), "删除时间（北京时间）", "备注", "设备资源列表");
+  const resourceHeaders = await tableHeaderLabels(resourceTable);
+  const coredumpStatusColumn = resourceHeaders.indexOf("Coredump 挂载状态");
+  const resourceMonitorStatusColumn = resourceHeaders.indexOf("CPU 与内存监控状态");
+  assert.ok(coredumpStatusColumn >= 0 && resourceMonitorStatusColumn >= 0, "资源表必须展示两类监控状态列");
+  const monitorStateRow = resourceTable.getByRole("row").filter({ hasText: "监控状态设备" });
+  await monitorStateRow.waitFor();
+  assert.equal((await monitorStateRow.locator("td").nth(coredumpStatusColumn).innerText()).trim(), "正常");
+  assert.equal((await monitorStateRow.locator("td").nth(resourceMonitorStatusColumn).innerText()).trim(), "部分异常");
+  const monitorFallbackRow = resourceTable.getByRole("row").filter({ hasText: "旧响应监控设备" });
+  assert.equal((await monitorFallbackRow.locator("td").nth(coredumpStatusColumn).innerText()).trim(), "待确认");
+  assert.equal((await monitorFallbackRow.locator("td").nth(resourceMonitorStatusColumn).innerText()).trim(), "未启用");
   const resourceLongRow = resourceTable.getByRole("row").filter({ hasText: "串口服务器 A" });
   const resourceEmptyRow = resourceTable.getByRole("row").filter({ hasText: "无备注资源" });
   await resourceLongRow.getByText(longResourceDescription, { exact: true }).waitFor();
@@ -156,19 +172,30 @@ try {
   await confirmSaveIfNeeded();
   await saveStartedPromise;
   await page.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.getByRole("dialog", { name: "新建设备资源", exact: true }).waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "新建资源", exact: true }).click();
   await page.getByLabel("资源名称", { exact: true }).fill("关闭后重开资源");
   releaseSave();
   await page.waitForTimeout(200);
   assert.equal(await page.getByLabel("资源名称", { exact: true }).inputValue(), "关闭后重开资源", "过期保存响应不得关闭新抽屉");
   await page.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.getByRole("dialog", { name: "新建设备资源", exact: true }).waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "新建资源", exact: true }).click();
   const networkResourceEditor = page.getByRole("dialog", { name: "新建设备资源", exact: true });
+  await networkResourceEditor.waitFor();
+  const monitorHelp = networkResourceEditor.getByRole("button", { name: "资源监控依赖说明", exact: true });
+  await monitorHelp.hover();
+  await page.getByRole("tooltip").filter({ hasText: "没有采集任务时不会单独监控" }).waitFor();
+  // Escape 会关闭 Element Plus 抽屉；移开指针即可收起 tooltip，同时保持资源编辑器打开。
+  await networkResourceEditor.getByText("资源连接", { exact: true }).hover();
   await page.getByLabel("资源名称", { exact: true }).fill("网络设备 B");
   await page.getByLabel("IP 地址", { exact: true }).fill("192.0.2.21");
   await page.getByLabel("用户名", { exact: true }).fill("http-user");
   await page.getByLabel("密码", { exact: true }).fill("http-password");
-  await page.getByRole("button", { name: "点击认证", exact: true }).click();
+  // 前一轮受控保存的迟到响应刚被释放，等待当前抽屉完成自身的响应式稳定，不能点到即将卸载的旧按钮。
+  await page.waitForTimeout(300);
+  assert.equal(await networkResourceEditor.count(), 1, `迟到保存不得关闭新资源抽屉；当前确认框数 ${await page.locator(".el-message-box").count()}`);
+  await networkResourceEditor.getByRole("button", { name: "点击认证", exact: true }).click({ force: true });
   const networkResourceRequest = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/resources");
   await page.getByRole("button", { name: "保存资源", exact: true }).click();
   await confirmSaveIfNeeded();
@@ -177,13 +204,47 @@ try {
   assert.equal(mutations[1].payload.password, "http-password");
   const networkResourceRow = page.getByRole("row", { name: /网络设备 B/ });
   await networkResourceRow.waitFor();
+  // 新资源认证成功后，有任务创建权限才询问是否建任务；取消必须只保留资源，不能打开任务草稿。
+  const createTaskPrompt = page.locator(".el-message-box");
+  await createTaskPrompt.filter({ hasText: "现在为该资源新建采集任务吗？" }).waitFor();
+  await createTaskPrompt.getByRole("button", { name: "取消", exact: true }).click();
+  await page.getByRole("dialog", { name: "新建采集任务", exact: true }).waitFor({ state: "hidden" });
+  // 同一新资源流程的确认分支必须立即进入锁定资源的任务编辑器。
+  await page.getByRole("button", { name: "新建资源", exact: true }).click();
+  await page.getByLabel("资源名称", { exact: true }).fill("网络设备 C");
+  await page.getByLabel("IP 地址", { exact: true }).fill("192.0.2.22");
+  await page.getByLabel("用户名", { exact: true }).fill("http-user");
+  await page.getByLabel("密码", { exact: true }).fill("http-password");
+  const confirmedResourceEditor = page.getByRole("dialog", { name: "新建设备资源", exact: true });
+  await page.waitForTimeout(100);
+  await confirmedResourceEditor.getByRole("button", { name: "点击认证", exact: true }).click({ force: true });
+  const confirmedResourceRequest = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/resources");
+  await page.getByRole("button", { name: "保存资源", exact: true }).click();
+  await confirmedResourceRequest;
+  await page.locator(".el-message-box").filter({ hasText: "现在为该资源新建采集任务吗？" }).getByRole("button", { name: "确认", exact: true }).click();
+  const confirmedResourceTaskEditor = page.getByRole("dialog", { name: "新建采集任务", exact: true });
+  await confirmedResourceTaskEditor.waitFor();
+  const confirmedResourceSelect = confirmedResourceTaskEditor.locator(".el-form-item").filter({ hasText: "设备资源" }).locator(".el-select").first();
+  assert.equal(await confirmedResourceSelect.locator("input").isDisabled(), true, "确认后任务必须锁定新资源");
+  await confirmedResourceTaskEditor.getByRole("button", { name: "关闭", exact: true }).click();
+  await confirmedResourceTaskEditor.waitFor({ state: "hidden" });
+  // 资源列表入口是另一条创建路径，必须锁定刚选定资源；关闭则正常回到资源列表。
+  await networkResourceRow.getByRole("button", { name: "新建采集任务", exact: true }).click();
+  const lockedResourceTaskEditor = page.getByRole("dialog", { name: "新建采集任务", exact: true });
+  await lockedResourceTaskEditor.waitFor();
+  const lockedResourceSelect = lockedResourceTaskEditor.locator(".el-form-item").filter({ hasText: "设备资源" }).locator(".el-select").first();
+  assert.equal(await lockedResourceSelect.locator("input").isDisabled(), true, "资源入口的新任务必须锁定资源");
+  await lockedResourceTaskEditor.getByRole("button", { name: "关闭", exact: true }).click();
+  await lockedResourceTaskEditor.waitFor({ state: "hidden" });
   await networkResourceRow.getByRole("button", { name: "查看任务", exact: true }).click();
   await page.getByRole("heading", { name: "网络设备 B · 采集任务", exact: true }).waitFor();
   await page.getByRole("button", { name: "新建任务", exact: true }).click();
   await page.getByLabel("任务名称", { exact: true }).fill("资源绑定 SSH 任务");
   // 任务模块新建不再继承资源页筛选，需显式选择且允许切换。
   await page.locator(".el-form-item").filter({ hasText: "设备资源" }).locator(".el-select").first().click();
-  await page.getByRole("option", { name: /网络设备 B/ }).last().click();
+  await page.getByRole("option", { name: "网络设备 B · 192.0.2.21", exact: true }).click();
+  await page.waitForTimeout(100);
+  assert.equal(await page.getByLabel("设备 IP", { exact: true }).inputValue(), "192.0.2.21", "切换资源后任务 IP 必须随当前资源刷新");
   await page.getByLabel("用户名", { exact: true }).fill("ssh-user");
   await page.getByLabel("密码", { exact: true }).fill("ssh-password");
   await assertTaskRemarkFollowsPassword();
@@ -194,8 +255,8 @@ try {
   await confirmSaveIfNeeded();
   await networkTaskRequest;
   await page.getByRole("dialog", { name: "新建采集任务", exact: true }).waitFor({ state: "hidden" });
-  assert.equal(mutations[2].payload.resourceId, "network-fixture");
-  assert.equal(mutations[2].payload.ip, "192.0.2.21");
+  assert.equal(mutations[3].payload.resourceId, "network-fixture");
+  assert.equal(mutations[3].payload.ip, "192.0.2.21");
   await page.getByRole("button", { name: "新建任务", exact: true }).click();
   await page.locator(".el-form-item").filter({ hasText: "连接协议" }).locator(".el-select").click();
   await page.getByRole("option", { name: "Telnet 串口", exact: true }).click();
@@ -221,12 +282,12 @@ try {
   await confirmSaveIfNeeded();
   await serialTaskRequest;
   await page.getByRole("dialog", { name: "新建采集任务", exact: true }).waitFor({ state: "hidden" });
-  assert.equal(mutations[3].payload.resourceId, "serial-fixture");
-  assert.equal(mutations[3].payload.serialServerResourceId, null);
-  assert.equal(mutations[3].payload.ip, "192.0.2.40");
-  assert.equal(mutations[3].payload.port, 10002);
-  assert.equal(mutations[3].payload.username, "serial-user");
-  assert.equal(mutations[3].payload.password, "serial-password");
+  assert.equal(mutations[4].payload.resourceId, "serial-fixture");
+  assert.equal(mutations[4].payload.serialServerResourceId, null);
+  assert.equal(mutations[4].payload.ip, "192.0.2.40");
+  assert.equal(mutations[4].payload.port, 10002);
+  assert.equal(mutations[4].payload.username, "serial-user");
+  assert.equal(mutations[4].payload.password, "serial-password");
   await page.getByRole("tab", { name: "设备资源", exact: true }).click();
   await page.waitForTimeout(3200);
   for (const width of [1440, 390, 320]) {
@@ -257,5 +318,5 @@ try {
   }
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   assert.equal(overflow, false); assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ passed: true, resourceMutations: 2, taskMutations: 2, screenshots: "output/playwright/resources-{1440,390,320}.png", consoleErrors: 0 }));
+  console.log(JSON.stringify({ passed: true, resourceMutations: 3, taskMutations: 2, screenshots: "output/playwright/resources-{1440,390,320}.png", consoleErrors: 0 }));
 } finally { await browser.close(); }

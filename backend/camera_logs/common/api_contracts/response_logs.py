@@ -75,7 +75,7 @@ ARTIFACT_LOG_SEGMENT = obj("实际写入下载制品的单个冻结日志分卷�
 JOB = obj("异步下载或检索作业公开投影。", {
     "id": field("string", "作业标识。"), "kind": field("string", "DOWNLOAD 或 SEARCH。"),
     "status": field("string", "作业状态：QUEUED 等待节点领取，RUNNING 正在执行，SUCCEEDED 已成功生成结果，FAILED 执行失败，CANCELLED 已取消，EXPIRED 在执行期限内未完成。"),
-    "progress": field("integer", "执行进度百分比，范围 0 至 100；终态成功为 100。"),
+    "progress": field("integer", "执行进度为 0 至 100 的百分比。下载按收集来源（0–19）、固定和校验（20–29）、生成小时包（30–84）、发布制品（85–98）推进。100 表示作业成功，不含浏览器传输。"),
     "actor": field("string", "提交者标识。"), "createdBy": field("string", "下载任务创建人标识快照；旧作业可能为空。", nullable=True),
     "createdByName": field("string", "下载任务创建人展示名快照；后续改名或删除不回写，旧作业可能为空。", nullable=True), "taskId": field("string", "所属任务。"),
     "nodeId": field("string", "处理节点。"), "taskName": field("string", "冻结任务名。"),
@@ -118,7 +118,7 @@ DOWNLOAD_HISTORY = obj("下载历史行，不含冻结文件目录。", {
     "updatedAt": field("string", "最近处理时间。", nullable=True), "expiresAt": field("string", "到期时间。", nullable=True),
     "artifactCreatedAt": field("string", "产物创建时间。", nullable=True), "artifactRetentionDays": field("integer", "产物保留天数。", nullable=True),
     "filename": field("string", "产物文件名。", nullable=True), "bytes": field("integer", "产物字节数。", nullable=True),
-    "progress": field("integer", "执行进度。"), "error": field("string", "失败或取消错误码。", nullable=True),
+    "progress": field("integer", "制品准备进度百分比，0 至 100，100 表示制品已生成，不含浏览器传输。"), "error": field("string", "失败或取消错误码。", nullable=True),
     "partialExport": field("boolean", "制品是否仅包含可读取的部分日志来源。", nullable=True),
     "unavailableSources": array("执行期排除的安全日志来源。", obj("不可用日志来源。", {
         "nodeId": field("string", "Worker 标识。", nullable=True), "hour": field("string", "受影响小时。", nullable=True),

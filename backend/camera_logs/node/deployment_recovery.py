@@ -323,7 +323,8 @@ async def _complete_run(repo: Any, node_id: str, token: str, marker: dict[str, A
             {"$set": {"nodeId": None, "status": "STOPPED", "error": None, "restartRequested": False,
                       "updatedAt": now(), "recoveryReason": "CONTROLLED_DEPLOYMENT"},
              "$unset": {"deploymentRecovery": "", "plannedRestart": "", "plannedRestartNodeId": "",
-                        "plannedRestartToken": "", "closedReceipt": ""}}, session=session,
+                        "plannedRestartToken": "", "closedReceipt": "", "admissionDrainNodeId": "",
+                        "admissionDrainRequestedAt": "", "admissionDrainConfigVersion": ""}}, session=session,
         )
         if not changed.matched_count:
             # 此前已在本事务调整 SSH 名额和命令状态，CAS 丢失必须整体回滚，不能半收尾。

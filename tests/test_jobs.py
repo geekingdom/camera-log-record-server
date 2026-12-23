@@ -338,7 +338,8 @@ def test_legacy_archive_filename_is_downloaded_as_one_flat_hour_tar(tmp_path):
         assert bundle.extractfile("task-unknown-ip-unknown-time-part-000001.log").read() == b"archive"
 
 
-def test_header_safe_complete_hour_reuses_compressed_archive_bytes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cross_device", [True, False])
+def test_header_safe_complete_hour_reuses_compressed_archive_bytes(tmp_path, monkeypatch, cross_device):
     """新格式完整小时包无 FNAME 时直接复用，避免大下载重复解压和压缩。"""
     async def scenario():
         settings = Settings(encryption_key=Fernet.generate_key().decode(), log_root=tmp_path, node_id="node")
@@ -368,6 +369,10 @@ def test_header_safe_complete_hour_reuses_compressed_archive_bytes(tmp_path, mon
             raise AssertionError("header-safe complete hour must be reused")
 
         repo.audit = audit
+        if cross_device:
+            def unavailable_link(*args):
+                raise OSError("cross-device link")
+            monkeypatch.setattr(hour_download.os, "link", unavailable_link)
         monkeypatch.setattr(jobs, "write_hour_archive", rebuilding_is_forbidden)
         job = {"id": "download", "kind": "DOWNLOAD", "status": "RUNNING", "files": [
             {key: document[key] for key in ("id", "nodeId", "status", "bytes", "hour")},
@@ -754,3 +759,39 @@ def test_expired_running_job_does_not_start_work(tmp_path):
         assert (await run_job(repo, job))["status"] == "EXPIRED"
         assert (await repo.db.jobs.find_one({"id": "expired"}))["status"] == "EXPIRED"
     asyncio.run(scenario())
+
+
+async def test_download_prefers_largest_available_source_after_migration():
+    """任务迁移后优先使用历史大包所在节点，下载盘不可用时回退。"""
+    from camera_logs.common.database import now
+    from camera_logs.logs.export_coordination import choose_coordinator
+    from camera_logs.logs.job_submission import _download_preference
+
+    files = [{"nodeId": node, "status": status, "bytes": size} for node, status, size in [
+        ("old", "READY", 40), ("new", "OPEN", 60), ("old", "READY", 20),
+        ("lost", "DELETED", 500), ("old", "READY", 10),
+    ]]
+    assert _download_preference("new", files[:-1]) == ["new", "old"]
+    preferred = _download_preference("new", files)
+    assert preferred == ["old", "new"]
+    nodes = [{"id": node, "heartbeat": now()} for node in preferred]
+    assert await choose_coordinator(None, preferred, nodes=nodes) == "old"
+    nodes[0]["storageAdmission"] = {"downloadBlocked": True}
+    assert await choose_coordinator(None, preferred, nodes=nodes) == "new"
+
+
+def test_download_inspection_rejects_internal_members_for_direct_reuse(tmp_path):
+    """即使所有正文均已选中，也不能随包发布内部索引。"""
+    from camera_logs.logs.download_stages import inspect_pinned_sources
+
+    path = tmp_path / "hour.tar.gz"
+    with path.open("wb") as destination, gzip_tar_writer(destination) as bundle:
+        for name in ("part.log", "part.index.jsonl"):
+            info = tarfile.TarInfo(name)
+            info.size = 3
+            bundle.addfile(info, io.BytesIO(b"abc"))
+    file = {"archiveMember": "part.log"}
+    sources = [({"bytes": 3, "status": "READY"}, file, path, False)]
+    assert inspect_pinned_sources(sources) == []
+    assert file["_downloadComplete"] is False
+    assert hour_download.reusable_hour_archive(sources) is None

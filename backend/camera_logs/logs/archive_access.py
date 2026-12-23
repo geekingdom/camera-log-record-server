@@ -140,6 +140,7 @@ def copy_limited(
     *,
     max_output_bytes: int | None = None,
     before_read: Callable[[], None] | None = None,
+    on_chunk: Callable[[int], None] | None = None,
 ) -> int:
     """分块复制归档并计费读取预算；可在每块读取前确认外部租约仍有效。"""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -151,5 +152,8 @@ def copy_limited(
             data = reader.read(1024 * 1024)
             if not data:
                 break
-            read_limiter.consume(len(data)); writer.write(data)
+            read_limiter.consume(len(data))
+            writer.write(data)
+            if on_chunk:
+                on_chunk(len(data))
     return target.stat().st_size

@@ -25,113 +25,138 @@ def mount_target(server: str, root: str, device: str) -> tuple[Path, str]:
     return directory, f"{host}:{directory}"
 
 
+class MountNotConfirmed(RuntimeError):
+    """配置已发送，但本轮完整挂载表尚未证实目标存在。"""
+
+
+def mounted(output: bytes, target: str) -> bool:
+    """仅接受设备实际输出的完整 NFS 行，忽略命令回显、相似目录与其它文件系统。"""
+    pattern = re.compile(rb"^" + re.escape(target.encode()) + rb"[ \t]+on[ \t]+.+? type nfs4?(?:[ \t(]|$)")
+    lines = [line.strip() for line in output.splitlines()]
+    if not any(re.match(rb"^\S+\s+on\s+.+? type \S+", line) for line in lines):
+        # 输出为空或固件格式不支持时，不能推断挂载缺失后反复配置设备。
+        raise MountNotConfirmed
+    return any(pattern.match(line) for line in lines)
+
+
 async def monitor_mount(send, report, target, *, interval: float = 60, guard=None, cleanup=None,
-                        wait_after_false: bool = False):
-    """首次切换后挂载，后续仅在 mount 未确认时重挂载；错误不终止采集。"""
+                        wait_after_false: bool = False, ash_ready=None):
+    """每次接管先读取挂载表，缺失才配置并复核。租约和设备错误只影响监控。"""
     if not callable(target):
         target = lambda value=target: value
-    first = True
-    # False 表示当前运行已失属，None 表示同资源其它会话持有租约，应等待后再竞争。
-    while guard:
-        claimed = await guard()
-        if claimed is False:
-            if cleanup is not None:
-                await cleanup.run(send, report)
-            if not wait_after_false:
-                return
-            # 开关和认证状态会在运行中变化；保持协程等待，不建立额外设备连接。
-            first = True
-            await asyncio.sleep(min(interval, 5))
-            continue
-        if claimed:
-            if cleanup is not None:
-                cleanup.reopen()
-            break
-        # 等待方不访问设备，只需较短轮询租约以在负责人停止后及时接管。
-        await asyncio.sleep(min(interval, 5))
+    confirmed = False
+    debug_attempted = False
+    ready = False
+    failures = 0
 
     async def send_guard():
-        """sender 真正写 socket 前再次核对，排队期间失效不能继续控制设备。"""
-        if not guard or await guard():
-            return
-        raise CoredumpMonitorLost("coredump 监控归属或租约已失效")
+        """排队后重新确认控制权，区分未发出的命令和已经尝试的调试握手。"""
+        try:
+            if not guard or await guard():
+                return
+        except Exception as error:
+            raise CoredumpMonitorLost from error
+        raise CoredumpMonitorLost
 
-    try:
-        await send("debug", session_guard=send_guard)
-    except Exception as error:  # noqa: BLE001 - 可选监控的错误不终止日志接收。
-        # 每会话只尝试一次自动解密，避免持续错误口令触发设备 debug 锁定。
-        await report("FAILED", type(error).__name__)
-        return
     while True:
         try:
-            # 发送前复核任务代次、资源健康和同资源租约，避免旧实例迁移后继续控制设备。
-            claimed = await guard() if guard else True
-            if claimed is False:
-                if cleanup is not None:
-                    await cleanup.run(send, report)
-                if not wait_after_false:
-                    return
-                first = True
-                await asyncio.sleep(min(interval, 5))
+            if debug_attempted and not ready and ash_ready and not ash_ready():
+                # 不续租一个无法进入 ASH 的会话，允许同资源其它采集连接接管。
+                await asyncio.sleep(min(interval, 10))
                 continue
+            claimed = await guard() if guard else True
             if not claimed:
-                await asyncio.sleep(interval)
+                if claimed is False:
+                    if cleanup is not None:
+                        await cleanup.run(send, report)
+                    if not wait_after_false:
+                        return
+                confirmed = False
+                await asyncio.sleep(min(interval, 5))
                 continue
             if cleanup is not None:
                 cleanup.reopen()
-            mounted = False
-            if not first:
-                try:
-                    await send("mount", prompt=f"{target()} on ", session_guard=send_guard)
-                    mounted = True
-                except TimeoutError:
-                    pass
-            if not mounted:
-                if not first:
-                    # 原挂载已确认丢失，先留下重挂阶段，恢复后的 MOUNTED 不会被正常轮询去重。
+            if not ready:
+                if debug_attempted:
+                    # 不自动重复提交口令。人工或其它受控流程成功切换 ASH 后继续检查。
+                    if ash_ready is None:
+                        return
+                else:
+                    try:
+                        await send("debug", session_guard=send_guard)
+                    except CoredumpMonitorLost:
+                        if not wait_after_false:
+                            return
+                        raise
+                    except Exception:
+                        debug_attempted = True
+                        raise
+                ready = True
+            source = target()
+            present = mounted(await send("mount", session_guard=send_guard), source)
+            if cleanup is not None:
+                # 接管断线遗留的有效挂载也需在停止时按租约清理。
+                cleanup.configure(source)
+                cleanup.mark_mount_attempted()
+            if not present:
+                if confirmed:
                     await report("REMOUNTING", None)
-                if first and cleanup is not None:
-                    # 等待租约时 target 可能已切到跨节点赢家；尝试前才固定实际来源用于收尾。
-                    cleanup.configure(target())
-                    cleanup.mark_mount_attempted()
-                await send(f"gdbcfg --password=hiklinux --nfsmount={target()} --open=1", session_guard=send_guard)
-                await send("mount", prompt=f"{target()} on ", session_guard=send_guard)
+                confirmed = False
+                await send(f"gdbcfg --password=hiklinux --nfsmount={source} --open=1", session_guard=send_guard)
+                if not mounted(await send("mount", session_guard=send_guard), source):
+                    raise MountNotConfirmed
             await report("MOUNTED", None)
-            first = False
-        except Exception as error:  # noqa: BLE001 - 命令失败隔离于采集主任务。
-            # 不记录异常正文，设备命令可能携带敏感信息；取消保持向外传播。
+            confirmed = True
+            failures = 0
+        except Exception as error:  # noqa: BLE001 - 不记录可能包含设备口令的异常正文。
             await report("FAILED", type(error).__name__)
-        await asyncio.sleep(interval)
+            if debug_attempted and not ready and ash_ready is None:
+                return
+            failures = min(6, failures + 1)
+        await asyncio.sleep(min(interval, 10 * failures) if failures else interval)
+
+
+def _ensure_directory(directory: Path) -> None:
+    """仅修复本节点导出目录，文件系统检查放在线程中，避免阻塞接收循环。"""
+    if directory.parent.resolve() != directory.parent or directory.is_symlink():
+        raise ValueError("NFS 目录不可使用符号链接")
+    directory.mkdir(parents=True, exist_ok=True)
 
 
 async def run_monitor(collector, server: str, root: str, report, *, guard=None, cleanup=None,
-                      resolve_target=None, wait_after_false: bool = False):
-    """目录准备失败同样只影响 coredump；监控归属于当前 collector 的生命周期。"""
-    try:
-        target = await resolve_target() if resolve_target is not None else None
-        if target is None:
-            directory, target = mount_target(server, root, collector.task["ip"])
-            # 只有首个来源创建本地目录；接管旧来源不应触碰本机 NFS 根。
-            if directory.parent.resolve() != directory.parent or directory.is_symlink():
-                raise ValueError("NFS 目录不可使用符号链接")
-            await asyncio.to_thread(directory.mkdir, parents=True, exist_ok=True)
-        collector._coredump_target = target
-        if cleanup is not None:
-            cleanup.configure(target)
-
-        async def send(command, *, prompt=None, session_guard=None, allow_during_shutdown=False):
-            """监控命令低于人工命令优先级，且不会另开 SSH 连接。"""
-            await collector._enqueue(command, "\n", priority=2, prompt=prompt, timeout_seconds=10,
-                                     session_guard=session_guard, allow_during_shutdown=allow_during_shutdown)
-
-        await monitor_mount(send, report, lambda: collector._coredump_target, guard=guard, cleanup=cleanup,
-                            wait_after_false=wait_after_false)
-    except Exception as error:  # noqa: BLE001 - 后台可选功能必须独立收尾。
-        logger.warning("coredump 挂载监控不可用 task=%s error=%s", collector.task_id, type(error).__name__)
+                      resolve_target=None, wait_after_false: bool = False, interval=60):
+    """重新连接后复核已固定的本机目录，不为其它节点的来源创建本地目录。"""
+    while True:
         try:
+            if guard and wait_after_false and not await guard():
+                await asyncio.sleep(min(interval, 5))
+                continue
+            target = await resolve_target() if resolve_target is not None else None
+            if not target or server:
+                directory, local_target = mount_target(server, root, collector.task["ip"])
+                if not target or target == local_target:
+                    await asyncio.to_thread(_ensure_directory, directory)
+                    target = local_target
+            collector._coredump_target = target
+            break
+        except Exception as error:  # noqa: BLE001 - 来源读取和目录准备故障仅重试监控，不泄露设备信息。
+            logger.warning("coredump 来源准备失败 task=%s error=%s", collector.task_id, type(error).__name__)
             await report("FAILED", type(error).__name__)
-        except Exception:
-            logger.exception("coredump 状态记录失败 task=%s", collector.task_id)
+            if not wait_after_false:
+                return
+            await asyncio.sleep(min(interval, 10))
+
+    async def send(command, *, prompt=None, session_guard=None, allow_during_shutdown=False):
+        """唯一接收器按随机结束标记捕获本次挂载表，避免旧回显或缺失目标占满等待窗口。"""
+        if command == "mount":
+            return await collector.capture_monitor_command(command, session_guard=session_guard)
+        await collector._enqueue(command, "\n", priority=2, prompt=prompt, timeout_seconds=10,
+                                 session_guard=session_guard, allow_during_shutdown=allow_during_shutdown)
+        return None
+
+    await monitor_mount(send, report, lambda: collector._coredump_target, guard=guard, cleanup=cleanup,
+                        wait_after_false=wait_after_false, interval=interval,
+                        ash_ready=lambda: collector._commands.ash_ready())
 
 
 def start_monitor(collector, server: str, root: str, report, *, guard=None, cleanup_guard=None,

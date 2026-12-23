@@ -12,6 +12,7 @@ import LogFileViewer from "./LogFileViewer.vue";
 import SearchIndexCoverage from "./SearchIndexCoverage.vue";
 import { shanghaiDateTimeRange, shanghaiDateTimeToUtc, shanghaiToday } from "./archiveDate";
 import { stripTerminalControls } from "../../shared/terminalDisplay";
+import { downloadPreparationProgress } from "./downloadProgress";
 const props = defineProps<{ taskId: string; canDownload?: boolean }>();
 const date = ref(shanghaiToday()), hourPage = ref(1), hourTotal = ref(0), progress = ref(0);
 const initialSearchRange = shanghaiDateTimeRange();
@@ -59,6 +60,11 @@ let resultsGeneration = 0;
 let jobGeneration = 0;
 let fileLookupGeneration = 0;
 let runningJob: { id: string; kind: "downloads" | "log-searches" } | undefined;
+const activeJobKind = ref<"downloads" | "log-searches">();
+function activeDownloadPhase() {
+  // QUEUED 是真实作业状态，优先于初始 0% 的阶段区间，避免把排队伪装成已开始读取来源。
+  return status.value === "QUEUED" ? "等待后端开始制品准备" : downloadPreparationProgress(progress.value, status.value).phase;
+}
 function fail(error: unknown) {
   ElMessage.error(error instanceof Error ? error.message : "操作失败");
 }
@@ -102,6 +108,7 @@ async function poll(
         : await api.searchStatus(id);
     if (current !== jobGeneration) throw new Error("页面已切换");
     status.value = job.status;
+    activeJobKind.value = kind;
     if (kind === "log-searches") searchResultStatus.value = job.status;
     progress.value = job.progress ?? 0;
     if (kind === "log-searches" && job.status === "RUNNING") {
@@ -133,6 +140,7 @@ async function download() {
     }
     if (current !== jobGeneration) return;
     runningJob = { id: job.id, kind: "downloads" };
+    activeJobKind.value = "downloads";
     let finished;
     try { finished = await poll(job.id, "downloads", current); }
     catch (error) {
@@ -141,6 +149,7 @@ async function download() {
       partialChosen = true;
       job = await api.download(props.taskId, selected.value, true);
       runningJob = { id: job.id, kind: "downloads" };
+      activeJobKind.value = "downloads";
       finished = await poll(job.id, "downloads", current);
     }
     if (current !== jobGeneration) return;
@@ -194,6 +203,7 @@ async function search() {
     );
     if (current !== jobGeneration) return;
     runningJob = { id: job.id, kind: "log-searches" };
+    activeJobKind.value = "log-searches";
     resultJob.value = job.id;
     const finished = await poll(job.id, "log-searches", current);
     truncated.value = "truncated" in finished && Boolean(finished.truncated);
@@ -252,6 +262,7 @@ watch(
     resultsGeneration++;
     jobGeneration++;
     runningJob = undefined;
+    activeJobKind.value = undefined;
     selected.value = [];
     if (hourPage.value !== 1) hourPage.value = 1;
     else void load();
@@ -279,6 +290,7 @@ onBeforeUnmount(() => {
   jobGeneration++;
   fileLookupGeneration++;
   runningJob = undefined;
+  activeJobKind.value = undefined;
 });
 </script>
 <template>
@@ -330,9 +342,13 @@ onBeforeUnmount(() => {
         @click="download"
         >下载选中小时</el-button
       ><el-button v-if="busy" :icon="X" @click="cancel">取消作业</el-button
-      ><span>{{ jobStatusLabels[status] || status }}</span>
+      ><span>{{ activeJobKind === "downloads" ? `制品准备：${activeDownloadPhase()}` : jobStatusLabels[status] || status }}</span>
     </div>
-    <el-progress v-if="busy || status === 'SUCCEEDED'" :percentage="Math.min(100, Math.max(0, progress))" :status="status === 'SUCCEEDED' ? 'success' : undefined" />
+    <template v-if="activeJobKind === 'downloads'">
+      <el-progress v-if="downloadPreparationProgress(progress, status).percentage != null" :percentage="downloadPreparationProgress(progress, status).percentage" :status="status === 'SUCCEEDED' ? 'success' : undefined" />
+      <p v-if="status === 'SUCCEEDED'" class="download-browser-transfer">制品已准备完成，已交由浏览器传输；浏览器传输不计入上述服务端准备进度。</p>
+    </template>
+    <el-progress v-else-if="busy || status === 'SUCCEEDED'" :percentage="Math.min(100, Math.max(0, progress))" :status="status === 'SUCCEEDED' ? 'success' : undefined" />
     <h3>历史检索</h3>
     <div class="search-scope">独立检索范围（上海时间，默认最近 1 小时；最长 24 小时）</div>
     <div class="search-time-range" aria-label="历史检索时间范围">
@@ -388,6 +404,7 @@ onBeforeUnmount(() => {
   margin: 12px 0;
 }
 .search-scope { margin: 6px 0 10px; color: #697a79; font-size: 12px; }
+.download-browser-transfer { margin: 8px 0 0; color: #697a79; font-size: 12px; line-height: 1.5; }
 .search-time-range { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: #5b6a6e; font-size: 12px; }
 .search-time-range label { display: grid; gap: 4px; min-width: min(100%, 210px); }
 .search-time-range input { box-sizing: border-box; width: 210px; max-width: 100%; min-height: 32px; padding: 4px 8px; border: 1px solid #d6dfe0; border-radius: 4px; color: #34474b; font: inherit; }

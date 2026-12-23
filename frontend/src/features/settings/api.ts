@@ -113,6 +113,8 @@ export interface NodeConfig {
   reportedUrl?: string;
   urlMismatch?: boolean;
   activeTasks?: number;
+  /** 停用后尚未取得迁移资格的旧归属任务数；0 不等于 PATCH 请求曾未发生。 */
+  drainingTasks?: number;
   diskPercent?: number | null;
   isGeneralNode?: boolean;
   resourceNetworks?: string[];
@@ -158,7 +160,11 @@ export const settingsApi = {
       headers: { "Idempotency-Key": idempotencyKey() },
       body: JSON.stringify(body),
     }),
-  updateNode: (id: string, body: Pick<NodeConfig, "version" | "capacity" | "accepting" | "isGeneralNode" | "resourceNetworks" | "inputRateLimitMiB" | "writeLatencyLimitMs" | "performance">) =>
+  /**
+   * 节点配置采用版本锁更新。准入开关只提交 version 与 accepting，避免管理员
+   * 在停用节点时以页面里的旧容量或性能草稿覆盖其它人刚保存的配置。
+   */
+  updateNode: (id: string, body: Pick<NodeConfig, "version"> & Partial<Pick<NodeConfig, "capacity" | "accepting" | "isGeneralNode" | "resourceNetworks" | "inputRateLimitMiB" | "writeLatencyLimitMs" | "performance">>) =>
     request<NodeConfig>(`/admin/nodes/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: { "Idempotency-Key": idempotencyKey() },

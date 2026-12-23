@@ -5,7 +5,7 @@ import { ElMessage } from "element-plus";
 import { Activity, Archive, ChartLine, Edit3, Eye, FileArchive, History, KeyRound, Network, Plus, Search, Server, Trash2 } from "lucide-vue-next";
 import { api } from "../../shared/api";
 import { confirmAction } from "../../shared/confirm";
-import type { Resource, ResourceKind } from "../../shared/types";
+import type { Resource, ResourceKind, ResourceMonitorState } from "../../shared/types";
 import AsyncView from "../../shared/AsyncView.vue";
 import { canManageOwnedRecord, canManageSharedResourceRecord } from "../../shared/ownership";
 import type { BulkOperationEntry } from "../../shared/bulkOperations";
@@ -132,6 +132,18 @@ function healthLabel(value?: Resource["healthStatus"]) {
 function healthTone(value?: Resource["healthStatus"]) {
   return ({ ONLINE: "success", AUTH_FAILED: "danger", OFFLINE: "warning", ERROR: "danger" }[value ?? ""] ?? "info");
 }
+const monitorStateLabels: Record<string, string> = {
+  DISABLED: "未启用", WAITING: "等待采集", CHECKING: "检查中", HEALTHY: "正常",
+  FAILED: "异常", STALE: "已超时", PARTIAL: "部分异常", PENDING_CONFIRMATION: "待确认",
+};
+function monitorState(resource: Resource, field: "coredumpMonitorState" | "resourceMonitorState", enabled: "enableCoredumpMonitor" | "enableResourceMonitor"): ResourceMonitorState {
+  // 支持 API 灰度升级：旧响应没有聚合状态时，只依据已保存开关说明尚待服务端确认，不伪造正常状态。
+  return resource[field] ?? (resource[enabled] ? "PENDING_CONFIRMATION" : "DISABLED");
+}
+function monitorLabel(value: ResourceMonitorState) { return monitorStateLabels[value] ?? "待确认"; }
+function monitorTone(value: ResourceMonitorState) {
+  return ({ DISABLED: "info", WAITING: "warning", CHECKING: "", HEALTHY: "success", FAILED: "danger", STALE: "warning", PARTIAL: "warning" }[value] ?? "info");
+}
 function owns(resource?: Resource) { return Boolean(resource && canManageOwnedRecord(props.userId, props.isAdmin, resource.createdBy)); }
 function expiredOwn(resource?: Resource) { return Boolean(resource && props.permissionsExpired && resource.createdBy === props.userId); }
 function permitted(resource?: Resource) { return Boolean(resource && (expiredOwn(resource) || (props.canWrite && canManageSharedResourceRecord(props.userId, props.isAdmin, resource.createdBy, resource.sharedUserIds)))); }
@@ -164,6 +176,16 @@ function updateExplicitSelection(items: Resource[]) {
 }
 function canCreateTask(resource: Resource) { return Boolean(props.canCreateTask && !resource.deletedAt); }
 function edit(resource?: Resource) { if (resource && !permitted(resource)) return; selectedResource.value = resource; editorOpen.value = true; }
+/**
+ * 网络资源完成认证并创建成功后才在此询问是否继续建任务。权限仍以当前会话为准：
+ * 取消只保留已创建资源；确认则复用资源列表的锁定入口，不能让新任务改绑其它资源。
+ */
+async function handleResourceSaved(created?: Resource) {
+  await load(false, true);
+  if (!created || created.kind !== "HIKVISION_NETWORK" || !canCreateTask(created)) return;
+  if (!(await confirmAction(`海康网络资源“${created.name}”已保存并完成认证。现在为该资源新建采集任务吗？`, "新建采集任务"))) return;
+  emit("createTask", created);
+}
 function viewCoredumps(resource: Resource) { coredumpResource.value = resource; coredumpOpen.value = true; }
 function viewAuthenticationRecords(resource: Resource) { authenticationRecordsResource.value = resource; authenticationRecordsOpen.value = true; }
 /** 资源列表已由读取权限过滤，趋势入口不要求资源配置写权限。 */
@@ -299,6 +321,8 @@ defineExpose({ reload: load });
     <el-table-column label="设备身份" prop="deviceIdentity" sortable="custom" min-width="270"><template #default="{ row }"><div class="resource-device-meta"><strong>{{ row.model || (row.kind === 'SERIAL_SERVER' ? '串口服务器' : '-') }}</strong><span>序列号 {{ row.subSerialNumber || '-' }}</span><span>软件 {{ row.softwareVersion || '-' }}</span></div></template></el-table-column>
     <el-table-column label="设备认证" prop="health" sortable="custom" min-width="175"><template #default="{ row }"><template v-if="row.kind === 'HIKVISION_NETWORK'"><el-tag :type="healthTone(row.healthStatus)" size="small">{{ healthLabel(row.healthStatus) }}</el-tag><small class="resource-subtle">检查 {{ formatDate(row.healthCheckedAt) }}</small></template><span v-else>-</span></template></el-table-column>
     <el-table-column label="任务" prop="tasks" sortable="custom" width="120" align="right"><template #default="{ row }"><div class="resource-task-count"><strong>{{ row.taskCount ?? 0 }}</strong><span><Activity :size="13" />{{ row.activeTaskCount ?? 0 }} 采集中</span></div></template></el-table-column>
+    <el-table-column label="Coredump 挂载状态" min-width="145"><template #default="{ row }"><el-tag v-if="row.kind === 'HIKVISION_NETWORK'" :type="monitorTone(monitorState(row, 'coredumpMonitorState', 'enableCoredumpMonitor'))" size="small">{{ monitorLabel(monitorState(row, 'coredumpMonitorState', 'enableCoredumpMonitor')) }}</el-tag><span v-else>-</span></template></el-table-column>
+    <el-table-column label="CPU 与内存监控状态" min-width="155"><template #default="{ row }"><el-tag v-if="row.kind === 'HIKVISION_NETWORK'" :type="monitorTone(monitorState(row, 'resourceMonitorState', 'enableResourceMonitor'))" size="small">{{ monitorLabel(monitorState(row, 'resourceMonitorState', 'enableResourceMonitor')) }}</el-tag><span v-else>-</span></template></el-table-column>
     <el-table-column label="创建用户" prop="creator" sortable="custom" min-width="130"><template #default="{ row }">{{ row.createdByName || row.createdBy || "未知" }}</template></el-table-column>
     <el-table-column label="创建时间（北京时间）" prop="createdAt" sortable="custom" min-width="180"><template #default="{ row }">{{ formatDate(row.createdAt) }}</template></el-table-column>
     <el-table-column label="删除时间（北京时间）" prop="deletedAt" sortable="custom" min-width="180"><template #default="{ row }">{{ formatDate(row.deletedAt) }}</template></el-table-column>
@@ -320,7 +344,7 @@ defineExpose({ reload: load });
     overlay
     :loader="loadResourceEditor"
     :component-props="{ modelValue: editorOpen, resource: selectedResource, canEdit: !selectedResource || permitted(selectedResource), permissionsExpired: props.permissionsExpired }"
-    :listeners="{ 'update:modelValue': (value: boolean) => editorOpen = value, saved: () => load(false, true) }"
+    :listeners="{ 'update:modelValue': (value: boolean) => editorOpen = value, saved: handleResourceSaved }"
   />
   <AsyncView v-if="coredumpOpen" overlay :loader="loadCoredumpFiles"
     :component-props="{ modelValue: coredumpOpen, resource: coredumpResource }"

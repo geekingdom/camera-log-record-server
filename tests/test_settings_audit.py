@@ -78,3 +78,50 @@ def test_stale_versions_and_duplicate_node_do_not_write_success_audit(client):
 
     assert client.patch("/api/v1/admin/nodes/duplicate-edge", json={"version": 2, "capacity": 9}).status_code == 409
     assert _audit_count(client, "update_node_config", "duplicate-edge") == 0
+
+
+def test_disabling_node_persists_admission_and_marks_running_owner_for_safe_drain(client):
+    """管理员停用先关闭持久准入，再让精确旧归属等待本机关闭证据。"""
+    repo = client.app.state.repo
+    assert client.post("/api/v1/admin/nodes", json={
+        "id": "drain-edge", "url": "http://drain-edge:8001", "capacity": 8,
+    }).status_code == 201
+    client.portal.call(repo.db.tasks.insert_one, {
+        "id": "drain-task", "runId": "drain-run", "generation": 4,
+        "nodeId": "drain-edge", "status": "COLLECTING", "desiredState": "RUNNING",
+    })
+
+    response = client.patch("/api/v1/admin/nodes/drain-edge", json={"version": 1, "accepting": False})
+    assert response.status_code == 200, response.text
+    assert response.json()["accepting"] is False
+    assert response.json()["drainingTasks"] == 1
+    task = client.portal.call(repo.db.tasks.find_one, {"id": "drain-task"})
+    assert task["status"] == "BLOCKED"
+    assert task["nodeId"] == "drain-edge"
+    assert task["admissionDrainNodeId"] == "drain-edge"
+    listed = client.get("/api/v1/admin/nodes").json()["items"]
+    assert next(item for item in listed if item["id"] == "drain-edge")["drainingTasks"] == 1
+    assert _audit_count(client, "update_node_config", "drain-edge") == 1
+
+
+def test_disabling_node_returns_unstarted_pending_claim_without_blocking_it(client):
+    """Collector 建连前的 PENDING 可安全交还调度，不能制造无 runtime 的 BLOCKED。"""
+    repo = client.app.state.repo
+    assert client.post("/api/v1/admin/nodes", json={
+        "id": "pending-edge", "url": "http://pending-edge:8001", "capacity": 8,
+    }).status_code == 201
+    client.portal.call(repo.db.tasks.insert_one, {
+        "id": "pending-task", "runId": "pending-run", "generation": 4, "nodeId": "pending-edge",
+        "status": "PENDING", "desiredState": "RUNNING", "scheduledBudgetRunId": "budget-run",
+    })
+    client.portal.call(repo.db.runs.insert_one, {"id": "pending-run", "taskId": "pending-task"})
+    client.portal.call(repo.db.endpoint_locks.insert_one, {"taskId": "pending-task", "runId": "pending-run"})
+
+    response = client.patch("/api/v1/admin/nodes/pending-edge", json={"version": 1, "accepting": False})
+    assert response.status_code == 200, response.text
+    task = client.portal.call(repo.db.tasks.find_one, {"id": "pending-task"})
+    assert (task["nodeId"], task["status"], task["desiredState"], task["scheduledBudgetRunId"]) == (
+        None, "STOPPED", "RUNNING", "budget-run")
+    assert "admissionDrainNodeId" not in task
+    assert client.portal.call(repo.db.endpoint_locks.count_documents, {"taskId": "pending-task"}) == 0
+    assert client.portal.call(repo.db.runs.find_one, {"id": "pending-run"})["endedAt"] is not None

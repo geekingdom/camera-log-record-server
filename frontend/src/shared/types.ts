@@ -2,6 +2,8 @@
 export type Protocol = "SSH" | "TELNET_DEVICE" | "TELNET_SERIAL";
 export type ResourceKind = "HIKVISION_NETWORK" | "SERIAL_SERVER";
 export type ResourceAuthType = "DIGEST" | "BASIC";
+/** 资源监控由正常 SSH 主机采集任务汇总出的当前状态；未知字符串保证服务端渐进升级时列表仍可读取。 */
+export type ResourceMonitorState = "DISABLED" | "WAITING" | "CHECKING" | "HEALTHY" | "FAILED" | "STALE" | "PARTIAL" | string;
 export interface ResourceAuthentication {
   model?: string;
   subSerialNumber?: string;
@@ -22,6 +24,10 @@ export interface Resource extends ResourceAuthentication {
   hasCoredumps?: boolean;
   /** 资源级 CPU 和内存采样开关，仅海康网络设备可用。 */
   enableResourceMonitor?: boolean;
+  /** Coredump NFS 挂载监控的当前任务汇总状态；旧服务未返回时由前端按开关显示待确认或未启用。 */
+  coredumpMonitorState?: ResourceMonitorState;
+  /** CPU 和内存监控的当前任务汇总状态；旧服务未返回时由前端按开关显示待确认或未启用。 */
+  resourceMonitorState?: ResourceMonitorState;
   version?: number;
   healthStatus?: "ONLINE" | "AUTH_FAILED" | "OFFLINE" | "ERROR" | string;
   healthCheckedAt?: string;

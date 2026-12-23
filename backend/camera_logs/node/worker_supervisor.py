@@ -259,7 +259,10 @@ class Supervisor:
             raise RuntimeError("节点已由其他实例持有，禁止替后继实例生成关闭证明")
         # drain 阻止新任务，但已有连接可能在 SIGTERM 前完成最后一次重连/轮转。
         # 旧进程已确证退出后用同 token 再冻结一次，涵盖这一窗口且仍保持幂等。
-        await prepare_deployment_recovery(self.repo, self.settings.node_id, token=token, expected_instance=instance)
+        # 断电也可能发生在调度刚领取、尚未建立会话时。与容器 finalize 一致，
+        # 只有退出已确认且 PENDING、run、代次与实例均吻合才允许无会话收尾。
+        await prepare_deployment_recovery(self.repo, self.settings.node_id, token=token,
+                                          expected_instance=instance, allow_sessionless=True)
         await complete_deployment_recovery(self.repo, self.settings.node_id, token, expected_instance=instance)
         changed = await self.repo.db.nodes.update_one(
             {"id": self.settings.node_id, "workerInstanceId": instance},
@@ -320,6 +323,11 @@ class Supervisor:
             self.spawn(restarting=False)
             return
         if self.journal.get("phase") not in _PHASES:
+            # 暂时的卷读取错误、挂载恢复或运维修复后重新读取，不能永久缓存 CORRUPT。
+            restored = _read_journal(self.settings)
+            if restored and restored.get("phase") in _PHASES:
+                self.journal = restored
+                return
             raise RuntimeError("监督恢复日志损坏或阶段未知；保留现场，禁止建立重复连接")
         if self.journal.get("requestId"):
             request = await self.repo.db.worker_restart_requests.find_one(_request_filter(self.settings, self.journal))

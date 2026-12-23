@@ -152,7 +152,7 @@ async def test_consecutive_periodic_successes_merge_without_extending_ttl_or_cro
     """同日周期成功压缩为计数，失败和手动认证必须形成不可跨越的历史边界。"""
     repo, resource = resource_client.app.state.repo, _resource()
     repo.settings.authentication_record_retention_days = 90
-    first = datetime(2026, 9, 11, 8, tzinfo=UTC)
+    first = datetime.now(UTC).replace(hour=8, minute=0, second=0, microsecond=0) - timedelta(days=1)
     await record_authentication(repo, resource, source="PERIODIC", result="SUCCESS", before=resource,
                                 after=resource, completed_at=first)
     await record_authentication(repo, resource, source="PERIODIC", result="SUCCESS", before=resource,
@@ -184,14 +184,14 @@ async def test_consecutive_periodic_successes_merge_without_extending_ttl_or_cro
 async def test_periodic_success_on_next_utc_day_creates_new_fixed_ttl_bucket(resource_client, result):
     """任意结果在 UTC 跨日切分聚合桶，后续观测不可延长前一天的 TTL。"""
     repo, resource = resource_client.app.state.repo, _resource()
-    first = datetime(2026, 9, 11, 23, 59, tzinfo=UTC)
+    first = datetime.now(UTC).replace(hour=23, minute=59, second=0, microsecond=0) - timedelta(days=2)
     await record_authentication(repo, resource, source="PERIODIC", result=result, before=resource,
                                 after=resource, completed_at=first)
     await record_authentication(repo, resource, source="PERIODIC", result=result, before=resource,
                                 after=resource, completed_at=first + timedelta(minutes=2))
     rows = [row async for row in repo.db.authentication_records.find({"resourceId": "camera"}).sort("createdAt", 1)]
     assert len(rows) == 2
-    assert [row["utcDay"] for row in rows] == ["2026-09-11", "2026-09-12"]
+    assert [row["utcDay"] for row in rows] == [first.date().isoformat(), (first + timedelta(days=1)).date().isoformat()]
     assert all(row["occurrenceCount"] == 1 for row in rows)
 
 

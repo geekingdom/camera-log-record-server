@@ -183,7 +183,9 @@ async def finish_blocked_run(repo, task, session, *, restart, operation_id=None,
         ownership.update({"deletedAt": None, "resourceDeleted": {"$ne": True}})
     changed = await repo.db.tasks.update_one(
         ownership,
-        {"$set": update}, session=session,
+        {"$set": update,
+         "$unset": {"admissionDrainNodeId": "", "admissionDrainRequestedAt": "",
+                    "admissionDrainConfigVersion": ""}}, session=session,
     )
     if not changed.matched_count:
         raise HTTPException(409, "任务控制意图或旧运行归属已变化，请重新查询")
@@ -223,7 +225,9 @@ async def _finish_paused_blocked_run(repo, task, session):
                               "deletedAt": None, "resourceDeleted": {"$ne": True}},
         {"$set": {"nodeId": None, "status": "PAUSED", "pausedAt": timestamp,
                   "error": None, "restartRequested": False, "updatedAt": timestamp},
-         "$unset": {"blockedRecoveryAttempts": "", "blockedRecoveryNextAt": "", "closedReceipt": ""}},
+         "$unset": {"blockedRecoveryAttempts": "", "blockedRecoveryNextAt": "", "closedReceipt": "",
+                    "admissionDrainNodeId": "", "admissionDrainRequestedAt": "",
+                    "admissionDrainConfigVersion": ""}},
         session=session,
     )
     if not changed.matched_count:

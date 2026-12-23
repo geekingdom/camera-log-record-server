@@ -55,7 +55,7 @@ try {
     if (path === "/api/v1/auth/me") return json({ user: {
       id: "owner", username: "owner", displayName: "资源所有者", isAdmin: false,
       enabled: true, mustChangePassword: false,
-      scopes: ["tasks:read", "tasks:create", "tasks:write", "resources:write", "templates:read", "templates:write"],
+      scopes: ["tasks:read", "tasks:create", "tasks:write", "tasks:control", "resources:write", "templates:read", "templates:write"],
     } });
     if (path === "/api/v1/resources" && method === "GET") return json(pageOf([resource, offlineResource]));
     if (path === "/api/v1/tasks" && method === "GET") return json(pageOf([]));
@@ -90,9 +90,12 @@ try {
   assert.equal(await page.getByRole("option", { name: "SSH", exact: true }).getAttribute("aria-disabled"), "true");
   assert.equal(await page.getByRole("option", { name: "Telnet 设备", exact: true }).getAttribute("aria-disabled"), "true");
   assert.notEqual(await page.getByRole("option", { name: "Telnet 串口", exact: true }).getAttribute("aria-disabled"), "true");
-  assert.equal(await page.getByText("当前认证未成功，只能创建 Telnet 串口任务", { exact: true }).count(), 1);
+  const unavailableNotice = page.getByText("当前认证未成功，只能创建 Telnet 串口任务", { exact: true });
+  await unavailableNotice.waitFor({ state: "attached" });
+  assert.equal(await unavailableNotice.count(), 1);
   await page.getByRole("option", { name: "Telnet 串口", exact: true }).click();
-  credentialResponses.shift().resolve({ username: "owner-device-user", password: "owner-secret" });
+  // 切换为 Telnet 串口可能在网络资源凭据请求发起前完成；两种时序都不得影响关闭路径。
+  credentialResponses.shift()?.resolve({ username: "owner-device-user", password: "owner-secret" });
   await page.getByRole("dialog", { name: "新建采集任务" }).getByRole("button", { name: "关闭", exact: true }).click();
   await page.getByRole("dialog", { name: "新建采集任务" }).waitFor({ state: "hidden" });
 
@@ -108,7 +111,12 @@ try {
 
   // 首次打开由资源选择触发凭据读取，响应前只展示公开用户名，不能预先泄露密码。
   await openTaskEditor();
-  await page.waitForTimeout(100);
+  const autoStart = page.getByRole("checkbox", { name: "保存后立即启动", exact: true });
+  assert.equal(await autoStart.isChecked(), true, "新建任务默认必须勾选保存后立即启动");
+  // Element Plus 将原生 checkbox 视觉隐藏，点击可见标签才是用户实际取消路径。
+  await page.getByText("保存后立即启动", { exact: true }).click();
+  assert.equal(await autoStart.isChecked(), false, "创建者必须可以取消立即启动");
+  await page.waitForTimeout(500);
   assert.equal(credentialResponses.length, 1, "打开网络资源任务必须请求一次专用凭据接口");
   assert.equal(await page.getByLabel("用户名", { exact: true }).inputValue(), resource.username);
   assert.equal(await page.getByLabel("密码", { exact: true }).inputValue(), "");
@@ -142,9 +150,9 @@ try {
   await firstDraft.press("Enter");
   await page.getByRole("button", { name: "添加定时命令", exact: true }).click();
   const scheduledRow = page.locator(".schedule-edit-row");
-  await scheduledRow.getByLabel("命令", { exact: true }).fill(scheduledCommands[0].command);
-  await scheduledRow.getByLabel("执行总次数", { exact: true }).fill(String(scheduledCommands[0].totalExecutions));
-  await scheduledRow.getByLabel("间隔（秒）", { exact: true }).fill(String(scheduledCommands[0].intervalSeconds));
+  await scheduledRow.getByLabel("定时命令 1", { exact: true }).fill(scheduledCommands[0].command);
+  await scheduledRow.locator(".el-input-number input").nth(0).fill(String(scheduledCommands[0].totalExecutions));
+  await scheduledRow.locator(".el-input-number input").nth(1).fill(String(scheduledCommands[0].intervalSeconds));
   await page.getByRole("button", { name: "另存为模板", exact: true }).click();
   const prompt = page.getByRole("dialog", { name: "保存为命令模板" });
   await prompt.getByRole("textbox").fill("快捷私有模板");

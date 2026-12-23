@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -18,6 +19,8 @@ from pathlib import Path
 import psutil
 
 _STALL_SECONDS = 300
+_JOURNAL_COPY = "user.camera_logs.supervisor"
+_CONTAINER_IDENTITY_FILE = Path("/tmp/camera-logs-worker-supervisor/container-identity")
 
 @dataclass(frozen=True)
 class CleanupProgress:
@@ -67,6 +70,58 @@ def _pid_namespace() -> int | None:
         return None
 
 
+def _is_docker_container() -> bool:
+    """只在 Docker 容器中启用私有可写层证明，原生服务的 /tmp 绝不参与判死。"""
+    try:
+        return Path("/.dockerenv").is_file()
+    except OSError:
+        return False
+
+
+def _container_identity(*, path: Path = _CONTAINER_IDENTITY_FILE) -> str | None:
+    """取得容器可写层的随机身份，不能写入时宁可关闭跨 namespace 自愈。
+
+    ``LOG_ROOT`` 是可被多容器/多主机共享的持久卷，不能在其中放置这个证明。
+    相反，Docker 对同一个容器的 restart 会保留其可写层，而 recreate 或另一容器
+    没有该文件。身份不是锁，也不是数据库 owner；它只将旧 journal 与当前容器
+    绑定，配合 boot/PID namespace 跨代才可证明旧 child 已随容器停止。
+    """
+    if not _is_docker_container():
+        return None
+    try:
+        value = path.read_text(encoding="ascii").strip()
+        if len(value) == 64 and all(character in "0123456789abcdef" for character in value):
+            return value
+        return None
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeError):
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="ascii") as handle:
+            value = uuid.uuid4().hex + uuid.uuid4().hex
+            handle.write(value + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return value
+    except FileExistsError:
+        # 并发创建者已完成后只接受格式完整的随机值，半写绝不作为围栏证明。
+        try:
+            value = path.read_text(encoding="ascii").strip()
+            return value if len(value) == 64 and all(character in "0123456789abcdef" for character in value) else None
+        except (OSError, UnicodeError):
+            return None
+    except (OSError, UnicodeError):
+        return None
+
+
 def _identity(child: subprocess.Popen) -> dict[str, object]:
     return {
         "pid": child.pid,
@@ -75,6 +130,7 @@ def _identity(child: subprocess.Popen) -> dict[str, object]:
         "boot": _boot(),
         "machine": _machine(),
         "pidNamespace": _pid_namespace(),
+        "containerIdentity": _container_identity(),
     }
 
 
@@ -145,8 +201,17 @@ def _write_journal(settings, value: dict) -> None:
     try:
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, sort_keys=True)
+            encoded = json.dumps(value, sort_keys=True)
+            handle.write(encoded)
             handle.flush()
+            # 副本必须随相同 inode 原子发布及退役，绝不从上一代备份恢复旧进程身份。
+            if hasattr(os, "setxattr"):
+                raw = encoded.encode("utf-8")
+                try:
+                    os.setxattr(handle.fileno(), _JOURNAL_COPY, hashlib.sha256(raw).digest() + raw)
+                except OSError:
+                    # NFS 或只允许小扩展属性的文件系统仍沿用原子替换和 fsync。
+                    pass
             os.fsync(handle.fileno())
         os.replace(temporary, path)
         directory = os.open(path.parent, os.O_RDONLY)
@@ -162,13 +227,34 @@ def _write_journal(settings, value: dict) -> None:
 
 
 def _read_journal(settings) -> dict | None:
+    """主记录截断时仅采信同一文件的已校验副本，缺少证据仍禁止新建连接。"""
     try:
-        value = json.loads(_journal_path(settings).read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else {"phase": "CORRUPT"}
+        handle = _journal_path(settings).open("rb")
     except FileNotFoundError:
         return None
+    except OSError:
+        return {"phase": "CORRUPT"}
+    # 文件已打开，后续读取失败（包括扩展属性缺失）均不能当作首次启动。
+    try:
+        with handle:
+            raw = handle.read()
+            try:
+                value = json.loads(raw)
+                if isinstance(value, dict) and value.get("phase"):
+                    return value
+            except ValueError:
+                pass
+            if hasattr(os, "getxattr"):
+                backup = os.getxattr(handle.fileno(), _JOURNAL_COPY)
+                digest, payload = backup[:32], backup[32:]
+                if digest == hashlib.sha256(payload).digest():
+                    value = json.loads(payload)
+                    if isinstance(value, dict) and value.get("phase"):
+                        logging.getLogger(__name__).warning("监督状态正文损坏，使用同版本校验副本恢复")
+                        return value
     except (OSError, ValueError, TypeError):
         return {"phase": "CORRUPT"}
+    return {"phase": "CORRUPT"}
 
 
 def _clear_journal(settings) -> None:
@@ -178,8 +264,16 @@ def _clear_journal(settings) -> None:
         pass
 
 
-def child_process_state(journal: dict, *, host: str | None = None, boot: str | None = None) -> str:
-    """读取精确 OS 进程身份；心跳超时从不参与退出判断。"""
+def child_process_state(
+    journal: dict, *, host: str | None = None, boot: str | None = None,
+    pid_namespace: int | None = None, container_identity: str | None = None,
+) -> str:
+    """读取精确 OS 进程身份；只有同容器跨代证明可替代本地 PID 核验。
+
+    boot、PID namespace、flock、超时或数据库 owner 均不能单独证明 child 已退出。
+    只有正常运行时已写入 journal 的私有容器随机身份与当前可写层身份严格相同，
+    且 boot 或私有 PID namespace 已跨代，才说明 Docker restart 已终止旧 child。
+    """
     child = journal.get("child") if isinstance(journal, dict) else None
     if (
         not isinstance(child, dict)
@@ -188,11 +282,42 @@ def child_process_state(journal: dict, *, host: str | None = None, boot: str | N
     ):
         return "UNKNOWN"
     current_boot = boot or _boot()
-    if child.get("machine") and child["machine"] == _machine() and child.get("boot") != current_boot:
+    current_namespace = _pid_namespace() if pid_namespace is None else pid_namespace
+    current_container = _container_identity() if container_identity is None else container_identity
+    if (
+        child.get("machine")
+        and child["machine"] == _machine()
+        and isinstance(child.get("boot"), str)
+        and child["boot"]
+        and isinstance(current_boot, str)
+        and current_boot
+        and child["boot"] != current_boot
+    ):
         return "EXITED"  # 同一物理机已跨过内核启动代次，旧内核的 socket/进程不可能存活。
+    container_restarted = (
+        _is_docker_container() and isinstance(child.get("containerIdentity"), str)
+        and child["containerIdentity"] == current_container
+        and child.get("host") == (host or _host())
+        and isinstance(child.get("boot"), str)
+        and bool(child["boot"])
+        and isinstance(current_boot, str)
+        and bool(current_boot)
+        and (
+            child.get("boot") != current_boot
+            or (
+                child.get("pidNamespace") is not None
+                and current_namespace is not None
+                and child["pidNamespace"] != current_namespace
+            )
+        )
+    )
+    if container_restarted:
+        # 同一容器的 restart 会先终止全部旧 PID；这是唯一允许 machine 不可读时
+        # 跨 namespace 消费旧 child 的自围栏证明。
+        return "EXITED"
     if child.get("host") != (host or _host()) or child.get("boot") != current_boot:
         return "FOREIGN_HOST"
-    if child.get("pidNamespace") is not None and child["pidNamespace"] != _pid_namespace():
+    if child.get("pidNamespace") is not None and child["pidNamespace"] != current_namespace:
         return "FOREIGN_HOST"
     try:
         process = psutil.Process(child["pid"])

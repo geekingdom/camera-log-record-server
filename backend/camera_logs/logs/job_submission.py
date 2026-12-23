@@ -131,6 +131,16 @@ def _creator_snapshot(actor):
     return actor_id, {"createdBy": actor_id, "createdByName": str(name)}
 
 
+def _download_preference(current, files):
+    """优先就地读取最多的冻结正文，避免迁移后按片回传整小时。同量保留当前节点优先。"""
+    sizes = {current: 0} if current else {}
+    for file in files:
+        node = file.get("nodeId")
+        if node and file.get("status") in {"OPEN", "READY"}:
+            sizes[node] = sizes.get(node, 0) + max(0, file.get("bytes") or 0)
+    return sorted(sizes, key=sizes.__getitem__, reverse=True)
+
+
 async def submit_job(repo, actor, key, body, kind):
     """冻结目录水位、保护文件、发布作业与审计共享同一事务及固定幂等 ID。"""
     actor_id, creator = _creator_snapshot(actor)
@@ -162,7 +172,7 @@ async def submit_job(repo, actor, key, body, kind):
         preflight_unavailable = unavailable_sources(files, body) if kind == "DOWNLOAD" else []
         coordinator = task.get("nodeId") or files[0].get("nodeId")
         if kind == "DOWNLOAD":
-            coordinator = await choose_coordinator(repo, [task.get("nodeId"), *(file.get("nodeId") for file in files)])
+            coordinator = await choose_coordinator(repo, _download_preference(task.get("nodeId"), files))
         for file in files:
             if file["status"] not in ("OPEN", "READY"):
                 continue

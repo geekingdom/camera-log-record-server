@@ -25,3 +25,19 @@ describe("节点 Worker 重启 API", () => {
     expect(fetch.mock.calls[1][1].signal).toBe(abort.signal);
   });
 });
+
+describe("节点准入 API", () => {
+  it("停用仅以版本和准入状态提交，避免覆盖其它节点配置", async () => {
+    vi.stubGlobal("crypto", { randomUUID: () => "admission-key" });
+    vi.stubGlobal("sessionStorage", { getItem: () => null });
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ id: "node/a", accepting: false, version: 2 })));
+    vi.stubGlobal("fetch", fetch);
+
+    await settingsApi.updateNode("node/a", { version: 1, accepting: false });
+
+    expect(fetch.mock.calls[0][0]).toBe("/api/v1/admin/nodes/node%2Fa");
+    expect(fetch.mock.calls[0][1]).toEqual(expect.objectContaining({ method: "PATCH" }));
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ version: 1, accepting: false });
+    expect(new Headers(fetch.mock.calls[0][1].headers).get("Idempotency-Key")).toBe("admission-key");
+  });
+});

@@ -207,7 +207,7 @@ def test_node_registration_does_not_create_heartbeat_and_merges_live_status(clie
     assert offline.status_code == 200, offline.text
     assert offline.json()["items"] == [{
         "id": "edge-a", "url": "https://edge-a.example.test:8443", "capacity": 24,
-        "accepting": True, "version": 1, "registered": True, "online": False, "reportedAt": None, "workerRestart": None,
+        "accepting": True, "drainingTasks": 0, "version": 1, "registered": True, "online": False, "reportedAt": None, "workerRestart": None,
         "isGeneralNode": True, "resourceNetworks": [],
         "inputRateLimitMiB": 50,
         "writeLatencyLimitMs": 200,
