@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { ElMessage } from "element-plus";
 import { Activity, Archive, ChartLine, Edit3, Eye, FileArchive, History, KeyRound, Network, Plus, Search, Server, Trash2 } from "lucide-vue-next";
 import { api } from "../../shared/api";
+import { requireAdmissionAvailability } from "../../shared/admission";
 import { confirmAction } from "../../shared/confirm";
 import type { Resource, ResourceKind, ResourceMonitorState } from "../../shared/types";
 import AsyncView from "../../shared/AsyncView.vue";
@@ -25,6 +26,7 @@ const subSerialNumber = ref("");
 // 空值表示不限制；字符串保留 API 布尔查询的 true/false 原值。
 const hasCoredumps = ref<"true" | "false" | undefined>();
 const loading = ref(false); const editorOpen = ref(false); let generation = 0;
+let createGeneration = 0;
 const refreshError = ref("");
 let hasLoaded = false;
 let activeLoad: { key: string; controller: AbortController; promise: Promise<void> } | undefined;
@@ -179,7 +181,24 @@ function updateExplicitSelection(items: Resource[]) {
   if (!restoringSelection) replaceSelection(items);
 }
 function canCreateTask(resource: Resource) { return Boolean(props.canCreateTask && !resource.deletedAt); }
-function edit(resource?: Resource) { if (resource && !permitted(resource)) return; selectedResource.value = resource; editorOpen.value = true; }
+async function edit(resource?: Resource) {
+  if (resource) {
+    createGeneration += 1;
+    if (!permitted(resource)) return;
+  }
+  if (!resource) {
+    const current = ++createGeneration;
+    try {
+      await requireAdmissionAvailability();
+    } catch (error) {
+      if (current === createGeneration) ElMessage.warning(error instanceof Error ? error.message : "当前没有可接入的采集节点");
+      return;
+    }
+    if (current !== createGeneration) return;
+  }
+  selectedResource.value = resource;
+  editorOpen.value = true;
+}
 /**
  * 网络资源完成认证并创建成功后才在此询问是否继续建任务。权限仍以当前会话为准：
  * 取消只保留已创建资源；确认则复用资源列表的锁定入口，不能让新任务改绑其它资源。
@@ -268,6 +287,7 @@ watch(
 );
 watch(page, () => { clearSelection(true); void load(); });
 watch(() => [props.userId, props.isAdmin], ([userId, isAdmin], previous) => {
+  createGeneration += 1;
   if (previous && (userId !== previous[0] || isAdmin !== previous[1])) {
     showAll.value = true;
     onlyMine.value = false;
@@ -281,6 +301,7 @@ onMounted(() => {
   void load();
 });
 onBeforeUnmount(() => {
+  createGeneration += 1;
   generation += 1;
   activeLoad?.controller.abort();
   activeLoad = undefined;

@@ -126,7 +126,7 @@ async def _local_transition(db, task, desired, session):
     return changes, unset
 
 
-async def request_control(repo, task_id, desired, user, *, require_paused=False):
+async def request_control(repo, task_id, desired, user, *, require_paused=False, redispatch=False):
     """串行化同任务控制，事务重试复用固定操作 ID；不在 API 中打开设备连接。
 
     写任务声明版本使并发控制、领取和停止相互冲突。关联资源也实际递增声明版本，
@@ -136,8 +136,14 @@ async def request_control(repo, task_id, desired, user, *, require_paused=False)
     authorize(user, "tasks:control", task_id)
     if desired not in {"RUNNING", "STOPPED", "PAUSED"}:
         raise ValueError("不支持的任务控制状态")
+    if redispatch and (desired != "RUNNING" or require_paused):
+        raise ValueError("重新调度只能用于未归属的运行意图")
     identifier = new_id()
-    action = "resume" if require_paused else {"RUNNING": "start", "STOPPED": "stop", "PAUSED": "pause"}[desired]
+    action = {"RUNNING": "start", "STOPPED": "stop", "PAUSED": "pause"}[desired]
+    if redispatch:
+        action = "reschedule"
+    elif require_paused:
+        action = "resume"
 
     async def commit(session):
         db = repo.db
@@ -154,6 +160,16 @@ async def request_control(repo, task_id, desired, user, *, require_paused=False)
         await authorize_task_operation(repo, user, task, session=session)
         if task.get("deletedAt") is not None and desired != "STOPPED":
             raise HTTPException(409, "任务已删除，仅可查询已有日志")
+        # 节点停用、部署等安全收尾都会保留 RUNNING 意图，却解除节点归属并标记
+        # STOPPED。重新调度只能把此精确状态改为 PENDING，不能按普通启动重置
+        # 预算，也不能覆盖已领取、已停止或仍在隔离的任务。
+        is_redispatch_target = (task.get("status") == "STOPPED"
+                                and task.get("desiredState") == "RUNNING"
+                                and task.get("nodeId") is None)
+        if redispatch and not is_redispatch_target and not (
+                task.get("status") == "PENDING" and task.get("nodeId") is None
+                and task.get("desiredState") == "RUNNING"):
+            raise HTTPException(409, "仅可重新调度等待调度且未归属的运行任务")
         if desired == "RUNNING" and task.get("status") == "BLOCKED":
             raise HTTPException(409, "任务阻塞，必须使用重新启动或隔离确认")
         if require_paused and task.get("status") == "WAITING_DEVICE":
@@ -182,7 +198,17 @@ async def request_control(repo, task_id, desired, user, *, require_paused=False)
             return operation
         if desired != "STOPPED" and not (desired == "PAUSED" and task.get("status") == "WAITING_DEVICE"):
             await _guard_resources(db, task, session)
-        previous = await _previous_operation(db, task, desired, session)
+        if redispatch:
+            # 重复点击只复用本次重新调度操作；遗留 start 操作既不能堆积，也不能
+            # 在用户停止后保持可见的待完成状态。
+            previous = await db.operations.find_one({
+                "id": task.get("controlOperationId"), "taskId": task_id,
+                "desiredState": "RUNNING", "action": "reschedule", "status": "PENDING",
+            }, session=session)
+            if not is_redispatch_target and not previous:
+                raise HTTPException(409, "任务调度状态已变化，请刷新")
+        else:
+            previous = await _previous_operation(db, task, desired, session)
         # 继续请求一经接受，desiredState 已是 RUNNING。仅重放确由 resume 建立的
         # 当前操作，避免把任意运行任务上的 resume 误当作第一次有效继续。
         if require_paused and previous and previous.get("action") == "resume" and task["protocol"] in {"SSH", "TELNET_DEVICE"}:
@@ -194,10 +220,14 @@ async def request_control(repo, task_id, desired, user, *, require_paused=False)
             return previous
 
         changes, unset = await _local_transition(db, task, desired, session)
+        if redispatch:
+            # 显式可见地从 STOPPED 进入 PENDING，调度器仍以原有领取事务决定节点和
+            # 新物理运行；本控制接口不接管连接、锁或运行记录。
+            changes["status"] = "PENDING"
         # 自动恢复等待领取时暂停会清除已结束的物理 run，先保留旧版本的预算周期。
         if task.get("scheduledBudgetRunId") or task.get("runId"):
             changes["scheduledBudgetRunId"] = task.get("scheduledBudgetRunId") or task["runId"]
-        if (desired == "RUNNING" and not require_paused
+        if (desired == "RUNNING" and not require_paused and not redispatch
                 and task["status"] not in {"PAUSED", "WAITING_DEVICE"}
                 and (task["desiredState"] != "RUNNING" or task["status"] in {"STOPPED", "ERROR"})):
             # 只登记新周期意图；旧实例收尾前仍使用旧预算，领取事务成功才真正切换。
@@ -213,8 +243,11 @@ async def request_control(repo, task_id, desired, user, *, require_paused=False)
                      "createdAt": timestamp}
         if operation["status"] == "SUCCEEDED":
             operation["completedAt"] = timestamp
+        pending_query = {"taskId": task_id, "status": "PENDING"}
+        if not redispatch:
+            pending_query["desiredState"] = {"$ne": desired}
         await db.operations.update_many(
-            {"taskId": task_id, "desiredState": {"$ne": desired}, "status": "PENDING"},
+            pending_query,
             {"$set": {"status": "CANCELLED", "completedAt": timestamp}}, session=session,
         )
         await db.operations.insert_one(operation, session=session)
@@ -224,6 +257,9 @@ async def request_control(repo, task_id, desired, user, *, require_paused=False)
         if desired in {"STOPPED", "PAUSED"}:
             unset["resumeWaiting"] = ""
         query = {"id": task_id}
+        if redispatch:
+            # 迟到的重新调度不能把并发领取或人工停止后的后继状态重新写回排队。
+            query.update({"status": "STOPPED", "desiredState": "RUNNING", "nodeId": None})
         if desired != "STOPPED":
             query.update({"deletedAt": None, "resourceDeleted": {"$ne": True}})
         update = {"$set": changes}

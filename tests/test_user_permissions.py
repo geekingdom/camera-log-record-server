@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 from camera_logs.common.config import Settings
+from camera_logs.common.database import now
 from camera_logs.main import create_app
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
@@ -100,6 +101,12 @@ def test_ordinary_user_keeps_configured_write_scopes_without_resource_range(clie
     """资源范围已取消，普通用户仍必须具备对应写入 scope。"""
     seed_resource(client, "allowed")
     operator_session(client)
+    # 该用例断言普通用户的 tasks:create 权限，显式提供可接入节点而不影响同文件
+    # 只验证读取/授权边界的预置历史数据。
+    client.portal.call(client.app.state.repo.db.nodes.insert_one, {
+        "id": "permissions-admission-node", "heartbeat": now(), "accepting": True,
+        "diskPercent": 10, "capacity": 200, "capabilities": {"coredumpNfs": True},
+    })
 
     created = client.post("/api/v1/tasks", json={
         "name": "new allowed task", "description": "", "protocol": "SSH", "ip": "192.0.2.10", "port": 22,

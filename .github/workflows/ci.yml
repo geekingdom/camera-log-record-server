@@ -54,6 +54,10 @@ jobs:
         run: python scripts/verify_node_auto_failover.py --isapi-test-port 18089
       - name: 验证唯一Worker精确围栏后的原节点自动恢复
         run: python scripts/verify_node_auto_failover.py --isapi-test-port 18089 --single-node-fallback
+      - name: 验证停用节点后遗留任务冷启动接管及单节点恢复
+        run: |
+          python scripts/verify_node_auto_failover.py --isapi-test-port 18089 --disable
+          python scripts/verify_node_auto_failover.py --isapi-test-port 18089 --disable --single-node-fallback
       - name: 验证默认命令模板唯一切换与审计事务
         run: python scripts/verify_default_template_mongo.py
       - name: 验证模板软删除同名重建与旧索引升级

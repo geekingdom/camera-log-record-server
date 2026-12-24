@@ -1,23 +1,48 @@
 """正式 API 回归：任务幂等创建、敏感字段隔离、模板快照和启停契约。"""
 import pytest
 from camera_logs.common.config import Settings
+from camera_logs.common.database import now
 from camera_logs.main import create_app
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from mongomock_motor import AsyncMongoMockClient
 
 
-@pytest.fixture
-def client(tmp_path):
+def _fixture_client(tmp_path):
+    """创建带固定认证资源的 API 测试库；节点是否预置由调用 fixture 明确选择。"""
     settings = Settings(bootstrap_token="test-admin-token", encryption_key=Fernet.generate_key().decode(),
                         log_root=tmp_path, node_id="test", start_background=False)
-    with TestClient(create_app(settings, AsyncMongoMockClient().camera_logs)) as client:
-        client.headers["Authorization"] = "Bearer test-admin-token"
-        client.portal.call(client.app.state.repo.db.resources.insert_one, {
-            "id": "fixture-device", "name": "测试设备", "kind": "HIKVISION_NETWORK",
-            "ip": "127.0.0.1", "model": "test-model", "subSerialNumber": "test-serial",
-            "authenticatedAt": "2026-09-08T00:00:00Z", "healthStatus": "ONLINE"})
-        yield client
+    return TestClient(create_app(settings, AsyncMongoMockClient().camera_logs))
+
+
+def _prepare_client(client, *, add_admission_node: bool):
+    """写入各 API 回归共用的认证资源，并按需添加可接入节点。"""
+    client.headers["Authorization"] = "Bearer test-admin-token"
+    if add_admission_node:
+        client.portal.call(client.app.state.repo.db.nodes.insert_one, {
+            "id": "test-admission-node", "heartbeat": now(), "accepting": True,
+            "diskPercent": 10, "capacity": 200, "capabilities": {"coredumpNfs": True},
+        })
+    client.portal.call(client.app.state.repo.db.resources.insert_one, {
+        "id": "fixture-device", "name": "测试设备", "kind": "HIKVISION_NETWORK",
+        "ip": "127.0.0.1", "model": "test-model", "subSerialNumber": "test-serial",
+        "authenticatedAt": "2026-09-08T00:00:00Z", "healthStatus": "ONLINE"})
+
+
+@pytest.fixture
+def base_client(tmp_path):
+    """不预置采集节点的基础 API fixture，供节点管理与无节点语义专项复用。"""
+    with _fixture_client(tmp_path) as result:
+        _prepare_client(result, add_admission_node=False)
+        yield result
+
+
+@pytest.fixture
+def client(tmp_path):
+    """常规 API 创建回归使用的显式可接入节点 fixture。"""
+    with _fixture_client(tmp_path) as result:
+        _prepare_client(result, add_admission_node=True)
+        yield result
 
 
 @pytest.fixture

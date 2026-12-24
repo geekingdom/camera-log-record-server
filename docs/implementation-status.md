@@ -1,5 +1,11 @@
 # 当前状态总表
 
+## 节点停用与部署遗留任务恢复、创建准入
+
+- tasks/scheduler、resources/lifecycle 和 health 拆分维护队列，旧版仍期望运行且已释放节点的任务由新调度器自动领取。node/creation_admission 与创建事务共享准入规则。
+- 真实 MongoDB 副本集验证维护慢写期间领取、重入初始化和 3 个部分索引首/续页。实际 Worker 回环 SSH 验证停用 A 后新调度器接管到 B、唯一节点重新启用、旧预算延续及新旧归档归属。另在隔离库验证 64 条待恢复记录、16 条主动停止记录、240 条删除记录，只有 64 条被领取，无设备建连。
+- 公开准入查询及创建事务、等待调度与重新调度见 tasks/api、tasks/control、TaskList 和 tests/test_creation_admission.py。后端全量 2636 项、Ruff、前端 317 项和构建、浏览器新增拦截与实时日志下载、100 并发 3 轮订阅验证通过。提交后的 CI 以同一提交号的 Actions 记录为准。待公司环境更新 API 与全部节点后核对旧任务、设备连通及实际 NFS。
+
 ## Coredump 装配与跨会话证据
 
 - `collection/collector.py` 透传资源开关，`runtime_monitors.py` 限频报告装配失败并在当前会话重试。`coredump_lease.py` 防止旧会话覆盖新结果。`resources/api.py`、`monitor_state.py` 核对本次启用时间、会话与时效，避免已释放的租约掩盖新失败。

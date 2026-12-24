@@ -3,7 +3,7 @@
 from camera_logs.common.database import now
 from camera_logs.common.security import actor
 from camera_logs.logs.maintenance import get_retention_days
-from test_api import client  # noqa: F401
+from test_api import base_client as client  # noqa: F401
 
 
 def test_platform_settings_have_default_version_and_detect_conflict(client):  # noqa: F811

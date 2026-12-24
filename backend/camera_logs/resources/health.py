@@ -324,24 +324,41 @@ async def _transition_identity_task(repo, task, resource_id, identity, timestamp
                                                                "$unset": {"runId": "", "sessionId": ""}}, session=session)
         return
     await repo.db.tasks.update_one({"id": task["id"]}, {"$set": update}, session=session)
+
+
 async def reconcile_authorized_recoveries(repo):
-    """调度周期消费已获用户授权但尚在收尾的恢复标记，用户停止会先原子清除标记。"""
-    async for resource in repo.db.resources.find({"kind": "HIKVISION_NETWORK", "deletedAt": None,
-                                                   "healthStatus": "ONLINE"}):
-        async for task in repo.db.tasks.find({**task_resource_query(resource["id"]), "desiredState": "STOPPED",
-                                              "resourceHealthRecovery.authorizedAt": {"$exists": True}}):
-            await _consume_authorized_recovery(repo, resource["id"], task["id"])
+    """直接轮转有授权的停止任务，避免按全部在线设备逐个查询关联任务。"""
+    cursor = getattr(repo, "_authorized_recovery_cursor", None)
+    query = {"desiredState": "STOPPED", "nodeId": None, "deletedAt": None,
+             "resourceDeleted": {"$ne": True}, "resourceHealthRecovery.authorizedAt": {"$exists": True}}
+    fields = {"id": 1, "resourceId": 1, "resourceHealthRecovery.resourceId": 1}
+    if cursor:
+        query["id"] = {"$gt": cursor}
+    found = False
+    async for task in repo.db.tasks.find(query, fields).sort("id", 1).limit(100):
+        found = True
+        repo._authorized_recovery_cursor = task["id"]
+        resource_id = task.get("resourceId")
+        if not resource_id or (task.get("resourceHealthRecovery") or {}).get("resourceId") != resource_id:
+            continue
+        try:
+            await _consume_authorized_recovery(repo, resource_id, task["id"])
+        except Exception:
+            logger.exception("已授权任务恢复失败 task=%s", task["id"])
+    if not found:
+        repo._authorized_recovery_cursor = None
 
 
 async def _consume_authorized_recovery(repo, resource_id, task_id):
     """事务内同时声明在线资源和任务标记，避免迟到失败将任务错误恢复为运行。"""
     async def commit(session):
         resource = await repo.db.resources.find_one_and_update(
-            {"id": resource_id, "deletedAt": None, "healthStatus": "ONLINE"},
+            {"id": resource_id, "kind": "HIKVISION_NETWORK", "deletedAt": None, "healthStatus": "ONLINE"},
             {"$inc": {"healthConsumeClaim": 1}}, session=session)
         if resource is None:
             return False
-        task = await repo.db.tasks.find_one({"id": task_id, "desiredState": "STOPPED",
+        task = await repo.db.tasks.find_one({"id": task_id, "desiredState": "STOPPED", "resourceId": resource_id,
+                                             "deletedAt": None, "resourceDeleted": {"$ne": True},
                                              "resourceHealthRecovery.resourceId": resource_id,
                                              "resourceHealthRecovery.authorizedAt": {"$exists": True}}, session=session)
         if task is None or task.get("protocol") == "TELNET_SERIAL" or task.get("nodeId") is not None \

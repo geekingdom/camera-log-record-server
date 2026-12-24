@@ -28,6 +28,7 @@ from verify_cross_worker_ssh_resume import (
     operation,
     stop,
     verify_session_log,
+    wait_admissible_node,
     wait_ready,
     wait_task,
 )
@@ -141,6 +142,7 @@ async def main(isapi_test_port=80, *, remote_restart=False):
                     },
                 )
                 registered.raise_for_status()
+                await wait_admissible_node(database, node_id)
                 resource = await client.post(
                     "/api/v1/resources",
                     headers={"Idempotency-Key": "sigterm-resource-" + uuid4().hex},

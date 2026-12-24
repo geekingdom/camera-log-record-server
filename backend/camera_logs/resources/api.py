@@ -20,6 +20,7 @@ from camera_logs.coredumps.presence import (
     visible_coredump_query,
 )
 from camera_logs.coredumps.resource_identity import reassociate_coredump_history
+from camera_logs.node.creation_admission import require_admission
 from camera_logs.resources.address_claim import claim_address
 from camera_logs.resources.authentication import DeviceOfflineError, authenticate_network_resource
 from camera_logs.resources.authentication_records import (
@@ -360,6 +361,7 @@ def install_resource_routes(app, repo, listing):
             """认证和加密只执行在事务外，Mongo 驱动重试不会重新请求设备。"""
             if await repo().db.resources.find_one({"ip": body.ip, "deletedAt": None}):
                 raise HTTPException(409, "该网络地址已存在设备资源，请使用已有资源")
+            await require_admission(repo(), [{"resourceIp": body.ip}])
             metadata = await _verified_metadata(body)
             document = {"id": identifier, "name": body.name, "description": body.description, "kind": body.kind, "ip": body.ip,
                         "version": 1, "createdAt": now(), "updatedAt": now(),
@@ -375,6 +377,7 @@ def install_resource_routes(app, repo, listing):
             return document
 
         async def reserve(document, session):
+            await require_admission(repo(), [{"resourceIp": document["ip"]}], session)
             await claim_active_user_for_resource_write(repo().db, user["id"], session)
             await validate_share_users(repo(), document.get("sharedUserIds", []), session=session)
             await claim_address(repo(), document, session)

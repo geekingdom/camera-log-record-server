@@ -51,6 +51,8 @@ export interface UserPage { items: SessionUser[]; total: number; page: number; p
 export interface IpPolicy { version: number; enabled: boolean; clientIp: string; rules: { label: string; network: string; scopes: string[] }[]; }
 export interface LogGapFragment { fileId: string; sessionId?: string; start: number; end: number; }
 export interface LogGapCatalog { items: LogGapFragment[]; nextCursor: string | null; unrecoverable: { reason: string; message: string }[]; }
+/** 当前登录用户可否将新资源或任务交给正常采集节点。reason 为服务端中文说明。 */
+export interface AdmissionAvailability { available: boolean; reason: string; }
 /** 编辑器补全只消费全局命令的公开文本与说明，不耦合管理员配置的版本字段。 */
 export interface CommonCommandSuggestion { id: string; command: string; description: string; }
 
@@ -197,6 +199,7 @@ function pick(source: object, fields: string[]) {
   );
 }
 export const api = {
+  admissionAvailability: () => request<AdmissionAvailability>("/admission/availability"),
   /** 任务与模板编辑器按当前输入查询启用的全局常用命令，供用户选择或继续自定义。 */
   commonCommands: (queryText: string, signal?: AbortSignal) => {
     const params = new URLSearchParams({ page: "1", pageSize: "20" });
@@ -352,6 +355,11 @@ export const api = {
       method: "POST",
       headers: { "Idempotency-Key": idempotencyKey() },
     }),
+  /** 等待调度的无归属运行任务复用启动接口重新提交调度，服务端保持原定时命令预算。 */
+  reschedule: (id: string) => request<unknown>(`/tasks/${id}/start?reschedule=true`, {
+    method: "POST",
+    headers: { "Idempotency-Key": idempotencyKey() },
+  }),
   restartBlocked: (id: string, body: { confirmIsolation?: boolean; evidence?: string } = {}) =>
     request<unknown>(`/tasks/${id}/restart`, {
       method: "POST",

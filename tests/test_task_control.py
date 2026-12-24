@@ -97,6 +97,54 @@ def test_auto_start_creation_commits_task_mapping_operation_and_audits(client):
     assert client.portal.call(repo.db.tasks.count_documents, {"name": task["name"]}) == 1
 
 
+def test_waiting_task_can_reschedule_without_resetting_budget_or_isolation(client):
+    """安全释放后的等待任务仅重新提交调度，预算锚、运行证据和无归属隔离均不被改写。"""
+    task = _create_task(client)
+    _set_task(client, task["id"], status="STOPPED", desiredState="RUNNING", nodeId=None,
+              runId="deployment-run", generation=4, scheduledBudgetRunId="deployment-run")
+    repo = client.app.state.repo
+    client.portal.call(repo.db.runs.insert_one, {"id": "deployment-run", "endedAt": now()})
+    client.portal.call(repo.db.budgets.insert_one, {"_id": "deployment-run:periodic", "attempts": 2})
+    client.portal.call(repo.db.operations.insert_one, {
+        "id": "stale-start", "taskId": task["id"], "desiredState": "RUNNING",
+        "action": "start", "actor": "bootstrap", "status": "PENDING", "createdAt": now(),
+    })
+
+    response = client.post(f"/api/v1/tasks/{task['id']}/start?reschedule=true")
+
+    assert response.status_code == 202, response.text
+    operation = _operation(client, response.json()["id"])
+    assert (operation["action"], operation["desiredState"], operation["status"]) == ("reschedule", "RUNNING", "PENDING")
+    repeated = client.post(f"/api/v1/tasks/{task['id']}/start?reschedule=true")
+    assert repeated.status_code == 202 and repeated.json()["id"] == operation["id"]
+    assert client.portal.call(repo.db.operations.find_one, {"id": "stale-start"})["status"] == "CANCELLED"
+    current = _task(client, task["id"])
+    assert (current["status"], current["desiredState"], current["nodeId"], current["runId"]) == (
+        "PENDING", "RUNNING", None, "deployment-run"
+    )
+    stored = client.portal.call(repo.db.tasks.find_one, {"id": task["id"]})
+    assert stored["scheduledBudgetRunId"] == "deployment-run"
+    assert "scheduledBudgetResetPending" not in stored
+    assert client.portal.call(repo.db.budgets.find_one, {"_id": "deployment-run:periodic"})["attempts"] == 2
+    stopped = _control(client, task["id"], "stop")
+    assert stopped.status_code == 202
+    assert _operation(client, operation["id"])["status"] == "CANCELLED"
+    assert _task(client, task["id"])["desiredState"] == "STOPPED"
+
+
+@pytest.mark.parametrize("status,desired,node_id", [
+    ("STOPPED", "STOPPED", None), ("PENDING", "RUNNING", None), ("STOPPED", "RUNNING", "node-a"),
+])
+def test_reschedule_rejects_non_waiting_state(client, status, desired, node_id):
+    """重新调度不允许替代启动、接管已有节点或绕过仍在隔离中的状态。"""
+    task = _create_task(client)
+    _set_task(client, task["id"], status=status, desiredState=desired, nodeId=node_id)
+    response = client.post(f"/api/v1/tasks/{task['id']}/start?reschedule=true")
+    assert response.status_code == 409
+    current = _task(client, task["id"])
+    assert (current["status"], current["desiredState"], current.get("nodeId")) == (status, desired, node_id)
+
+
 def test_running_ssh_pause_stays_pending_until_worker_releases_connection(client):
     """运行中的 SSH 暂停只记录意图；连接未释放前操作不能提前成功。"""
     task = _create_task(client)

@@ -1,7 +1,7 @@
 """节点软删除须保留历史目录，并在重试、陈旧版本和活动任务下保持一致。"""
 # ruff: noqa: F811
 from camera_logs.common.database import now
-from test_api import client  # noqa: F401
+from test_api import base_client as client  # noqa: F401
 
 
 def test_delete_discovered_node_hides_heartbeat_but_preserves_history(client):

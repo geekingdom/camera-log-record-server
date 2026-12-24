@@ -8,7 +8,7 @@ import { confirmAction } from "../../shared/confirm";
 import type { Task } from "../../shared/types";
 import AsyncView from "../../shared/AsyncView.vue";
 import { applicableTaskActions, availableTaskActions, type TaskAction } from "./taskActions";
-import { taskStatusLabel, taskStatusTone } from "./taskStatus";
+import { taskRuntimeStatusHint, taskRuntimeStatusLabel, taskStatusTone } from "./taskStatus";
 import { canManageSharedResourceRecord } from "../../shared/ownership";
 import { runSequentially, type BulkOperationEntry } from "../../shared/bulkOperations";
 import CreatorFilter from "../../shared/CreatorFilter.vue";
@@ -43,7 +43,7 @@ const protocolLabels: Record<string, string> = {
   TELNET_DEVICE: "Telnet 设备",
   TELNET_SERIAL: "Telnet 串口",
 };
-const taskActions: TaskAction[] = ["start", "restart", "stop", "pause", "resume"];
+const taskActions: TaskAction[] = ["start", "reschedule", "restart", "stop", "pause", "resume"];
 
 function label(value: string | undefined, labels: Record<string, string>) {
   return labels[value ?? ""] ?? value ?? "未知";
@@ -106,7 +106,7 @@ watch(
   () => { void reconcileSelection(props.items); },
 );
 function applicable(action: TaskAction) { return applicableTaskActions(selected.value, action); }
-function actionLabel(action: TaskAction) { return ({ start: "启动", restart: "重新启动", stop: "停止", pause: "暂停", resume: "继续" } as const)[action]; }
+function actionLabel(action: TaskAction) { return ({ start: "启动", reschedule: "重新调度", restart: "重新启动", stop: "停止", pause: "暂停", resume: "继续" } as const)[action]; }
 function openBlockedRestart(task: Task) {
   if (!props.canControl || !owns(task) || busy(task) || !showsAction(task, "restart")) return;
   blockedRestartTask.value = task;
@@ -124,6 +124,7 @@ async function applySelected(action: TaskAction) {
   const skipped = frozenSkipped.map(item => ({ ...item, status: "skipped" as const }));
   const submitted = await runSequentially(frozenApplicable, async (id) => {
     if (action === "restart") await api.restartBlocked(id);
+    else if (action === "reschedule") await api.reschedule(id);
     else await api.operation(id, action);
   }, {
     shouldContinue: () => mounted && pageGeneration === generation,
@@ -186,13 +187,16 @@ onBeforeUnmount(() => { mounted = false; pageGeneration += 1; });
 // pendingIds 以任务 ID 隔离，避免某一行提交操作时误禁用其它任务。
 async function state(
   task: Task,
-  action: "start" | "stop" | "pause" | "resume",
+  action: "start" | "reschedule" | "stop" | "pause" | "resume",
 ) {
   if (!props.canControl || deleting.value || !owns(task) || busy(task)) return;
-  if (!await confirmAction(`确认${action === "start" ? "启动" : action === "stop" ? "停止" : action === "pause" ? "暂停" : "继续"}任务“${task.name}”吗？`, "确认任务操作")) return;
+  const label = actionLabel(action);
+  const detail = action === "reschedule" ? "将保留原有定时命令预算，只重新提交等待调度的运行意图" : "";
+  if (!await confirmAction(`确认${label}任务“${task.name}”吗？${detail}`, "确认任务操作")) return;
   pendingIds.value = new Set(pendingIds.value).add(task.id);
   try {
-    await api.operation(task.id, action);
+    if (action === "reschedule") await api.reschedule(task.id);
+    else await api.operation(task.id, action);
     ElMessage.success(`${task.name} 操作请求已提交`);
     emit("changed");
   } catch (error) {
@@ -262,10 +266,12 @@ const rows = computed(() => props.items);
     >
     <el-table-column label="状态" prop="status" sortable="custom" width="120"
       ><template #default="{ row }"
-        ><el-tag
-          size="small"
-          :type="row.deletedAt ? 'info' : taskStatusTone(row.status)"
-          >{{ row.deletedAt ? "已删除" : taskStatusLabel(row.status) }}</el-tag
+        ><el-tooltip :disabled="!taskRuntimeStatusHint(row)" :content="taskRuntimeStatusHint(row)"
+          ><el-tag
+            size="small"
+            :type="row.deletedAt ? 'info' : taskStatusTone(row.status)"
+            >{{ row.deletedAt ? "已删除" : taskRuntimeStatusLabel(row) }}</el-tag
+          ></el-tooltip
         ></template
       ></el-table-column
     >
@@ -300,6 +306,15 @@ const rows = computed(() => props.items);
             aria-label="启动任务"
             :disabled="busy(row)"
             @click="state(row, 'start')"
+        /></el-tooltip>
+        <el-tooltip v-if="props.canControl && owns(row) && showsAction(row, 'reschedule')" content="等待调度：保留原有命令预算并重新提交调度"
+          ><el-button
+            text
+            type="warning"
+            :icon="RotateCcw"
+            aria-label="重新调度任务"
+            :disabled="busy(row)"
+            @click="state(row, 'reschedule')"
         /></el-tooltip>
         <el-tooltip v-if="props.canControl && owns(row) && showsAction(row, 'restart')" :content="`重新启动任务 · ID: ${row.id}`"
           ><el-button

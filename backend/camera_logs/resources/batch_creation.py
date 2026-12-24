@@ -17,6 +17,7 @@ from camera_logs.common.database import now, public
 from camera_logs.common.models import new_id
 from camera_logs.common.security import actor, authorize
 from camera_logs.coredumps.resource_identity import reassociate_coredump_history
+from camera_logs.node.creation_admission import require_admission
 from camera_logs.resources.address_claim import claim_address
 from camera_logs.resources.authentication import DeviceOfflineError, authenticate_network_resource
 from camera_logs.resources.authentication_records import record_authentication
@@ -117,6 +118,8 @@ def install_batch_creation_route(app, repo):
         if existing is not None:
             return {"items": [public(item) for item in existing]}
 
+        targets = [{"resourceIp": item.ip} for item in body.items]
+        await require_admission(repo(), targets)
         semaphore = asyncio.Semaphore(_AUTHENTICATION_CONCURRENCY)
         checks = await asyncio.gather(*[
             _authenticate_item(index, item, semaphore) for index, item in enumerate(body.items)
@@ -141,6 +144,7 @@ def install_batch_creation_route(app, repo):
             previous = await _confirmed_items(repo().db, digest, user["id"], key, session=session)
             if previous is not None:
                 return previous
+            await require_admission(repo(), targets, session)
             await claim_active_user_for_resource_write(repo().db, user["id"], session)
             for document in documents:
                 await validate_share_users(repo(), document.get("sharedUserIds", []), session=session)

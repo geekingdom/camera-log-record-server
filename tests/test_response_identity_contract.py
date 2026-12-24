@@ -57,8 +57,15 @@ def test_actual_task_control_and_manual_command_contract(client):
     task_id = created.json()["id"]
     operation = client.post(f"/api/v1/tasks/{task_id}/start")
     assert_response(client, "POST /api/v1/tasks/{task_id}/start", operation)
-    assert_response(client, "GET /api/v1/operations/{identifier}", client.get(f"/api/v1/operations/{operation.json()['id']}"))
     repo = client.app.state.repo
+    client.portal.call(repo.db.tasks.update_one, {"id": task_id}, {"$set": {
+        "status": "STOPPED", "desiredState": "RUNNING", "nodeId": None,
+        "runId": "released-run", "generation": 1,
+    }})
+    rescheduled = client.post(f"/api/v1/tasks/{task_id}/start?reschedule=true")
+    assert_response(client, "POST /api/v1/tasks/{task_id}/start", rescheduled)
+    assert rescheduled.json()["action"] == "reschedule"
+    assert_response(client, "GET /api/v1/operations/{identifier}", client.get(f"/api/v1/operations/{operation.json()['id']}"))
     client.portal.call(repo.db.tasks.update_one, {"id": task_id}, {"$set": {
         "status": "COLLECTING", "desiredState": "RUNNING", "runId": "run", "sessionId": "session", "nodeId": "test",
     }})

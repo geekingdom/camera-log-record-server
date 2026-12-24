@@ -59,6 +59,11 @@ async def main():
             async with app.router.lifespan_context(app), httpx.AsyncClient(transport=transport, base_url="http://verify") as client:
                 owner, target, other = await create_user(client, "owner"), await create_user(client, "target"), await create_user(client, "other")
                 database = app.state.repo.db
+                # 任务创建竞争使用独立随机库，临时准入节点不会写入共享环境。
+                await database.nodes.insert_one({
+                    "id": "temporary-user-deletion-node", "heartbeat": now(), "diskPercent": 10,
+                    "accepting": True, "capacity": 200, "capabilities": {"coredumpNfs": True},
+                })
                 await database.resources.insert_one({"id": "resource", "ip": "192.0.2.250", "kind": "SERIAL_SERVER", "version": 1,
                                                      "createdBy": owner["id"], "createdByName": owner["displayName"]})
                 await database.resource_addresses.insert_one({"_id": "192.0.2.250", "resourceId": "resource"})

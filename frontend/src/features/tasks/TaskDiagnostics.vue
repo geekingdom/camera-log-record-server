@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 只读状态详情直接使用列表最新快照，不另建连接，也不推断设备是否已解锁。
 import type { Task } from "../../shared/types";
-import { taskStatusLabel, taskStatusTone } from "./taskStatus";
+import { taskRuntimeStatusLabel, taskStatusTone } from "./taskStatus";
 
 defineProps<{ task?: Task }>();
 const open = defineModel<boolean>({ default: false });
@@ -23,7 +23,7 @@ function timestamp(value?: string) {
     <div v-if="task" class="task-diagnostics">
       <div class="diagnostic-heading">
         <h2>{{ task.name }}</h2>
-        <el-tag :type="taskStatusTone(task.status)">{{ taskStatusLabel(task.status) }}</el-tag>
+        <el-tag :type="taskStatusTone(task.status)">{{ taskRuntimeStatusLabel(task) }}</el-tag>
       </div>
       <dl>
         <dt>连接地址</dt><dd>{{ task.ip }}:{{ task.port }}</dd>

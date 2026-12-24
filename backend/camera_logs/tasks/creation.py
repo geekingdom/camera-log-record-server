@@ -9,7 +9,9 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from camera_logs.common import audited_mutations
 from camera_logs.common.database import now
 from camera_logs.common.models import new_id
+from camera_logs.node.creation_admission import require_admission
 from camera_logs.resources.health_policy import resource_health_blocks_task
+from camera_logs.tasks.claim import requires_coredump_nfs
 from camera_logs.users.write_gate import claim_active_user_for_resource_write
 
 
@@ -90,6 +92,9 @@ async def create_task(repo, user, key, payload, prepare):
             return current
         await claim_active_user_for_resource_write(repo.db, actor, session)
         claimed = await _claim_resources(repo.db, document, session)
+        resource = claimed[document["resourceId"]]
+        await require_admission(repo, [{"resourceIp": resource.get("ip"),
+                                        "requiresNfs": requires_coredump_nfs(document, resource)}], session)
         timestamp = now()
         task = document.copy()
         if task.pop("useResourceCredentials", False) and task["protocol"] != "TELNET_SERIAL":

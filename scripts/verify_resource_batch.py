@@ -10,6 +10,7 @@ from uuid import uuid4
 import httpx
 from camera_logs.common import audited_mutations
 from camera_logs.common.config import Settings
+from camera_logs.common.database import now
 from camera_logs.main import create_app
 from cryptography.fernet import Fernet
 from pymongo import AsyncMongoClient
@@ -187,6 +188,11 @@ async def main() -> None:
         app = create_app(settings, mongo[database_name])
         async with app.router.lifespan_context(app):
             repo, calls = app.state.repo, []
+            # 随机验证库无真实 Worker；临时节点只用于新建准入，finally 会删除整库。
+            await repo.db.nodes.insert_one({
+                "id": "temporary-batch-creation-node", "heartbeat": now(), "diskPercent": 10,
+                "accepting": True, "capacity": 200, "capabilities": {"coredumpNfs": True},
+            })
 
             async def authenticated(**kwargs):
                 calls.append(kwargs["ip"])

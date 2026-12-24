@@ -470,6 +470,29 @@ def deploy_worker_with_recovery(prefix, timeout, *, build=True, journal=None):
         return _deploy_worker_with_recovery(prefix, timeout, build=build, journal=journal)
 
 
+def worker_runtime_diagnostic(prefix, deadline):
+    """只读确认 Worker 容器内安装的监控接口；诊断异常不干预采集或部署恢复。"""
+    code = '''import inspect, json
+from camera_logs.collection.collector import Collector
+parameter = inspect.signature(Collector.start_coredump_monitor).parameters.get("monitor_enabled")
+print(json.dumps({"monitorEnabledKeywordOnly": bool(parameter and parameter.kind is inspect.Parameter.KEYWORD_ONLY)}))'''
+    try:
+        result = _run([*prefix, "exec", "-T", "worker", "python", "-c", code], deadline)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return "无法读取 Worker 容器内的 Coredump 监控签名"
+    if result.returncode:
+        return "无法读取 Worker 容器内的 Coredump 监控签名"
+    try:
+        payload = json.loads(result.stdout.splitlines()[-1])
+    except (IndexError, TypeError, ValueError):
+        return "运行 Worker 未返回有效的 Coredump 监控签名"
+    if not isinstance(payload, dict) or not isinstance(payload.get("monitorEnabledKeywordOnly"), bool):
+        return "运行 Worker 未返回有效的 Coredump 监控签名"
+    if payload["monitorEnabledKeywordOnly"]:
+        return "Worker 容器内代码支持 monitor_enabled 关键字回调"
+    return "Worker 容器内代码不支持 monitor_enabled 关键字回调，可能仍在使用旧代码"
+
+
 def deploy(component, project, compose_files, env_file, timeout, *, build=True):
     """配置错误在启动前退出；只启动选定组件，等待依赖可用且不移除其它组件。"""
     prefix = _compose(project, compose_files, env_file)
@@ -505,6 +528,8 @@ def deploy(component, project, compose_files, env_file, timeout, *, build=True):
             print(f"{component} 部署健康检查通过；容器已设置服务器重启后自动恢复")
             if component == "worker":
                 print(f"采集节点：{values['NODE_ID']}；请在后台节点配置中核对公布地址与容量")
+                # 使用已经存在的健康检查截止时间；诊断只读且失败不会回滚已健康的采集节点。
+                print(f"Worker 运行诊断：{worker_runtime_diagnostic(prefix, deadline)}")
             return
         time.sleep(min(2, max(0, deadline-time.monotonic())))
     raise RuntimeError(f"{component} 健康检查超时；请检查该组件容器日志和跨主机网络")

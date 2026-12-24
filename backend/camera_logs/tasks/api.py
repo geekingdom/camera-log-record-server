@@ -16,6 +16,7 @@ from camera_logs.common.database import public as public_document
 from camera_logs.common.expired_ownership import authorize_expired_owned
 from camera_logs.common.models import BlockedRestart, TaskCreate, TaskPatch, new_id
 from camera_logs.common.security import actor, authorize
+from camera_logs.node.creation_admission import AdmissionAvailability, availability
 from camera_logs.resources.lifecycle import reconcile_task_deletion
 from camera_logs.resources.sharing import add_task_sharing, authorize_task_operation
 from camera_logs.tasks.control import request_control
@@ -81,6 +82,12 @@ async def _page_tasks(repo, query: dict, page: int, page_size: int,
 def install_task_routes(app, repo, listing):
     """注册任务路由，统一复用身份校验、分页和仓储服务。"""
     User = Annotated[dict, Depends(actor)]
+
+    @app.get("/api/v1/admission/availability", response_model=AdmissionAvailability,
+             summary="查询新增资源和任务的节点可用性")
+    async def creation_availability(user: User):
+        """已登录用户可预检集群准入，保存时按资源地址及任务所需能力重新检查。"""
+        return await availability(repo())
 
     @app.get("/api/v1/tasks")
     async def tasks(user: User, page: int = Query(1, ge=1, description='从 1 开始的分页页码。'), pageSize: int = Query(20, ge=1, le=100, description='每页返回的记录数，受接口允许的最大值限制。'),
@@ -204,9 +211,10 @@ def install_task_routes(app, repo, listing):
         return public(await reconcile_task_deletion(repo(), task_id) or changed)
 
     @app.post("/api/v1/tasks/{task_id}/start", status_code=202)
-    async def start(task_id: Annotated[str, ApiPath(description='要启动的采集任务 ID，可由创建任务响应或查询采集任务列表返回。')], user: User):
-        """提交启动意图，不在 API 内建立或重复建立设备连接。"""
-        return public(await request_control(repo(), task_id, "RUNNING", user))
+    async def start(task_id: Annotated[str, ApiPath(description='要启动的采集任务 ID，可由创建任务响应或查询采集任务列表返回。')], user: User,
+                    reschedule: Annotated[bool, Query(description='仅实际为 STOPPED、期望 RUNNING 且无节点归属的等待调度任务可为 true；只重新提交调度并保留原定时命令预算。')] = False):
+        """提交启动或安全重新调度意图，均不在 API 内建立或重复建立设备连接。"""
+        return public(await request_control(repo(), task_id, "RUNNING", user, redispatch=reschedule))
 
     @app.post("/api/v1/tasks/{task_id}/restart", status_code=202)
     async def restart(task_id: Annotated[str, ApiPath(description='要恢复的 BLOCKED 采集任务 ID，可由查询采集任务详情或列表返回。')], user: User, body: BlockedRestart | None = None):

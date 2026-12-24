@@ -160,6 +160,12 @@ async def claim_task(repo, task, node_id, *, lease=None, occupied=0):
             if requires_coredump_nfs(current, resource) and not (node.get("capabilities") or {}).get("coredumpNfs"):
                 return None
 
+        # 旧版软删可能只标记串口服务器，任务补标与领取并行时仍须核验第二个资源。
+        if current.get("serialServerResourceId") and not await db.resources.find_one(
+            {"id": current["serialServerResourceId"], "deletedAt": None}, {"id": 1}, session=session,
+        ):
+            return None
+
         # 写入同一配置记录使并发管理员编辑与领取产生事务冲突，重试时复核新规则。
         node_config = await db.node_configs.find_one_and_update(
             {"id": node_id}, {"$inc": {"assignmentRevision": 1}},

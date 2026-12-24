@@ -149,6 +149,12 @@ def test_resource_and_task_creation_scopes_are_independent_and_ignore_device_tar
     monkeypatch.setattr("camera_logs.resources.api.authenticate_network_resource", verified)
     with TestClient(app, client=(SOURCE_V4, 43000)) as client:
         configure_policy(client)
+        # 此处验证来源策略和 resources:create/tasks:create 的权限边界；显式插入
+        # 合格节点，避免新准入规则把断言短路为无节点拒绝。
+        client.portal.call(client.app.state.repo.db.nodes.insert_one, {
+            "id": "ip-policy-admission-node", "heartbeat": now(), "accepting": True,
+            "diskPercent": 10, "capacity": 200, "capabilities": {"coredumpNfs": True},
+        })
         resource_user = create_user(client, "resource-only", ["resources:create"])
         login_and_change_password(client, "resource-only")
         resource = client.post("/api/v1/resources", json={

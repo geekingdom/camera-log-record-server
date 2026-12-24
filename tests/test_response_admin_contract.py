@@ -25,7 +25,7 @@ from camera_logs.node.performance_runtime import update_performance
 from camera_logs.node.telemetry import TelemetrySampler
 from camera_logs.node.write_pressure import write_admission
 from camera_logs.users.service_tokens import public_token
-from test_api import client  # noqa: F401
+from test_api import base_client as client  # noqa: F401
 from test_dashboard import _seed_dashboard_data, dashboard_client  # noqa: F401
 
 

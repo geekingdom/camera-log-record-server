@@ -6,7 +6,7 @@
  */
 import type { Task } from "../../shared/types";
 
-export type TaskAction = "start" | "restart" | "stop" | "pause" | "resume";
+export type TaskAction = "start" | "reschedule" | "restart" | "stop" | "pause" | "resume";
 
 const transitionalRunningStatuses = new Set(["PENDING", "CONNECTING", "RECONNECTING"]);
 
@@ -29,6 +29,8 @@ export function availableTaskActions(task: Task): TaskAction[] {
   }
   if (transitionalRunningStatuses.has(status) && desiredState === "RUNNING") return ["stop"];
   if (status === "STOPPED" && desiredState === "STOPPED") return ["start"];
+  // 节点停用或部署安全收尾保留运行意图；专用入口避免普通启动重置命令预算。
+  if (status === "STOPPED" && desiredState === "RUNNING" && task.nodeId == null) return ["reschedule", "stop"];
   if (status === "ERROR" && desiredState === "STOPPED" && task.nodeId == null) return ["start"];
   return [];
 }

@@ -4,6 +4,7 @@
 必须确认旧实例停止或完成外部隔离后才能接管；SSH 继续采集保留原运行和预算。
 """
 import asyncio
+import inspect
 import logging
 import time
 from datetime import UTC, datetime, timedelta
@@ -12,6 +13,7 @@ from pymongo import ReturnDocument
 
 from camera_logs.common.database import now
 from camera_logs.common.models import new_id
+from camera_logs.node.creation_admission import eligible_nodes
 from camera_logs.node.failover import (
     FAILOVER_RETURN_OBSERVATION_GAP_SECONDS,
     consume_confirmed_failovers,
@@ -21,9 +23,6 @@ from camera_logs.node.failover import (
     request_reachable_worker_fencing,
 )
 from camera_logs.node.health import rank_nodes
-from camera_logs.node.input_admission import input_rate_limit
-from camera_logs.node.resource_routing import routing_config
-from camera_logs.node.write_pressure import write_latency_limit
 from camera_logs.resources.health import reconcile_authorized_recoveries
 from camera_logs.resources.lifecycle import reconcile_deleted_resources, reconcile_deleted_tasks
 from camera_logs.tasks.claim import SchedulerLeaseLost, claim_task, requires_coredump_nfs
@@ -31,6 +30,9 @@ from camera_logs.tasks.claim import SchedulerLeaseLost, claim_task, requires_cor
 logger = logging.getLogger(__name__)
 SCHEDULER_BATCH_SIZE = 500
 RESOURCE_EXPIRY_INTERVAL_SECONDS = 60
+LEASE_REQUEST_SECONDS = 5
+MAINTENANCE_SECONDS = 4
+RECOVERY_SECONDS = 2
 
 
 async def reconcile_stopped_tasks(db):
@@ -44,7 +46,7 @@ async def reconcile_stopped_tasks(db):
          "status": {"$nin": ["STOPPED", "BLOCKED", "ERROR"]}},
         {"$set": {"status": "STOPPED"}},
     )
-    cursor = await db.operations.aggregate([
+    cursor = db.operations.aggregate([
         {"$match": {"desiredState": "STOPPED", "status": "PENDING"}},
         {"$lookup": {"from": "tasks", "localField": "taskId", "foreignField": "id", "as": "task"}},
         {"$unwind": "$task"},
@@ -52,6 +54,8 @@ async def reconcile_stopped_tasks(db):
         {"$limit": 500},
         {"$project": {"id": 1, "_id": 0}},
     ])
+    if inspect.isawaitable(cursor):
+        cursor = await cursor
     identifiers = [item["id"] async for item in cursor]
     if identifiers:
         # 启动 API 会先取消相反意图的待完成操作；不能把已取消操作改为成功。
@@ -61,34 +65,68 @@ async def reconcile_stopped_tasks(db):
         )
 
 
+async def _bounded_phase(name, action, argument, *, seconds):
+    """仅隔离维护阶段自身的超时和异常；上层取消及失权必须继续传播。"""
+    try:
+        async with asyncio.timeout(seconds):
+            await action(argument)
+    except (asyncio.CancelledError, SchedulerLeaseLost):
+        raise
+    except TimeoutError:
+        logger.warning("调度维护超时 phase=%s budgetSeconds=%s，保留未完成状态", name, seconds)
+    except Exception:
+        logger.exception("调度维护失败 phase=%s，下一轮按持久状态重查", name)
+
+
 async def schedule_once(repo, lease=None):
-    """在一次持有调度租约的周期内处理停止、失联和待分配任务。"""
+    """同一租约下并行推进独立维护，领取不等待删除、到期、授权或停止扫尾。"""
+    from camera_logs.resources.expiry import expire_resources_once
+
+    phases = [
+        ("deletedResources", reconcile_deleted_resources, repo),
+        ("deletedTasks", reconcile_deleted_tasks, repo),
+        ("authorizedRecoveries", reconcile_authorized_recoveries, repo),
+        ("stoppedTasks", reconcile_stopped_tasks, repo.db),
+    ]
+    last = getattr(repo, "_resource_expiry_last_checked", float("-inf"))
+    if time.monotonic() - last >= RESOURCE_EXPIRY_INTERVAL_SECONDS:
+        repo._resource_expiry_last_checked = time.monotonic()
+        phases.append(("resourceExpiry", expire_resources_once, repo))
+
+    # 维护只释放归属或通过事务改变意图。领取事务仍复核资源、任务、节点和租约。
+    # 不让异常领取留下跨周期运行的后台协程，也不重试提交结果未知的事务。
+    workers = [asyncio.create_task(_bounded_phase(name, action, argument, seconds=MAINTENANCE_SECONDS))
+               for name, action, argument in phases]
+    try:
+        await _bounded_phase("failover", _reconcile_failovers, repo, seconds=RECOVERY_SECONDS)
+        from camera_logs.node.blocked_recovery import recover_blocked_tasks
+
+        await _bounded_phase("blocked", recover_blocked_tasks, repo, seconds=RECOVERY_SECONDS)
+        await _assign_ready_tasks(repo, lease)
+        await asyncio.gather(*workers)
+    finally:
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+async def _reconcile_failovers(repo):
+    """仅凭精确关闭收据释放旧归属，超时仍持有归属的任务继续计入容量。"""
     db = repo.db
     await consume_confirmed_failovers(repo)
-    await reconcile_deleted_resources(repo)
-    await reconcile_deleted_tasks(repo)
-    last_expiry = getattr(repo, "_resource_expiry_last_checked", float("-inf"))
-    if time.monotonic() - last_expiry >= RESOURCE_EXPIRY_INTERVAL_SECONDS:
-        # 调度租约确保全集群仅一个进程执行；维护函数仍逐项重读配置并有CAS围栏。
-        from camera_logs.resources.expiry import expire_resources_once
-
-        repo._resource_expiry_last_checked = time.monotonic()
-        await expire_resources_once(repo)
-    await reconcile_authorized_recoveries(repo)
     cutoff = now() - timedelta(seconds=30)
     stale_nodes = [node async for node in db.nodes.find({"heartbeat": {"$lt": cutoff}})]
     await request_reachable_worker_fencing(repo, stale_nodes)
     await consume_confirmed_failovers(repo)
-    from camera_logs.node.blocked_recovery import recover_blocked_tasks
-
-    # AUTO_FAILOVER_FENCED 已由上方消费并保留回退围栏；这里只处理其它精确关闭收据。
-    # 仅租约持有者扫描全局阻塞任务，每项事务再次验证 owner，避免多 Worker 重复扫描。
-    await recover_blocked_tasks(repo)
     for node in stale_nodes:
         # 计划重启标记只说明曾请求受控退出；没有精确关闭收据时仍可能是强制终止的旧会话。
         await db.tasks.update_many({"nodeId": node["id"], "status": {"$nin": ["STOPPED", "BLOCKED"]}},
             {"$set": {"status": "BLOCKED", "error": "节点失联，必须确认旧实例停止或隔离后才能接管"}})
-    await reconcile_stopped_tasks(db)
+
+
+async def _assign_ready_tasks(repo, lease):
+    """仅从持久化的无归属运行意图领取，保留原有容量、端点锁与事务围栏。"""
+    db = repo.db
     # 调度租约内只有本调度者新增归属，节点收尾只会释放归属。一次投影扫描统计
     # 全部占用（包括失联节点），本周期成功领取后递增；并发释放的容量下周期再用。
     # 只读取 nodeId，避免为每个任务的每个候选节点重复 count_documents。
@@ -124,17 +162,12 @@ async def schedule_once(repo, lease=None):
                 raise SchedulerLeaseLost("调度租约在保存扫描游标前已失效")
         else:
             repo._scheduler_cursor = task["id"]
-        nodes = [n async for n in db.nodes.find({"heartbeat": {"$gte": now()-timedelta(seconds=15)},
-                                                "diskPercent": {"$lt": 90}, "accepting": True, "deletedAt": None})]
-        # 候选排序直接采用已保存容量，关闭准入也不等待下一次Worker心跳才排除。
-        nodes = [node | routing_config(node_configs.get(node["id"], {}))
-                 | {"capacity": node_configs.get(node["id"], {}).get("capacity", node.get("capacity", repo.settings.node_capacity)),
-                    "inputRateLimitMiB": input_rate_limit(node_configs.get(node["id"], node)),
-                    "writeLatencyLimitMs": write_latency_limit(node_configs.get(node["id"], node))} for node in nodes
-                 if not node_configs.get(node["id"], {}).get("deletedAt")
-                 and node_configs.get(node["id"], {}).get("accepting", True)]
+        nodes = await eligible_nodes(repo, node_configs)
         resource = await db.resources.find_one({"id": task.get("resourceId")}) if task.get("resourceId") else None
-        routing_task = task | {"resourceIp": resource["ip"] if resource else task.get("ip"),
+        # 历史删除可能还未向关联任务补标。维护与领取并行时不能依赖补标先完成。
+        if task.get("resourceId") and (not resource or resource.get("deletedAt") is not None):
+            continue
+        routing_task = task | {"resourceIp": resource.get("ip") if resource else task.get("ip"),
                                "requiresNfs": requires_coredump_nfs(task, resource)}
         excluded_node_id = task.get("failoverExcludedNodeId")
         if excluded_node_id:
@@ -210,8 +243,10 @@ async def schedule_once(repo, lease=None):
                 waiting_update = {"status": "PENDING"}
                 if excluded_node_id:
                     waiting_update["error"] = "故障转移已确认旧连接关闭，暂未找到可接收任务的健康节点，将自动重试"
+                if all(task.get(key) == value for key, value in waiting_update.items()):
+                    continue
                 await db.tasks.update_one(
-                    {"id": task["id"], "nodeId": None, "desiredState": "RUNNING",
+                    {"id": task["id"], "nodeId": None, "desiredState": "RUNNING", "deletedAt": None,
                      "status": task["status"], "runId": task.get("runId"),
                      "generation": task.get("generation"), "resourceDeleted": {"$ne": True}},
                     {"$set": waiting_update},
@@ -232,11 +267,16 @@ async def scheduler_loop(repo):
     owner = new_id()
     while True:
         try:
-            await repo.db.leaders.update_one({"_id": "scheduler"}, {"$setOnInsert": {"owner": "", "expires": now()}}, upsert=True)
-            lock = await repo.db.leaders.find_one_and_update({"_id": "scheduler", "$or": [
-                {"owner": owner}, {"expires": {"$lt": now()}}]},
-                {"$set": {"owner": owner, "expires": now()+timedelta(seconds=10)},
-                 "$inc": {"fence": 1}}, return_document=ReturnDocument.AFTER)
+            # 取租约也可能卡在 Mongo 应答；未确认取得租约时绝不能进入领取阶段。
+            async with asyncio.timeout(LEASE_REQUEST_SECONDS):
+                await repo.db.leaders.update_one(
+                    {"_id": "scheduler"}, {"$setOnInsert": {"owner": "", "expires": now() - timedelta(seconds=1)}}, upsert=True,
+                )
+                lock = await repo.db.leaders.find_one_and_update(
+                    {"_id": "scheduler", "$or": [{"owner": owner}, {"expires": {"$lt": now()}}]},
+                    {"$set": {"owner": owner, "expires": now() + timedelta(seconds=10)},
+                     "$inc": {"fence": 1}}, return_document=ReturnDocument.AFTER,
+                )
             if lock:
                 await asyncio.wait_for(schedule_once(repo, lease={
                     "owner": owner, "fence": lock["fence"], "cursor": lock.get("schedulerCursor"),

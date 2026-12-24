@@ -313,6 +313,11 @@ async def main():
             database, app = mongo[database_name], create_app(settings, mongo[database_name])
             async with app.router.lifespan_context(app):
                 repo = app.state.repo
+                # 每次运行使用独立随机库，可直接放入符合新建准入合同的临时节点，随库删除。
+                await database.nodes.insert_one({
+                    "id": "temporary-creation-node", "heartbeat": now(), "diskPercent": 10,
+                    "accepting": True, "capacity": 200, "capabilities": {"coredumpNfs": True},
+                })
                 transport = httpx.ASGITransport(app=app, client=("198.51.100.20", 45000), raise_app_exceptions=False)
                 async with httpx.AsyncClient(transport=transport, base_url="http://verify") as client:
                     await verify_rollback(client, repo, database, token)

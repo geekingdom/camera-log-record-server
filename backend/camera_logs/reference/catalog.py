@@ -77,6 +77,7 @@ _OPERATION_TITLES = {
     ('POST', '/api/v1/users'): '创建用户账号',
     ('PATCH', '/api/v1/users/{identifier}'): '修改用户账号',
     ('DELETE', '/api/v1/users/{identifier}'): '删除用户账号',
+    ('GET', '/api/v1/admission/availability'): '查询新增资源和任务的节点可用性',
     ('GET', '/api/v1/tasks'): '分页查询采集任务列表',
     ('GET', '/api/v1/tasks/{task_id}'): '查询单个采集任务详情',
     ('GET', '/api/v1/operations/{identifier}'): '查询任务控制操作执行状态',
@@ -138,7 +139,7 @@ def group(path):
                              ("log-", "日志查询"), ("search-index", "日志查询"), ("downloads", "日志下载"), ("tasks", "采集任务"),
                              ("operations", "异步操作"), ("service-tokens", "服务令牌"),
                              ("users", "用户管理"), ("auth/", "登录会话"), ("events", "审计事件"),
-                             ("nodes", "节点管理"), ("ip-policy", "来源IP策略"),
+                             ("admission/", "节点管理"), ("nodes", "节点管理"), ("ip-policy", "来源IP策略"),
                              ("platform-settings", "平台配置"), ("display-settings", "平台配置")):
         if fragment in path:
             return title
@@ -147,6 +148,8 @@ def group(path):
 
 def permission(path, method):
     """标明实际scope、所有权和会话例外，避免目录沿用已移除的ID白名单。"""
+    if path == "/api/v1/admission/availability":
+        return "有效登录会话或服务令牌"
     if path == "/health":
         return "无需Token"
     if path == "/api/v1/manuals" or path.startswith("/api/v1/manuals/"):

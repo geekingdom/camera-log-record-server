@@ -37,6 +37,7 @@ from verify_cross_worker_ssh_resume import (
     free_port,
     local_mongo_uri,
     operation,
+    wait_admissible_node,
     wait_ready,
     wait_task,
 )
@@ -194,6 +195,7 @@ async def verify_real_worker(uri, database_name, database, root, token, key, pas
                 "id": node_id, "url": f"http://127.0.0.1:{worker_port}", "capacity": 16, "accepting": True,
             })
             response.raise_for_status()
+            await wait_admissible_node(database, node_id)
             standby = None
             if mode == "multi":
                 standby_id, standby_port = "budget-worker-standby", free_port()

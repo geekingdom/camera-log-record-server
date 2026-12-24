@@ -124,6 +124,8 @@ def response_example(path, method, status):
         return "<原始文件二进制流；Markdown为UTF-8正文，HTML使用隔离渲染，图片按校验后的MIME返回>"
     if status == 204:
         return None
+    if path == "/api/v1/admission/availability":
+        return {"available": True, "reason": ""}
     if path == "/api/v1/dashboard":
         return {
             "generatedAt": STAMP, "date": "2026-09-09", "days": 7,

@@ -9,6 +9,7 @@ import {
 import { ElMessage } from "element-plus";
 import zhCn from "element-plus/es/locale/lang/zh-cn";
 import { api } from "../shared/api";
+import { requireAdmissionAvailability } from "../shared/admission";
 import type { Resource, Task, Template } from "../shared/types";
 import { taskStatusLabels } from "../features/tasks/taskStatus";
 import AsyncView from "../shared/AsyncView.vue";
@@ -187,8 +188,22 @@ async function refresh(quiet = false) {
     if (!quiet && refreshGeneration === sessionGeneration.value) busy.value = false;
   }
 }
-function createTask(resource?: Resource) {
+// 只允许当前页面最后一次预检打开配置，防止较慢响应覆盖新选择的资源或编辑操作。
+let taskOpenGeneration = 0;
+async function createTask(resource?: Resource) {
   if (!hasScope("tasks:create") || resource?.deletedAt) return;
+  const currentSession = sessionGeneration.value;
+  const request = ++taskOpenGeneration;
+  const tab = activeTab.value;
+  const current = () => currentSession === sessionGeneration.value && request === taskOpenGeneration
+    && tab === activeTab.value && authenticated.value;
+  try {
+    await requireAdmissionAvailability();
+  } catch (value) {
+    if (current()) error(value);
+    return;
+  }
+  if (!current()) return;
   lockTaskResource.value = Boolean(resource);
   taskEditorInitialResource.value = resource;
   selectedWorkspace.value = "config";
@@ -219,6 +234,7 @@ function viewResourceTasks(resource: Resource) {
   navigation.viewResourceTasks(resource);
 }
 function editTask(task: Task) {
+  ++taskOpenGeneration;
   const retainedOwner = Boolean(user.value?.permissionsExpired && task.createdBy === user.value.id);
   if ((!hasScope("tasks:write") && !retainedOwner) || !owns(task) || task.deletedAt || task.resourceDeleted) return;
   selectedWorkspace.value = "config";

@@ -106,6 +106,22 @@ async function loginTemporaryUser(user) {
   user.version += 1;
 }
 
+/** 只替换页面的准入预检响应，不停用真实节点，也不向设备提交配置。 */
+async function verifyUnavailableEntry(button, dialog) {
+  const pattern = "**/api/v1/admission/availability";
+  const reason = button + "验收：当前没有可接入的采集节点";
+  const block = route => route.fulfill({ json: { available: false, reason } });
+  await page.route(pattern, block);
+  try {
+    await page.getByRole("button", { name: button, exact: true }).click();
+    await page.getByText(reason, { exact: true }).first().waitFor();
+    if (await page.getByRole("dialog", { name: dialog }).isVisible())
+      throw new Error("无准入节点仍打开了" + dialog);
+  } finally {
+    await page.unroute(pattern, block);
+  }
+}
+
 async function explicitSyntheticTask() {
   const taskResponse = await context.request.get(
     `${baseUrl}/api/v1/tasks/${encodeURIComponent(smokeTaskId)}`,
@@ -188,6 +204,7 @@ try {
   loginComplete = true;
   if (createSyntheticTask) await createOwnedSyntheticTask();
   await page.screenshot({ path: `${screenshots}/resources-desktop.png`, fullPage: true });
+  await verifyUnavailableEntry("新建资源", "新建设备资源");
   // 临时操作员不具备管理员权限；管理员菜单由独立的 browser_user_auth.mjs 验收。
   for (const tab of ["服务节点", "服务账号", "审计与事件", "后台配置"])
     if (await page.getByRole("tab", { name: tab, exact: true }).count())
@@ -200,6 +217,7 @@ try {
     fullPage: true,
   });
 
+  await verifyUnavailableEntry("新建任务", "新建采集任务");
   await page.getByRole("tab", { name: "命令模板", exact: true }).click();
   await page.getByRole("button", { name: "新建模板", exact: true }).click();
   await page.getByLabel("模板名称", { exact: true }).fill(name);

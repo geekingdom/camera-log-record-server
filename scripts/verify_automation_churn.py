@@ -152,6 +152,11 @@ async def exercise(app, port, token, calls, *, rounds=4, concurrency=12):
         query = asyncio.create_task(query_resources())
         try:
             for number in range(rounds):
+                # 每轮在随机库刷新模拟节点的完整准入快照；100 并发场景不依赖首轮已过期心跳。
+                await repo.db.nodes.update_one({"id": "synthetic-tail"}, {"$set": {
+                    "heartbeat": now(), "diskPercent": 10, "accepting": True, "capacity": 200,
+                    "capabilities": {"coredumpNfs": True},
+                }})
                 # 任一路失败必须先取消并等待所有同轮协程，之后才能关闭服务与删除随机库。
                 async with asyncio.TaskGroup() as group:
                     cycles = [group.create_task(cycle(number * concurrency + i, i % 2 == 0))
@@ -162,6 +167,12 @@ async def exercise(app, port, token, calls, *, rounds=4, concurrency=12):
                 await asyncio.sleep(.5)
                 if before != {key: calls[key] for key in identifiers}:
                     raise AssertionError("客户端断开/任务删除后仍在轮询节点")
+                # 本脚本手工模拟 nodeId，不存在真实 Worker 的收尾循环；确认订阅已关闭后
+                # 必须释放本轮已软删任务的模拟归属，避免历史夹具持续占用容量 200。
+                await repo.db.tasks.update_many(
+                    {"id": {"$in": identifiers}, "deletedAt": {"$ne": None}},
+                    {"$set": {"nodeId": None}},
+                )
                 results.append({"round": number + 1, "subscriptions": len(identifiers), "residualTailCalls": 0})
             revocation = await revoke_live_subscription()
             if (await api(client, "GET", "/api/v1/resources"))["total"] != 0:
@@ -227,7 +238,11 @@ async def main(concurrency=12, rounds=4):
                     "scopes": [], "version": 1, "authVersion": 1, "createdAt": now()})
                 await repo.db.tokens.insert_one({"id": "synthetic-token", "userId": "synthetic-user",
                     "tokenHash": hashlib.sha256(token.encode()).hexdigest(), "revoked": False, "expiresAt": None})
-                await repo.db.nodes.insert_one({"id": "synthetic-tail", "url": f"http://127.0.0.1:{node_port}"})
+                await repo.db.nodes.insert_one({
+                    "id": "synthetic-tail", "url": f"http://127.0.0.1:{node_port}", "heartbeat": now(),
+                    "diskPercent": 10, "accepting": True, "capacity": 200,
+                    "capabilities": {"coredumpNfs": True},
+                })
                 result = await exercise(app, api_port, token, calls, rounds=rounds, concurrency=concurrency)
                 if tail_state["active"] != 0 or tail_state["maxActive"] > concurrency:
                     raise AssertionError("内部长轮询未完全回收或超过本轮并发上限")

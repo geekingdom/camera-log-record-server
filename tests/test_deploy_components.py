@@ -245,6 +245,7 @@ def test_worker_health_deadline_starts_after_build_and_recovery(monkeypatch, tmp
         command, 0, json.dumps({"services": {}}) if "config" in command else "", ""))
     monkeypatch.setattr(component, "validate", lambda _component, _config: {"NODE_ID": "node"})
     monkeypatch.setattr(component, "deploy_worker_with_recovery", lambda *_args, **_kwargs: {"proved": 1})
+    monkeypatch.setattr(component, "worker_runtime_diagnostic", lambda *_args: "已诊断")
     def service_ready(*args, **_kwargs):
         observed.append(args[-1])
         return True
@@ -257,6 +258,39 @@ def test_worker_health_deadline_starts_after_build_and_recovery(monkeypatch, tmp
     component.deploy("worker", "project", tmp_path / "compose.yml", tmp_path / ".env", 240)
 
     assert observed == [340.0]
+
+
+def test_worker_runtime_diagnostic_reads_loaded_collector_signature(monkeypatch):
+    """诊断必须在实际运行容器内读取签名，且只报告结果不操作容器。"""
+    calls = []
+
+    def fake_run(command, _deadline, **_kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, '{"monitorEnabledKeywordOnly": true}\n', "")
+
+    monkeypatch.setattr(component, "_run", fake_run)
+
+    result = component.worker_runtime_diagnostic(["docker", "compose"], time.monotonic() + 10)
+
+    assert result == "Worker 容器内代码支持 monitor_enabled 关键字回调"
+    assert calls[0][-4:-1] == ["worker", "python", "-c"]
+    assert "inspect.signature" in calls[0][-1]
+
+
+def test_worker_runtime_diagnostic_reports_old_or_unavailable_worker_without_stopping_it(monkeypatch):
+    """旧代码或诊断命令失败只给出可操作提示，不能改变运行中的采集容器。"""
+    calls = []
+
+    def old_signature(command, _deadline, **_kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, '{"monitorEnabledKeywordOnly": false}\n', "")
+
+    monkeypatch.setattr(component, "_run", old_signature)
+    assert "旧代码" in component.worker_runtime_diagnostic(["docker", "compose"], time.monotonic() + 10)
+    assert not any(command[:3] == ["docker", "stop", "--time"] for command in calls)
+
+    monkeypatch.setattr(component, "_run", lambda command, _deadline, **_kwargs: subprocess.CompletedProcess(command, 1, "", ""))
+    assert "无法读取" in component.worker_runtime_diagnostic(["docker", "compose"], time.monotonic() + 10)
 
 
 def test_worker_deploy_without_running_container_does_not_create_a_closure_proof(monkeypatch):

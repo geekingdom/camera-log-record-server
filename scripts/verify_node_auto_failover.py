@@ -3,6 +3,7 @@
 本脚本让仍可访问的 A Worker 心跳过期，再由调度器调用其内部精确关闭接口。它验证
 关闭回执、旧 run/端点锁收尾和 B Worker 的新 run；关闭后台 scheduler 后由脚本确定性
 编排同一围栏、回执消费和领取函数，不连接实体设备，也不模拟网络分区。
+--disable 走正式停用接口，双节点先留下旧状态再冷启动调度器，单节点重新启用后恢复。
 """
 
 import argparse
@@ -93,7 +94,70 @@ async def wait_single_node_fallback(repo, database, task_id, node_id, old_run_id
         raise RuntimeError(f"原节点未在稳定窗口后重新领取: {task!r}") from error
 
 
-async def single_node_fallback(isapi_test_port=80):
+async def verify_disable(client, repo, task_id, first, target):
+    """通过正式准入接口停用 A，由真实调度循环在 B 或重新启用的 A 恢复采集。"""
+    from camera_logs.tasks.scheduler import scheduler_loop
+
+    async def set_accepting(enabled):
+        nodes = (await client.get("/api/v1/admin/nodes")).json()["items"]
+        config = next(item for item in nodes if item["id"] == "failover-a")
+        changed = await client.patch("/api/v1/admin/nodes/failover-a", json={
+            "version": config["version"], "accepting": enabled,
+        })
+        changed.raise_for_status()
+        await wait_node_accepting(repo.db, "failover-a", enabled)
+
+    before = await repo.db.tasks.find_one({"id": task_id})
+    # 模拟历史积压，不能依赖先完成所有删除，不能为已删除任务建连。
+    await repo.db.resources.insert_one({"id": "deleted", "deletedAt": now(), "deletionState": "PENDING"})
+    await repo.db.tasks.insert_many([
+        {"id": f"deleted-{i}", "resourceId": "deleted", "desiredState": "STOPPED", "status": "STOPPED",
+         "deletedAt": now(), "deletionState": "PENDING", "resourceDeleted": True} for i in range(120)
+    ])
+    await set_accepting(False)
+    if target == "failover-b":
+        # 模拟旧调度器停摆。先等旧 Worker 独立、安全收尾，再用全新仓储启动调度器。
+        async with asyncio.timeout(30):
+            while not await repo.db.tasks.find_one({
+                "id": task_id, "status": "STOPPED", "nodeId": None, "desiredState": "RUNNING",
+            }):
+                await asyncio.sleep(.1)
+        repo = Repository(repo.db, repo.settings)
+    else:
+        check = await client.get("/api/v1/admission/availability")
+        check.raise_for_status()
+        if check.json()["available"]:
+            raise RuntimeError("唯一节点停用期间错误允许新增")
+    loop = asyncio.create_task(scheduler_loop(repo))
+    try:
+        async with asyncio.timeout(40):
+            while True:
+                task = await repo.db.tasks.find_one({"id": task_id})
+                if task["desiredState"] != "RUNNING":
+                    raise RuntimeError("停用节点意外清除了运行意图")
+                if task.get("nodeId") is None and target == "failover-a":
+                    if await repo.db.endpoint_locks.find_one({"taskId": task_id}):
+                        raise RuntimeError("单节点排空后仍持有旧锁")
+                    await set_accepting(True)
+                    break
+                if task.get("nodeId") == target and task.get("runId") != first["runId"]:
+                    break
+                await asyncio.sleep(.2)
+            restored = await wait_task(client, task_id, lambda item: (
+                item.get("status") == "COLLECTING" and item.get("nodeId") == target
+                and item.get("runId") != first["runId"]), "停用后未恢复采集")
+        current = await repo.db.tasks.find_one({"id": task_id})
+        if current["scheduledBudgetRunId"] != before["scheduledBudgetRunId"]:
+            raise RuntimeError("节点停用导致定时预算被重置")
+        if await repo.db.endpoint_locks.count_documents({"taskId": task_id}) != 1:
+            raise RuntimeError("停用后端点锁不唯一")
+        return restored
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+
+
+async def single_node_fallback(isapi_test_port=80, *, disable=False):
     """验证自围栏后没有其它节点可选时，原节点只能稳定恢复后以新运行回退。"""
     configured = Settings()
     if not local_mongo_uri(configured.mongo_uri):
@@ -157,15 +221,18 @@ async def single_node_fallback(isapi_test_port=80):
                 first = await wait_task(client, task_id, lambda task: task.get("status") == "COLLECTING" and task.get("nodeId") == "failover-a", "A 未开始采集")
                 await source.wait_commands(1, expect_probe=False)
                 await source.suspend_after(1)
-                await mongo[database].nodes.update_one({"id": "failover-a"}, {"$set": {"heartbeat": now() - timedelta(minutes=5)}})
-                stale_a = await mongo[database].nodes.find_one({"id": "failover-a"})
-                async with NodeHttpPool() as pool:
-                    repo.node_http = pool
-                    if await request_reachable_worker_fencing(repo, [stale_a]) != 1:
-                        raise RuntimeError("旧 Worker 未返回精确自围栏关闭收据")
-                    if await consume_confirmed_failovers(repo) != 1:
-                        raise RuntimeError("精确自围栏收据未释放旧运行")
-                    second = await wait_single_node_fallback(repo, mongo[database], task_id, "failover-a", first["runId"])
+                if disable:
+                    second = await verify_disable(client, repo, task_id, first, "failover-a")
+                else:
+                    await mongo[database].nodes.update_one({"id": "failover-a"}, {"$set": {"heartbeat": now() - timedelta(minutes=5)}})
+                    stale_a = await mongo[database].nodes.find_one({"id": "failover-a"})
+                    async with NodeHttpPool() as pool:
+                        repo.node_http = pool
+                        if await request_reachable_worker_fencing(repo, [stale_a]) != 1:
+                            raise RuntimeError("旧 Worker 未返回精确自围栏关闭收据")
+                        if await consume_confirmed_failovers(repo) != 1:
+                            raise RuntimeError("精确自围栏收据未释放旧运行")
+                        second = await wait_single_node_fallback(repo, mongo[database], task_id, "failover-a", first["runId"])
                 if source.active != 1 or source.connection_count != 2 or source.peak_active > 1:
                     raise RuntimeError("单节点回退未保持唯一连接或未建立新会话")
                 await source.wait_commands(2, expect_probe=False)
@@ -185,7 +252,7 @@ async def single_node_fallback(isapi_test_port=80):
                     not archive_belongs_to_node_root(item["path"], base, "failover-a") for item in files
                 ):
                     raise RuntimeError("单节点回退归档未按新旧运行完整发布到 A 根目录")
-                print(json.dumps({"passed": True, "mode": "single-node-fallback", "oldRunId": first["runId"],
+                print(json.dumps({"passed": True, "mode": "single-node-disabled" if disable else "single-node-fallback", "oldRunId": first["runId"],
                                   "newRunId": second["runId"], "peakActiveConnections": source.peak_active,
                                   "connections": source.connection_count, "oldArchives": [item["path"] for item in old_files],
                                   "newArchives": [item["path"] for item in new_files]}, ensure_ascii=False))
@@ -208,7 +275,7 @@ async def single_node_fallback(isapi_test_port=80):
     print(json.dumps({"temporaryDatabaseDropped": True, "temporaryLogRootsDropped": 2, "failed": failed}, ensure_ascii=False))
 
 
-async def main(isapi_test_port=80):
+async def main(isapi_test_port=80, *, disable=False):
     """执行 A 自动围栏、B 新运行领取及两次归档的真实本机验证。"""
     configured = Settings()
     if not local_mongo_uri(configured.mongo_uri):
@@ -290,18 +357,21 @@ async def main(isapi_test_port=80):
                 })
                 changed.raise_for_status()
                 await wait_node_accepting(mongo[database], "failover-b", True)
-                # 独立调度周期在 A 仍可访问时看到过期心跳，必须先取得该 Worker 的关闭证明。
-                # 写入紧邻实际调度，不能给 A 的每秒 tick 覆盖旧心跳的窗口。
-                await mongo[database].nodes.update_one({"id": "failover-a"}, {"$set": {"heartbeat": now() - timedelta(minutes=5)}})
-                stale_a = await mongo[database].nodes.find_one({"id": "failover-a"})
-                async with NodeHttpPool() as pool:
-                    repo.node_http = pool
-                    if await request_reachable_worker_fencing(repo, [stale_a]) != 1:
-                        raise RuntimeError("旧 Worker 未返回精确自围栏关闭收据")
-                    if await consume_confirmed_failovers(repo) != 1:
-                        raise RuntimeError("精确自围栏收据未释放旧运行")
-                    await schedule_once(repo)
-                second = await wait_task(client, task_id, lambda task: task.get("status") == "COLLECTING" and task.get("nodeId") == "failover-b", "B 未自动接管")
+                if disable:
+                    second = await verify_disable(client, repo, task_id, first, "failover-b")
+                else:
+                    # 独立调度周期在 A 仍可访问时看到过期心跳，必须先取得该 Worker 的关闭证明。
+                    # 写入紧邻实际调度，不能给 A 的每秒 tick 覆盖旧心跳的窗口。
+                    await mongo[database].nodes.update_one({"id": "failover-a"}, {"$set": {"heartbeat": now() - timedelta(minutes=5)}})
+                    stale_a = await mongo[database].nodes.find_one({"id": "failover-a"})
+                    async with NodeHttpPool() as pool:
+                        repo.node_http = pool
+                        if await request_reachable_worker_fencing(repo, [stale_a]) != 1:
+                            raise RuntimeError("旧 Worker 未返回精确自围栏关闭收据")
+                        if await consume_confirmed_failovers(repo) != 1:
+                            raise RuntimeError("精确自围栏收据未释放旧运行")
+                        await schedule_once(repo)
+                    second = await wait_task(client, task_id, lambda task: task.get("status") == "COLLECTING" and task.get("nodeId") == "failover-b", "B 未自动接管")
                 if second["runId"] == first["runId"] or source.active != 1 or source.connection_count != 2:
                     raise RuntimeError("自动迁移没有形成唯一 B 连接及新的运行")
                 await source.wait_commands(2, expect_probe=False)
@@ -310,7 +380,7 @@ async def main(isapi_test_port=80):
                     raise RuntimeError("旧运行或端点锁未收尾")
                 old_files = await wait_files(mongo[database], task_id, "failover-a")
                 event = await mongo[database].events.find_one({"taskId": task_id, "type": "TASK_AUTO_MIGRATED"})
-                if not event or event.get("reason") != AUTO_FAILOVER_FENCED:
+                if not disable and (not event or event.get("reason") != AUTO_FAILOVER_FENCED):
                     raise RuntimeError("缺少自动迁移审计事件")
                 source.resume_emitting()
                 await source.suspend_after(2)
@@ -327,7 +397,7 @@ async def main(isapi_test_port=80):
                     not archive_belongs_to_node_root(item["path"], base, "failover-b") for item in new_files
                 ):
                     raise RuntimeError("自动迁移发生重叠连接或归档落入错误节点根目录")
-                print(json.dumps({"passed": True, "oldRunId": first["runId"], "newRunId": second["runId"],
+                print(json.dumps({"passed": True, "disable": disable, "oldRunId": first["runId"], "newRunId": second["runId"],
                                   "activeConnections": source.active, "peakActiveConnections": source.peak_active,
                                   "connections": source.connection_count,
                                   "oldArchives": [item["path"] for item in old_files], "newArchives": [item["path"] for item in new_files]}, ensure_ascii=False))
@@ -354,7 +424,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--isapi-test-port", type=int, default=80)
     parser.add_argument("--single-node-fallback", action="store_true", help="验证无替代节点时原节点稳定恢复后的自动回退")
+    parser.add_argument("--disable", action="store_true", help="使用管理接口停用节点并验证删除积压期间的调度")
     arguments = parser.parse_args()
     if not 1 <= arguments.isapi_test_port <= 65535:
         raise ValueError("--isapi-test-port 必须在1至65535")
-    asyncio.run(single_node_fallback(arguments.isapi_test_port) if arguments.single_node_fallback else main(arguments.isapi_test_port))
+    scenario = single_node_fallback if arguments.single_node_fallback else main
+    asyncio.run(scenario(arguments.isapi_test_port, disable=arguments.disable))

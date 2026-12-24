@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from camera_logs.administration import settings
 from camera_logs.node.health import measurements, node_health, rank_nodes
-from test_api import client  # noqa: F401
+from test_api import base_client as client  # noqa: F401
 
 CURRENT = datetime(2026, 9, 15, 8, 0, tzinfo=UTC)
 

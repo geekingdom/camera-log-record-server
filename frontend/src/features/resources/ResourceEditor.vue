@@ -6,6 +6,7 @@ import { Activity, CircleAlert, Fingerprint, KeyRound, Network, Server, ShieldCh
 import { api } from "../../shared/api";
 import { confirmAction } from "../../shared/confirm";
 import { usePermissions } from "../../shared/permissions";
+import { requireAdmissionAvailability } from "../../shared/admission";
 import type { Resource, ResourceAuthentication, ResourceAuthType, ResourceKind } from "../../shared/types";
 import ResourceBatchEditor from "./ResourceBatchEditor.vue";
 import ResourceShareRecipients from "./ResourceShareRecipients.vue";
@@ -37,11 +38,25 @@ const fingerprint = computed(() => JSON.stringify([form.value.kind, form.value.i
 let verifiedFingerprint = "";
 let authenticationGeneration = 0;
 let formGeneration = 0;
+let createModeGeneration = 0;
 // 组件卸载后仍可能收到不可取消的保存/认证响应；使其失效，不能借共享 modelValue 影响后来打开的新抽屉。
 onBeforeUnmount(() => {
   ++formGeneration;
+  ++createModeGeneration;
   ++authenticationGeneration;
 });
+async function selectCreateMode(mode: "SINGLE" | "BATCH") {
+  const current = ++createModeGeneration;
+  if (mode === "SINGLE") { createMode.value = mode; return; }
+  try {
+    await requireAdmissionAvailability();
+  } catch (error) {
+    if (current === createModeGeneration && open.value && !props.resource)
+      ElMessage.warning(error instanceof Error ? error.message : "当前没有可接入的采集节点");
+    return;
+  }
+  if (current === createModeGeneration && open.value && !props.resource) createMode.value = mode;
+}
 const rules = computed(() => ({
   name: props.resource ? [{ required: true, whitespace: true, message: "请输入资源名称", trigger: "blur" }] : [],
   ip: [{ required: true, message: "请输入 IP 地址", trigger: "blur" }],
@@ -58,6 +73,7 @@ function invalidateAuthentication() {
 /** 用户主动关闭时立即失效进行中的认证和保存；不能让旧请求借重新打开的共享 modelValue 回写。 */
 function closeEditor() {
   ++formGeneration;
+  ++createModeGeneration;
   ++authenticationGeneration;
   authenticating.value = false;
   saving.value = false;
@@ -79,6 +95,7 @@ watch(() => [open.value, props.resource] as const, async ([visible, resource]) =
   ++formGeneration;
   if (!visible) {
     ++authenticationGeneration;
+    ++createModeGeneration;
     authenticating.value = false;
     saving.value = false;
     batchSaving.value = false;
@@ -166,7 +183,7 @@ async function save() {
 </script>
 <template>
   <el-drawer v-model="open" :title="props.resource ? '编辑设备资源' : '新建设备资源'" :size="showBatch ? 'min(1180px, 96vw)' : 'min(720px, 96vw)'" destroy-on-close class="resource-editor-drawer">
-    <div v-if="!props.resource && isNetwork" class="resource-create-mode" role="group" aria-label="资源添加模式"><el-button :type="createMode === 'SINGLE' ? 'primary' : 'default'" :disabled="saving || loading || batchSaving" @click="createMode = 'SINGLE'">单台添加</el-button><el-button :type="createMode === 'BATCH' ? 'primary' : 'default'" :disabled="saving || loading || batchSaving" @click="createMode = 'BATCH'">批量添加</el-button></div>
+    <div v-if="!props.resource && isNetwork" class="resource-create-mode" role="group" aria-label="资源添加模式"><el-button :type="createMode === 'SINGLE' ? 'primary' : 'default'" :disabled="saving || loading || batchSaving" @click="selectCreateMode('SINGLE')">单台添加</el-button><el-button :type="createMode === 'BATCH' ? 'primary' : 'default'" :disabled="saving || loading || batchSaving" @click="selectCreateMode('BATCH')">批量添加</el-button></div>
     <ResourceBatchEditor v-if="showBatch" :disabled="saving || loading" @processing="batchSaving = $event" @saved="emit('saved'); open = false" />
     <el-form v-else ref="formRef" :model="form" :rules="rules" :disabled="saving || loading" v-loading="loading" label-position="top" class="editor-form resource-editor-form">
       <section class="form-section resource-editor-section">

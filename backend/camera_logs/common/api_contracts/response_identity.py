@@ -58,7 +58,7 @@ OPERATION = obj("异步任务控制操作；接收控制意图不表示设备状
     "taskId": field("string", "被控制任务的标识。"),
     "status": field("string", "PENDING 等待执行、SUCCEEDED 状态已到达、FAILED 失败、CANCELLED 被后续意图取消。"),
     "desiredState": field("string", "目标意图：RUNNING、STOPPED 或 PAUSED；历史操作可能省略。"),
-    "action": field("string", "操作来源与类型，如 start、stop、pause、resume、resume-wait-device、restart-blocked 或 system-resource-health-stop。"),
+    "action": field("string", "操作来源与类型，如 start、reschedule、stop、pause、resume、resume-wait-device、restart-blocked 或 system-resource-health-stop。"),
     "actor": field("string", "提交者标识；系统操作为 system。"),
     "createdAt": field("string", "控制意图创建时间。"),
     "updatedAt": field("string", "恢复阶段最近更新时间；未发生阶段更新时省略。"),

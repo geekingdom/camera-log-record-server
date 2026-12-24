@@ -302,6 +302,83 @@ async def verify_takeover_conflict(repo):
     )
 
 
+async def verify_maintenance_progress(repo):
+    """在真实领取事务中挂起一条软删写入，确认新建与部署恢复均不依赖它。"""
+    db = repo.db
+    queued, node_id, lease = await seed(repo, "maintenance")
+    queued.pop("_id", None)
+    await db.nodes.update_many({"id": {"$ne": node_id}}, {"$set": {"accepting": False}})
+    await db.tasks.update_many({"id": {"$ne": queued["id"]}}, {"$set": {"desiredState": "STOPPED"}})
+    await db.tasks.insert_many([
+        dict(queued, id="redeploy", status="STOPPED", runId="before", scheduledBudgetRunId="budget",
+             recoveryReason="CONTROLLED_DEPLOYMENT", port=2201),
+        {"id": "cleanup", "deletedAt": now(), "deletionState": "PENDING", "resourceId": "deleted",
+         "desiredState": "STOPPED", "restartRequested": True, "status": "STOPPED"},
+    ])
+    await db.resources.insert_one({"id": "deleted", "deletedAt": now(), "deletionState": "PENDING"})
+    stalled, release = asyncio.Event(), asyncio.Event()
+
+    async def stall_cleanup(_name, method, args, _kwargs):
+        """注入写应答延迟，不占用其他真实连接。"""
+        if method == "update_one" and args[0].get("id") == "cleanup":
+            stalled.set()
+            await release.wait()
+
+    repo.db = DatabaseProxy(db, {"tasks": stall_cleanup})
+    cycle = asyncio.create_task(scheduler.schedule_once(repo, lease=lease))
+    try:
+        async with asyncio.timeout(5):
+            await stalled.wait()
+            while await db.tasks.count_documents({"nodeId": node_id}) != 2:
+                await asyncio.sleep(.01)
+        check(not cycle.done(), "收尾已先行结束，无法证明并行领取")
+        restored = await db.tasks.find_one({"id": "redeploy"})
+        check(restored["scheduledBudgetRunId"] == "budget", "自动恢复重置了定时命令预算")
+        for identifier in (queued["id"], "redeploy"):
+            await assert_consistent(repo, identifier, node_id)
+    finally:
+        release.set()
+        try:
+            await cycle
+        finally:
+            repo.db = db
+    await scheduler.schedule_once(repo, lease=lease)
+    check((await db.resources.find_one({"id": "deleted"}))["deletionState"] == "DONE", "资源未完成收尾")
+    check(await db.endpoint_locks.count_documents({"taskId": "cleanup"}) == 0, "删除任务被重新领取")
+
+
+async def verify_queue_indexes(db):
+    """不指定 hint，以有大量终态数据的候选续页验证实际索引和扫描量。"""
+    historical = [{"id": f"history-{i:04}", "deletedAt": now(), "deletionState": "DONE",
+                   "desiredState": "STOPPED"} for i in range(1500)]
+    pending = [{"id": f"pending-{i:03}", "deletedAt": now(), "deletionState": "PENDING"} for i in range(40)]
+    metrics = []
+    queries = []
+    for table in ("resources", "tasks"):
+        await db[table].insert_many([dict(item) for item in historical + pending])
+        queries.append((table, f"{table}_pending_deletion_id_v1",
+                        {"deletedAt": {"$ne": None}, "deletionState": "PENDING"}))
+    await db.tasks.insert_many([{"id": f"recovery-{i:03}", "desiredState": "STOPPED",
+                                 "resourceHealthRecovery": {"authorizedAt": now()}} for i in range(40)])
+    queries.append(("tasks", "tasks_health_authorized_id_v1", {
+        "desiredState": "STOPPED", "nodeId": None, "deletedAt": None, "resourceDeleted": {"$ne": True},
+        "resourceHealthRecovery.authorizedAt": {"$exists": True}}))
+    for table, name, query in queries:
+        for cursor in (None, "history-0500"):
+            criteria = query | ({"id": {"$gt": cursor}} if cursor else {})
+            result = await db.command("explain", {"find": table, "filter": criteria, "sort": {"id": 1},
+                                                 "projection": {"_id": 0, "id": 1}, "limit": 20},
+                                      verbosity="executionStats")
+            plan = json.dumps(result["queryPlanner"]["winningPlan"], default=str)
+            stats = result["executionStats"]
+            metrics.append({"index": name, "cursor": cursor, "returned": stats["nReturned"],
+                            "keys": stats["totalKeysExamined"], "documents": stats["totalDocsExamined"]})
+            check(name in plan and '"stage": "SORT"' not in plan, f"{name} 未命中或发生阻塞排序")
+            check(stats["nReturned"] == 20 and stats["totalKeysExamined"] <= 22
+                  and stats["totalDocsExamined"] <= 22, f"{name} 扫描超过页大小")
+    return metrics
+
+
 async def main():
     """为每次运行创建随机库，所有验证完成或失败后均删除并关闭连接。"""
     settings = Settings()
@@ -318,8 +395,14 @@ async def main():
         await verify_stale_leases(repo)
         await verify_stop_conflict(repo)
         await verify_takeover_conflict(repo)
+        await verify_maintenance_progress(repo)
+        # 带历史数据重新初始化，校验升级重入及部分索引名称兼容。
+        await repo.initialize()
+        metrics = await verify_queue_indexes(repo.db)
         print(json.dumps({
             "passed": True,
+            "pendingIndexes": metrics,
+            "stalledCleanupRecovery": True,
             "rollbackAfterLockVerified": True,
             "rollbackAfterTaskVerified": True,
             "resumeBudgetVerified": True,

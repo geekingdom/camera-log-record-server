@@ -31,6 +31,7 @@ from verify_cross_worker_ssh_resume import (
     free_port,
     local_mongo_uri,
     stop,
+    wait_admissible_node,
     wait_ready,
     wait_task,
 )
@@ -76,6 +77,7 @@ async def main(isapi_port=80):
                     "id": node_id, "url": f"http://127.0.0.1:{worker_port}", "capacity": 10, "accepting": True,
                 })
                 response.raise_for_status()
+                await wait_admissible_node(mongo[name], node_id)
                 response = await client.post("/api/v1/resources", headers={"Idempotency-Key": uuid4().hex}, json={
                     "name": "ISAPI与采集独立回环设备", "kind": "HIKVISION_NETWORK", "ip": "127.0.0.1",
                     "username": "collector", "password": password, "authType": "BASIC",
@@ -201,6 +203,7 @@ async def verify_auth_reconnect_latch(isapi_port=80):
                     "id": node_id, "url": f"http://127.0.0.1:{worker_port}", "capacity": 10, "accepting": True,
                 })
                 response.raise_for_status()
+                await wait_admissible_node(mongo[name], node_id)
                 response = await client.post("/api/v1/resources", headers={"Idempotency-Key": uuid4().hex}, json={
                     "name": "401重连锁存回环设备", "kind": "HIKVISION_NETWORK", "ip": "127.0.0.1",
                     "username": "collector", "password": password, "authType": "BASIC",

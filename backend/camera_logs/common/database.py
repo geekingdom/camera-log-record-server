@@ -318,6 +318,16 @@ class Repository:
             partialFilterExpression={"status": "PENDING"},
         )
         await self.db.resources.create_index("deletionState")
+        # 维护游标按 id 续页，只把尚未完成的对象放入小型有序索引，历史记录不占队列。
+        for collection in ("tasks", "resources"):
+            await self.db[collection].create_index(
+                [("deletionState", 1), ("id", 1)], name=f"{collection}_pending_deletion_id_v1",
+                partialFilterExpression={"deletionState": "PENDING"},
+            )
+        await self.db.tasks.create_index(
+            [("desiredState", 1), ("nodeId", 1), ("id", 1)], name="tasks_health_authorized_id_v1",
+            partialFilterExpression={"resourceHealthRecovery.authorizedAt": {"$exists": True}},
+        )
         # 默认“查看全部”与包含软删除的历史列表均按创建时刻稳定分页，不能依赖内存排序。
         await self.db.resources.create_index(
             [("createdAt", -1), ("id", 1)],

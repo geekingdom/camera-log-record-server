@@ -61,6 +61,7 @@ from camera_logs.manuals.models import (
     ManualPage,
     ManualUpload,
 )
+from camera_logs.node.creation_admission import AdmissionAvailability
 from camera_logs.node.history_api import NodeHistoryDates, NodeHistoryResponse
 from camera_logs.resource_metrics.models import ResourceMetricDates
 
@@ -177,6 +178,7 @@ def _mapping() -> dict[str, dict[str, Any]]:
     add("POST", ("/api/v1/auth/registrations",), json(obj("公开注册提交回执。", {"id": field("string", "申请 ID。"), "status": field("string", "固定 PENDING。"), "createdAt": field("string", "提交时间。")}, ("id", "status", "createdAt")), PUBLIC + [(409, "用户名已有账户或未拒绝申请。"), (429, "公开申请过于频繁。")]))
     add("GET", ("/api/v1/users/registration-requests",), json(page(registration)))
     add("POST", ("/api/v1/users/registration-requests/{identifier}/review",), json(registration, MUTATE))
+    add("GET", ("/api/v1/admission/availability",), json(AdmissionAvailability.model_json_schema()))
     add("GET", ("/api/v1/tasks",), json(page(TASK)))
     add("POST", ("/api/v1/tasks",), json(TASK, MUTATE))
     add("GET", ("/api/v1/tasks/{task_id}",), json(TASK, NOT_FOUND))

@@ -334,3 +334,7 @@ WRITING 即使执行租约过期也不能视为物理关闭证明；仍有引用
 ### 监控快照、停用迁移及下载进度
 
 资源上的 resourceMonitorResult、任务上的挂载结果和会话标识随最近一次检查覆盖，空间随资源和任务数增长，不按检查次数追加。历史采样与挂载事件沿用原集合的保留策略。停用标记仅随任务存在，安全回收、部署交接时移除，按 BLOCKED 状态和节点统计。下载作业进度复用 jobs 文档，长阶段按秒采样并仅单调推进，终态及制品沿用原保留策略。未增加集合、索引或独立 TTL。
+
+## 调度维护索引
+
+未新增集合或改变 TTL。tasks 和 resources 的 `*_pending_deletion_id_v1` 部分索引按 deletionState、id 支持软删除待办轮转，每个 PENDING 对象最多一项，完成后移出。tasks 的 `tasks_health_authorized_id_v1` 仅索引存在 resourceHealthRecovery.authorizedAt 的任务，按 desiredState、nodeId、id 续页，授权消费或撤回后随标记移除。三个索引使用新名称，保留原查询索引。维护游标只存在进程内，重启按持久标记重扫。调度领取仍以租约、运行锁与事务为准。重新调度复用原 operations 和审计保留策略。真实副本集首尾页扫描验证见 scripts/verify_scheduler_transaction.py。

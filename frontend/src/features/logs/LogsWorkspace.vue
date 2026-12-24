@@ -9,7 +9,7 @@ import LogArchives from "./LogArchives.vue";
 import DownloadHistory from "./DownloadHistory.vue";
 import CommandHistory from "../commands/CommandHistory.vue";
 import LogTaskPicker from "./LogTaskPicker.vue";
-import { taskStatusLabel, taskStatusTone } from "../tasks/taskStatus";
+import { taskRuntimeStatusLabel, taskStatusTone } from "../tasks/taskStatus";
 const selected = defineModel<string>({ default: "" });
 const props = defineProps<{ canDownload?: boolean; canSend?: boolean; userId?: string; isAdmin?: boolean }>();
 const tab = ref("live");
@@ -75,7 +75,7 @@ onBeforeUnmount(() => { stateGeneration++; window.clearTimeout(stateTimer); });
         <strong>{{ currentTask?.name }}</strong>
         <span>{{ currentTask?.protocol }}</span>
         <span class="current-task-target">{{ target }}</span>
-        <el-tag v-if="!stateUnavailable" size="small" :type="taskStatusTone(currentTask?.status)">{{ taskStatusLabel(currentTask?.status) }}</el-tag>
+        <el-tag v-if="!stateUnavailable" size="small" :type="taskStatusTone(currentTask?.status)">{{ currentTask ? taskRuntimeStatusLabel(currentTask) : "未知" }}</el-tag>
         <el-tag v-else size="small" type="warning">状态不可用</el-tag>
       </template>
       <span v-else>{{ stateUnavailable ? "任务信息不可用" : "正在读取任务信息" }}</span>

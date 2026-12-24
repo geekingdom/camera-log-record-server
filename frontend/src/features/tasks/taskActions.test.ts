@@ -55,6 +55,13 @@ describe("availableTaskActions", () => {
       .toEqual([]);
   });
 
+  it("安全释放后无归属的停止任务显示重新调度和停止", () => {
+    expect(availableTaskActions(task({ status: "STOPPED", desiredState: "RUNNING", nodeId: null })))
+      .toEqual(["reschedule", "stop"]);
+    expect(availableTaskActions(task({ status: "STOPPED", desiredState: "RUNNING", nodeId: "node-a" })))
+      .toEqual([]);
+  });
+
   it("等待调度和连接中的任务只允许撤销运行意图", () => {
     expect(availableTaskActions(task({ status: "PENDING", desiredState: "RUNNING" })))
       .toEqual(["stop"]);

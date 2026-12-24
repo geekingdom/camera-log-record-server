@@ -5,7 +5,7 @@ import { ElMessage } from "element-plus";
 import { Search } from "lucide-vue-next";
 import { api } from "../../shared/api";
 import type { Task } from "../../shared/types";
-import { taskStatusLabel, taskStatusTone, taskStatusLabels } from "../tasks/taskStatus";
+import { taskRuntimeStatusLabel, taskStatusTone, taskStatusLabels } from "../tasks/taskStatus";
 import { sshTargetLabel } from "../tasks/sshTarget";
 import LogResourceFilter from "./LogResourceFilter.vue";
 
@@ -142,7 +142,7 @@ onBeforeUnmount(() => { generation += 1; });
         <el-table-column label="协议" min-width="140"><template #default="{ row }">{{ row.protocol }}<template v-if="row.protocol === 'SSH'"> · {{ sshTargetLabel(row.sshTarget) }}</template></template></el-table-column>
         <el-table-column label="目标" min-width="180"><template #default="{ row }">{{ row.ip }}:{{ row.port }}</template></el-table-column>
         <el-table-column label="状态" min-width="110">
-          <template #default="{ row }"><el-tag size="small" :type="taskStatusTone(row.status)">{{ taskStatusLabel(row.status) }}</el-tag></template>
+          <template #default="{ row }"><el-tag size="small" :type="taskStatusTone(row.status)">{{ taskRuntimeStatusLabel(row) }}</el-tag></template>
         </el-table-column>
         <el-table-column label="创建人" min-width="130"><template #default="{ row }">{{ row.createdByName || row.createdBy || '未记录' }}</template></el-table-column>
         <el-table-column label="创建时间（北京时间）" min-width="190"><template #default="{ row }">{{ createdTime(row.createdAt) }}</template></el-table-column>

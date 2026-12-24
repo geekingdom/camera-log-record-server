@@ -15,12 +15,13 @@ import secrets
 import socket
 import sys
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
 import httpx
 from camera_logs.common.config import Settings
+from camera_logs.common.database import now
 from cross_worker_ssh_resume_source import INITIAL_COMMANDS, DeviceInfoSource, SshSource
 from cryptography.fernet import Fernet
 from pymongo import AsyncMongoClient
@@ -48,6 +49,20 @@ def free_port():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         return listener.getsockname()[1]
+
+
+async def wait_admissible_node(database, node_id):
+    """等待真实 Worker 写入可接入心跳，禁止用管理配置创建后的冷快照代替。"""
+    async with asyncio.timeout(20):
+        while True:
+            node = await database.nodes.find_one({
+                "id": node_id, "heartbeat": {"$gte": now() - timedelta(seconds=15)},
+                "diskPercent": {"$lt": 90}, "accepting": True, "deletedAt": None,
+                "capacity": {"$gte": 1},
+            })
+            if node is not None:
+                return
+            await asyncio.sleep(.2)
 
 
 def environment(database, uri, root, node_id, port, token, key, password, *, start_background=False):
@@ -257,6 +272,7 @@ async def main(isapi_test_port=80):
                         },
                     )
                     response.raise_for_status()
+                await wait_admissible_node(mongo[database], "resume-a")
                 resource = await client.post(
                     "/api/v1/resources",
                     headers={"Idempotency-Key": "resource-" + uuid4().hex},

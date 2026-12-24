@@ -10,7 +10,11 @@ from camera_logs.common.config import Settings
 from camera_logs.common.database import now
 from camera_logs.main import create_app
 from camera_logs.resources.authentication import MAX_DEVICE_INFO_BYTES, authenticate_network_resource
-from camera_logs.resources.lifecycle import reconcile_resource_deletion
+from camera_logs.resources.lifecycle import (
+    reconcile_deleted_resources,
+    reconcile_deleted_tasks,
+    reconcile_resource_deletion,
+)
 from camera_logs.tasks.scheduler import schedule_once
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
@@ -34,6 +38,11 @@ def resource_client(tmp_path):
                         log_root=tmp_path, node_id="resources", start_background=False)
     with TestClient(create_app(settings, AsyncMongoMockClient().camera_logs)) as result:
         result.headers["Authorization"] = "Bearer resource-admin"
+        # 本 fixture 的创建成功断言需要真实准入条件；新建无节点拒绝另由专项测试覆盖。
+        result.portal.call(result.app.state.repo.db.nodes.insert_one, {
+            "id": "resource-admission-node", "heartbeat": now(), "accepting": True,
+            "diskPercent": 10, "capacity": 200, "capabilities": {"coredumpNfs": True},
+        })
         yield result
 
 
@@ -791,6 +800,101 @@ def test_paused_lock_cleanup_retries_after_lock_release_failure():
     assert run["endedAt"]
 
 
+def test_deleted_task_queue_rotates_past_timed_out_item(monkeypatch):
+    """首项存储卡住时，游标先前移，后续任务仍在同一轮得到收尾机会。"""
+    async def scenario():
+        database = AsyncMongoMockClient().db
+        await database.tasks.insert_many([
+            {"id": "a-stuck", "deletedAt": "then", "deletionState": "PENDING"},
+            {"id": "b-ready", "deletedAt": "then", "deletionState": "PENDING"},
+        ])
+        calls = []
+
+        async def reconcile(_repo, identifier, **_kwargs):
+            calls.append(identifier)
+            if identifier == "a-stuck":
+                await asyncio.sleep(.05)
+
+        monkeypatch.setattr("camera_logs.resources.lifecycle.DELETION_RECONCILE_ITEM_TIMEOUT_SECONDS", .01)
+        monkeypatch.setattr("camera_logs.resources.lifecycle.reconcile_task_deletion", reconcile)
+        repo = SimpleNamespace(db=database)
+        await reconcile_deleted_tasks(repo, limit=2)
+        return calls, repo._deleted_task_reconcile_cursor
+
+    calls, cursor = asyncio.run(scenario())
+    assert calls == ["a-stuck", "b-ready"]
+    assert cursor == "b-ready"
+
+
+def test_deleted_task_queue_wraps_cursor_before_revisiting_first_item(monkeypatch):
+    """有限页大小下，连续周期按 ID 轮转，不会一直只扫描历史首项。"""
+    async def scenario():
+        database = AsyncMongoMockClient().db
+        await database.tasks.insert_many([
+            {"id": identifier, "deletedAt": "then", "deletionState": "PENDING"}
+            for identifier in ("a", "b", "c")
+        ])
+        calls = []
+
+        async def reconcile(_repo, identifier, **_kwargs):
+            calls.append(identifier)
+
+        monkeypatch.setattr("camera_logs.resources.lifecycle.reconcile_task_deletion", reconcile)
+        repo = SimpleNamespace(db=database)
+        for _ in range(4):
+            await reconcile_deleted_tasks(repo, limit=1)
+        return calls
+
+    assert asyncio.run(scenario()) == ["a", "b", "c", "a"]
+
+
+def test_deleted_resource_queue_marks_legacy_tasks_without_repeating_task_cleanup(monkeypatch):
+    """资源后台只批量补旧标记；连接和锁收尾必须留给独立任务队列。"""
+    async def scenario():
+        database = AsyncMongoMockClient().db
+        await database.resources.insert_one({"id": "legacy", "deletedAt": "then", "deletionState": "PENDING"})
+        await database.tasks.insert_many([
+            {"id": f"task-{index}", "resourceId": "legacy", "deletedAt": None,
+             "desiredState": "RUNNING", "status": "PENDING"}
+            for index in range(3)
+        ])
+        calls = []
+
+        async def task_cleanup(*args, **kwargs):
+            calls.append((args, kwargs))
+
+        monkeypatch.setattr("camera_logs.resources.lifecycle.reconcile_task_deletion", task_cleanup)
+        repo = SimpleNamespace(db=database)
+        await reconcile_deleted_resources(repo, limit=1)
+        return ([item async for item in database.tasks.find({}).sort("id", 1)], calls,
+                await database.resources.find_one({"id": "legacy"}))
+
+    tasks, calls, resource = asyncio.run(scenario())
+    assert calls == []
+    assert all(task["deletedAt"] == "then" and task["resourceDeleted"] is True for task in tasks)
+    assert resource["deletionState"] == "PENDING"
+
+
+def test_resource_reconciliation_repairs_already_deleted_task_missing_deletion_state():
+    """旧任务已有删除时间但缺少 PENDING/DONE 时，仍可进入独立任务收尾队列。"""
+    async def scenario():
+        database = AsyncMongoMockClient().db
+        await database.resources.insert_one({"id": "old-resource", "deletedAt": "resource-time", "deletionState": "DONE"})
+        await database.tasks.insert_one({
+            "id": "old-task", "resourceId": "old-resource", "deletedAt": "task-time",
+            "desiredState": "STOPPED", "status": "STOPPED",
+        })
+        repo = SimpleNamespace(db=database)
+        await reconcile_resource_deletion(repo, "old-resource")
+        return await database.tasks.find_one({"id": "old-task"}), await database.resources.find_one({"id": "old-resource"})
+
+    task, resource = asyncio.run(scenario())
+    assert task["deletedAt"] == "task-time"
+    assert task["deletionState"] == "DONE"
+    assert task["resourceDeleted"] is True
+    assert resource["deletionState"] == "DONE"
+
+
 def test_active_task_keeps_resource_deletion_pending_until_node_and_lock_release(resource_client):
     """仍归属活跃节点的任务不会让软删除提前宣告完成。"""
     resource = resource_client.post("/api/v1/resources", headers={"Idempotency-Key": "active-delete"},
@@ -825,8 +929,10 @@ def test_scheduler_reconciles_pending_resource_deletions(tmp_path):
         await database.tasks.insert_one({"id": "pending-task", "resourceId": "pending-resource", "nodeId": None,
                                         "desiredState": "RUNNING", "status": "PENDING"})
         repo = SimpleNamespace(db=database, settings=SimpleNamespace(cluster_capacity=10))
-        await schedule_once(repo)
-        await schedule_once(repo)
+        # 资源补标、任务连接收尾和资源 DONE 核验是相互独立的维护队列；并行执行
+        # 时第三个周期观察第二个周期才确认的任务终态，不能依赖协程调度顺序。
+        for _ in range(3):
+            await schedule_once(repo)
         return await database.resources.find_one({"id": "pending-resource"}), await database.tasks.find_one({"id": "pending-task"})
 
     resource, task = asyncio.run(scenario())
