@@ -3,6 +3,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { CirclePause, CirclePlay, CircleStop, Edit3, Info, RotateCcw, Trash2 } from "lucide-vue-next";
 import { ElMessage } from "element-plus";
+import { vViewportTableScroll } from "../../shared/viewportTableScroll";
 import { api } from "../../shared/api";
 import { confirmAction } from "../../shared/confirm";
 import type { Task } from "../../shared/types";
@@ -233,7 +234,7 @@ const rows = computed(() => props.items);
   <div v-if="results.length" class="bulk-operation-result" aria-live="polite"><p>已提交 {{ results.filter(item => item.status === 'success').length }} 项控制请求；失败 {{ results.filter(item => item.status === 'error').length }} 项；跳过 {{ results.filter(item => item.status === 'skipped').length }} 项。</p><ul><li v-for="item in results" :key="item.id">{{ item.name }}：{{ item.status === 'success' ? '已提交控制请求' : item.status === 'error' ? `失败${item.error ? `（${item.error}）` : ''}` : '跳过' }}</li></ul></div>
   <div v-if="deleteResults.length" class="bulk-delete-result" aria-live="polite"><p>已删除 {{ deleteResults.filter(item => item.status === 'success').length }} 项；失败 {{ deleteResults.filter(item => item.status === 'error').length }} 项；未执行 {{ deleteResults.filter(item => item.status === 'skipped').length }} 项。</p><ul><li v-for="item in deleteResults" :key="item.id">{{ item.name }}：{{ item.status === 'success' ? '已删除，日志按保留期保存' : item.status === 'error' ? `删除失败${item.error ? `（${item.error}）` : ''}` : '未执行' }}</li></ul></div>
   <el-table
-    ref="table"
+    v-viewport-table-scroll ref="table"
     scrollbar-always-on
     v-loading="props.loading"
     :data="rows"

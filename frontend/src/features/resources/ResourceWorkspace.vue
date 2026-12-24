@@ -3,6 +3,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { Activity, Archive, ChartLine, Edit3, Eye, FileArchive, History, KeyRound, Network, Plus, Search, Server, Trash2 } from "lucide-vue-next";
+import { vViewportTableScroll } from "../../shared/viewportTableScroll";
 import { api } from "../../shared/api";
 import { requireAdmissionAvailability } from "../../shared/admission";
 import { confirmAction } from "../../shared/confirm";
@@ -339,7 +340,7 @@ defineExpose({ reload: load });
       </div>
     </div>
   </div>
-  <el-table ref="table" row-key="id" reserve-selection :data="resources" v-loading="loading" scrollbar-always-on class="data-table resource-table" empty-text="暂无设备资源" @select="updateExplicitSelection" @select-all="updateExplicitSelection" @selection-change="updateSelection" @sort-change="changeSort">
+  <el-table v-viewport-table-scroll ref="table" row-key="id" reserve-selection :data="resources" v-loading="loading" scrollbar-always-on class="data-table resource-table" empty-text="暂无设备资源" @select="updateExplicitSelection" @select-all="updateExplicitSelection" @selection-change="updateSelection" @sort-change="changeSort">
     <el-table-column type="selection" width="48" :selectable="canBulkDelete" />
     <el-table-column label="资源身份" prop="identity" sortable="custom" min-width="250"><template #default="{ row }"><div class="resource-identity"><span class="resource-kind-icon" :class="row.kind === 'HIKVISION_NETWORK' ? 'network' : 'serial'"><component :is="kindIcon(row.kind)" :size="17" /></span><div><strong>{{ row.name }}</strong><div class="resource-type-line"><span>{{ kindLabel(row.kind) }}</span><el-tag v-if="row.deletedAt" type="info" size="small">已删除 · 日志保留</el-tag></div></div></div></template></el-table-column>
     <el-table-column label="网络地址" prop="ip" sortable="custom" min-width="165"><template #default="{ row }"><span class="resource-ip">{{ row.ip }}</span><small class="resource-subtle">{{ row.kind === 'HIKVISION_NETWORK' ? 'HTTP 设备入口' : 'Telnet 串口入口' }}</small></template></el-table-column>

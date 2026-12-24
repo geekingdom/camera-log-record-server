@@ -127,6 +127,16 @@ code { font-size: 11px; white-space: normal; word-break: break-all; }
 .el-message-box__content { min-height: 0; overflow: auto; }
 .el-message-box__message { min-width: 0; overflow-wrap: anywhere; }
 .el-scrollbar__bar.is-horizontal { height: 9px; }
+/* 横条位于固定操作列上方，加载遮罩及弹窗仍然优先接收操作。 */
+.data-table .el-scrollbar__bar.viewport-table-track {
+  z-index: 5;
+  height: 12px;
+  background: #edf2f0;
+  border-radius: 6px;
+  box-shadow: 0 0 0 1px #fff;
+  --el-scrollbar-bg-color: #6b8983;
+  --el-scrollbar-hover-bg-color: #396e65;
+}
 .el-scrollbar__bar.is-vertical { width: 9px; }
 .el-scrollbar__thumb { --el-scrollbar-opacity: .65; --el-scrollbar-hover-opacity: .9; }
 .el-dialog__title { font-size: 17px; font-weight: 600; }

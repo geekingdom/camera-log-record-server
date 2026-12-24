@@ -242,3 +242,25 @@ def test_stop_idempotence_and_start_endpoints(client):
         result = client.post(f'/api/v1/tasks/{task["id"]}/stop')
         assert result.status_code == 202
         assert client.get(f'/api/v1/operations/{result.json()["id"]}').json()["status"] == "SUCCEEDED"
+
+
+def test_task_archive_revision_stays_private_after_retention(client):
+    """归档清理更新任务并发版本后，已有任务的列表、详情和编辑仍须通过严格响应校验。"""
+    created = client.post("/api/v1/tasks", headers={"Idempotency-Key": "archive-task"}, json={
+        "name": "归档任务", "protocol": "SSH", "ip": "127.0.0.1", "port": 22,
+        "username": "root", "password": "fixture", "resourceId": "fixture-device",
+    })
+    assert created.status_code == 201
+    task = created.json()
+    tasks = client.app.state.repo.db.tasks
+    query = {"id": task["id"]}
+    client.portal.call(tasks.update_one, query, {"$inc": {"recordArchiveRevision": 1268}})
+    path = f"/api/v1/tasks/{task['id']}"
+    listing = client.get("/api/v1/tasks")
+    detail = client.get(path)
+    changed = client.patch(path, json={"version": task["version"], "name": "归档后编辑"})
+    assert listing.status_code == detail.status_code == changed.status_code == 200
+    for item in (listing.json()["items"][0], detail.json(), changed.json()):
+        assert item["id"] == task["id"]
+        assert "recordArchiveRevision" not in item
+    assert client.portal.call(tasks.find_one, query)["recordArchiveRevision"] == 1268

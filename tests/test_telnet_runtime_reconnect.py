@@ -53,9 +53,13 @@ async def test_telnet_idle_reconnects_after_client_close_and_reuses_run_budget(t
                 logins.append((connection_number, username, password))
                 writer.write(b"BusyBox built-in shell (ash)\n# ")
                 await writer.drain()
+            # 持续发送到收到本会话的定时命令，之后只读到 EOF。避免客户端关闭时
+            # 仍向其写 NOP，未读数据可触发 TCP RST，使正常关闭的断言受调度时序影响。
+            send_nop = True
             while True:
-                writer.send_iac(b"\xff\xf1")
-                await writer.drain()
+                if send_nop:
+                    writer.send_iac(b"\xff\xf1")
+                    await writer.drain()
                 try:
                     chunk = await asyncio.wait_for(reader.read(65536), .1)
                 except TimeoutError:
@@ -67,6 +71,7 @@ async def test_telnet_idle_reconnects_after_client_close_and_reuses_run_budget(t
                     return
                 payload.extend(chunk)
                 commands = _command_lines(payload)
+                send_nop = b"probe" not in commands
                 if connection_number == 2 and b"prtHardInfo" in commands:
                     second_initialised.set()
                 # 每条命令可跨 TCP 分包，因此只按每个连接的累计字节判断。

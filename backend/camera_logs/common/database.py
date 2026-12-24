@@ -29,6 +29,8 @@ def public(document):
             "authVersion",
             "scheduledBudgetRunId",
             "scheduledBudgetResetPending",
+            # 历史运行归档和清理事务使用的并发版本，不属于任务公开合同。
+            "recordArchiveRevision",
             "tokenHash",
             "tokenEncrypted",
             "path",

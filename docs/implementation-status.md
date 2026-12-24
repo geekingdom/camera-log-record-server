@@ -1,10 +1,17 @@
 # 当前状态总表
 
+## 设备资源和采集任务表格、初始化加载
+
+- ResourceWorkspace 和 TaskList 使用 shared/viewportTableScroll.ts 将原横条停靠在可见表体下沿。桌面保留固定操作列，窄屏可滚动到操作列。表尾进入屏幕后横条回到分页区上方，页面仍负责纵向滚动。
+- scripts/browser_table_scroll.mjs 已纳入生产预览验收。总计 40 条、每页 20 条，在 1440 和 390 像素宽度对两张表的首行、中段及末尾实际拖动滑块，验证表头同步和桌面操作列位置。前端 317 项、构建及隔离 Worker 浏览器实时日志与小时下载通过。
+- common/database.public 排除历史运行归档与记录清理事务的内部版本 recordArchiveRevision，保留数据库并发控制和严格响应校验。tests/test_api.py 复现旧版列表校验失败，修复后列表、详情、编辑通过。本机含归档记录的 14 条任务列表和逐项详情均返回 200。上线需更新 API 和前端，无需清库。
+- 全量后端 2638 项、Ruff 和生产预览浏览器验收通过。tests/test_telnet_runtime_reconnect.py 的模拟设备接收定时命令后停止主动写入保活帧，避免关闭时仍写入造成连接重置。设备与串口连续三轮均通过，保留原有关闭、空闲超时、命令顺序及预算断言。
+
 ## 节点停用与部署遗留任务恢复、创建准入
 
 - tasks/scheduler、resources/lifecycle 和 health 拆分维护队列，旧版仍期望运行且已释放节点的任务由新调度器自动领取。node/creation_admission 与创建事务共享准入规则。
 - 真实 MongoDB 副本集验证维护慢写期间领取、重入初始化和 3 个部分索引首/续页。实际 Worker 回环 SSH 验证停用 A 后新调度器接管到 B、唯一节点重新启用、旧预算延续及新旧归档归属。另在隔离库验证 64 条待恢复记录、16 条主动停止记录、240 条删除记录，只有 64 条被领取，无设备建连。
-- 公开准入查询及创建事务、等待调度与重新调度见 tasks/api、tasks/control、TaskList 和 tests/test_creation_admission.py。后端全量 2636 项、Ruff、前端 317 项和构建、浏览器新增拦截与实时日志下载、100 并发 3 轮订阅验证通过。生产预览的资源与任务创建场景显式提供可接入响应，verify_automation_churn 在并发与令牌撤销期间持续刷新模拟节点心跳。提交后的 CI 以同一提交号的 Actions 记录为准。待公司环境更新 API 与全部节点后核对旧任务、设备连通及实际 NFS。
+- 公开准入查询及创建事务、等待调度与重新调度见 tasks/api、tasks/control、TaskList 和 tests/test_creation_admission.py。后端全量 2638 项、Ruff、前端 317 项和构建、浏览器新增拦截与实时日志下载、100 并发 3 轮订阅验证通过。生产预览的资源与任务创建场景显式提供可接入响应，verify_automation_churn 在并发与令牌撤销期间持续刷新模拟节点心跳。提交后的 CI 以同一提交号的 Actions 记录为准。待公司环境更新 API 与全部节点后核对旧任务、设备连通及实际 NFS。
 - users/write_gate 对同账号资源、批量资源和任务的提交阶段排队，等待上限 10 秒，设备认证在队列外。Mongo 事务继续负责跨 API 并发正确性。相同本机 100 并发 3 轮合成验收中 301 次资源创建的服务端 P99 从 4092 毫秒降至 1136 毫秒，非生产容量承诺。真实副本集用户删除竞争、批量原子性、幂等重放和审计回滚通过。
 
 ## Coredump 装配与跨会话证据
