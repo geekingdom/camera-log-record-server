@@ -23,7 +23,7 @@ from camera_logs.resources.authentication import DeviceOfflineError, authenticat
 from camera_logs.resources.authentication_records import record_authentication
 from camera_logs.resources.models import ResourceBatchInput, ResourceInput
 from camera_logs.resources.sharing import validate_share_users
-from camera_logs.users.write_gate import claim_active_user_for_resource_write
+from camera_logs.users.write_gate import claim_active_user_for_resource_write, serialize_creation
 
 logger = logging.getLogger(__name__)
 _AUTHENTICATION_CONCURRENCY = 4
@@ -164,7 +164,8 @@ def install_batch_creation_route(app, repo):
             return documents
 
         try:
-            created = await audited_mutations.mutation_transaction(repo(), commit)
+            async with serialize_creation(repo(), user["id"]):
+                created = await audited_mutations.mutation_transaction(repo(), commit)
         except DuplicateKeyError as error:
             confirmed = await _recover_confirmed(repo(), digest, user["id"], key)
             if confirmed is not None:

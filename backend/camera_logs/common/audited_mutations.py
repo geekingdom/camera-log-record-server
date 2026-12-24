@@ -14,6 +14,7 @@ from pymongo.write_concern import WriteConcern
 
 from camera_logs.common.database import now
 from camera_logs.common.models import new_id
+from camera_logs.users.write_gate import serialize_creation
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,9 @@ async def audited_create(repo, actor, key, action, payload, collection, prepare,
         return document
 
     try:
+        if collection == "resources":
+            async with serialize_creation(repo, actor):
+                return await mutation_transaction(repo, commit)
         return await mutation_transaction(repo, commit)
     except DuplicateKeyError as error:
         confirmed = await _recover_confirmed(repo, actor, key, digest, collection)

@@ -1,11 +1,14 @@
 """无健康接入节点时拒绝所有创建入口，已有记录和幂等重放保持可用。"""
 
+import asyncio
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from camera_logs.common.config import Settings
 from camera_logs.common.database import now
 from camera_logs.main import create_app
+from camera_logs.users.write_gate import serialize_creation
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from mongomock_motor import AsyncMongoMockClient
@@ -118,3 +121,28 @@ def test_cluster_capacity_and_task_nfs(isolated):
     isolated.portal.call(db.platform_settings.update_one, {"id": "platform"}, {"$set": {"clusterCapacity": 1}}, True)
     isolated.portal.call(db.tasks.insert_one, {"id": "other", "nodeId": "b"})
     assert "容量" in isolated.get(AVAILABILITY).json()["reason"]
+
+
+async def test_same_account_creation_serialization_and_cancellation():
+    """同账号提交顺序执行，取消中间等待者不会卡住后续请求或阻塞其他账号。"""
+    repo = SimpleNamespace()
+    entered = []
+
+    async def create(actor, index):
+        async with serialize_creation(repo, actor):
+            entered.append(index)
+
+    async with asyncio.timeout(2):
+        async with serialize_creation(repo, "a"):
+            first = asyncio.create_task(create("a", 1))
+            cancelled = asyncio.create_task(create("a", 2))
+            last = asyncio.create_task(create("a", 3))
+            await asyncio.sleep(0)
+            await create("b", 4)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            assert entered == [4]
+        await asyncio.gather(first, last)
+    assert entered == [4, 1, 3]
+    assert not repo._creation_locks

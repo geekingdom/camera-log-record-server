@@ -12,7 +12,7 @@ from camera_logs.common.models import new_id
 from camera_logs.node.creation_admission import require_admission
 from camera_logs.resources.health_policy import resource_health_blocks_task
 from camera_logs.tasks.claim import requires_coredump_nfs
-from camera_logs.users.write_gate import claim_active_user_for_resource_write
+from camera_logs.users.write_gate import claim_active_user_for_resource_write, serialize_creation
 
 
 async def _claim_resources(db, document, session):
@@ -131,7 +131,8 @@ async def create_task(repo, user, key, payload, prepare):
         return _response(task)
 
     try:
-        return await audited_mutations.mutation_transaction(repo, commit)
+        async with serialize_creation(repo, actor):
+            return await audited_mutations.mutation_transaction(repo, commit)
     except (HTTPException, asyncio.CancelledError):
         raise
     except (DuplicateKeyError, PyMongoError) as error:
