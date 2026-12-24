@@ -149,14 +149,19 @@ async def exercise(app, port, token, calls, *, rounds=4, concurrency=12):
                 await api(client, "DELETE", f"/api/v1/tasks/{identifier}?version=1", 202)
                 await api(client, "DELETE", f"/api/v1/resources/{resource['id']}?version=1", 202)
 
+        async def heartbeat():
+            """模拟真实节点独立心跳，持续覆盖慢速 CI 的整轮创建及最后的令牌撤销。"""
+            while not stop_queries.is_set():
+                await repo.db.nodes.update_one({"id": "synthetic-tail"}, {"$set": {"heartbeat": now()}})
+                try:
+                    await asyncio.wait_for(stop_queries.wait(), timeout=2)
+                except TimeoutError:
+                    continue
+
         query = asyncio.create_task(query_resources())
+        pulse = asyncio.create_task(heartbeat())
         try:
             for number in range(rounds):
-                # 每轮在随机库刷新模拟节点的完整准入快照；100 并发场景不依赖首轮已过期心跳。
-                await repo.db.nodes.update_one({"id": "synthetic-tail"}, {"$set": {
-                    "heartbeat": now(), "diskPercent": 10, "accepting": True, "capacity": 200,
-                    "capabilities": {"coredumpNfs": True},
-                }})
                 # 任一路失败必须先取消并等待所有同轮协程，之后才能关闭服务与删除随机库。
                 async with asyncio.TaskGroup() as group:
                     cycles = [group.create_task(cycle(number * concurrency + i, i % 2 == 0))
@@ -184,7 +189,7 @@ async def exercise(app, port, token, calls, *, rounds=4, concurrency=12):
                 raise AssertionError("任务软删除历史不完整")
         finally:
             stop_queries.set()
-            await query
+            await asyncio.gather(query, pulse)
     return {"rounds": results, "revocation": revocation, "resourceRequests": len(latencies),
             "resourceLatencyMs": {"p50": percentile(latencies, .5), "p99": percentile(latencies, .99),
                                   "max": round(max(latencies), 3)}}

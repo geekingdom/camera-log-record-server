@@ -116,6 +116,8 @@ try {
     viewport: { width: 1440, height: 1000 },
   });
   await context.route("**/api/v1/**", async (route) => {
+    if (new URL(route.request().url()).pathname === "/api/v1/admission/availability")
+      return route.fulfill({ json: { available: true, reason: "" } });
     const request = route.request(),
       url = new URL(request.url()),
       path = url.pathname;
