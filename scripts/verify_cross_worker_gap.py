@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import httpx
 from camera_logs.common.config import Settings
+from camera_logs.logs.compression import shutdown_compression
 from camera_logs.logs.storage import HourlyWriter
 from cryptography.fernet import Fernet
 from pymongo import AsyncMongoClient
@@ -216,7 +217,13 @@ async def main():
             failed = False
         finally:
             writer_errors = await asyncio.gather(*(writer.close() for writer in writers), return_exceptions=True)
-            stop_errors = await asyncio.gather(*(stop(process) for process in reversed(processes)), return_exceptions=True)
+            # 写入器属于验证进程，小时包完成后其索引仍可能写入。与两台 Worker
+            # 一并收尾，等待本进程的归档和索引退出后才能离开临时目录。
+            stop_errors = await asyncio.gather(
+                shutdown_compression(timeout_seconds=30),
+                *(stop(process) for process in reversed(processes)),
+                return_exceptions=True,
+            )
             if failed:
                 for log in logs:
                     tail = log_tail(log)
