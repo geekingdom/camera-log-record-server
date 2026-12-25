@@ -37,8 +37,8 @@ class MonitorConnection:
         marker = re.search(rb"(__CAMERA_LOGS_METRIC_[0-9a-f]+__)", data)
         if marker is None:
             return
-        if b"(mount);" in data:
-            body, status = next(self.mount_responses), b"0"
+        if b'camera_mount="$(mount)"' in data:
+            body, status = b"\n" + marker[1] + b":BEGIN\n" + next(self.mount_responses), b"0"
         elif b"(top -bn1);" in data:
             # CPU 命令本身失败；采样器只能记录 PARTIAL，不能影响接收器或其它监控。
             body, status = b"top: synthetic failure\n", b"1"
@@ -96,7 +96,7 @@ async def test_parallel_monitors_isolate_mount_and_cpu_failures_keep_logs_ordere
     absent = b"rootfs on / type rootfs (rw)\n"
     present = f"{target} on /core type nfs (rw)\n".encode()
     logs, events = [], []
-    first_connection = MonitorConnection([absent, absent])
+    first_connection = MonitorConnection([absent] * 4)
     first = Collector(_task(), tmp_path, connection_factory=lambda _task: first_connection,
                       on_log=lambda chunk: logs.append(chunk.data))
     await first.start()
@@ -150,7 +150,7 @@ async def test_parallel_monitors_isolate_mount_and_cpu_failures_keep_logs_ordere
             await asyncio.sleep(0)
     await second.stop()
 
-    assert sum(b"(mount);" in write for write in second_connection.writes) >= 1
+    assert sum(b'camera_mount="$(mount)"' in write for write in second_connection.writes) >= 1
     assert not any(b"gdbcfg" in write for write in second_connection.writes)
     assert ("UNMOUNTED", None) in reconnected_events
     assert second_connection.close_calls == 1

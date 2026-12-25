@@ -674,3 +674,30 @@ async def test_missing_default_process_is_not_persisted_as_zero_but_real_zero_is
 
     sample = (await db.resource_metric_hours.find_one({"resourceId": "x"}))["samples"][0]
     assert sample["values"] == [{"id": "process:Dsp_Main", "name": "Dsp_Main", "value": 0, "unit": "KB"}]
+
+
+async def test_mount_capture_ignores_high_volume_logs_before_split_start_marker():
+    """挂载输出之前的高流量日志不占用监控窗口，且跨包标记仍可识别。"""
+    import re
+
+    from camera_logs.collection.command_dispatcher import CommandDispatcher
+
+    connection = _CaptureConnection()
+    dispatcher = CommandDispatcher({}, resolve_debug_password=None, on_debug=None,
+                                   connection=lambda: connection, accepting=lambda: True,
+                                   stopping=lambda: False, closed=lambda: False)
+    sender = asyncio.create_task(dispatcher.sender_loop())
+    try:
+        captured = asyncio.create_task(dispatcher.capture_command("mount"))
+        while not connection.writes:
+            await asyncio.sleep(0)
+        marker = re.search(rb"(__CAMERA_LOGS_METRIC_[0-9a-f]+__)", connection.writes[0])[1]
+        for _ in range(10):
+            dispatcher.observe_received(b"log " * 16384)
+        dispatcher.observe_received(b"\n" + marker[:10])
+        dispatcher.observe_received(marker[10:] + b":BEGIN\r")
+        dispatcher.observe_received(b"\nmount table\n" + marker + b":0\r\n" + b"log " * 65536)
+        assert await asyncio.wait_for(captured, 1) == b"mount table"
+    finally:
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)

@@ -33,7 +33,7 @@ async def test_transient_lease_and_unconfirmed_mount_retry_in_session():
     """租约读取失败、假阳性回显、配置后未挂载都不能冒报成功或永久退出。"""
     commands, events = [], []
     responses = iter([ABSENT + f"echo {TARGET} on /core type nfs (rw)\n".encode(),
-                      ABSENT, ABSENT, PRESENT])
+                      ABSENT, ABSENT, ABSENT, ABSENT, PRESENT])
     calls = 0
 
     async def guard():
@@ -57,7 +57,7 @@ async def test_transient_lease_and_unconfirmed_mount_retry_in_session():
     with pytest.raises(asyncio.CancelledError):
         await monitor_mount(send, report, TARGET, guard=guard, interval=0, wait_after_false=True)
     assert events == ["FAILED", "FAILED", "MOUNTED"]
-    assert commands == ["debug", "mount", "gdbcfg", "mount", "mount", "gdbcfg", "mount"]
+    assert commands == ["debug", "mount", "gdbcfg", "mount", "mount", "mount", "mount", "gdbcfg", "mount"]
 
 
 async def test_reconnect_recreates_disappeared_local_export(tmp_path):
@@ -140,7 +140,7 @@ async def test_configured_but_absent_mount_has_distinct_safe_reason():
 
     with pytest.raises(asyncio.CancelledError):
         await monitor_mount(send, report, TARGET)
-    assert commands == ["debug", "mount", "gdbcfg", "mount"]
+    assert commands == ["debug", "mount", "gdbcfg", "mount", "mount", "mount"]
 
 
 async def test_disabled_monitor_does_not_prepare_local_directory(tmp_path):

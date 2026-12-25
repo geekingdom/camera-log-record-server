@@ -264,3 +264,24 @@ async def test_late_cleanup_preserves_reconnected_session_status():
                                  "ConnectionError", logging.getLogger(__name__))
     assert (await db.tasks.find_one({"id": "t"}))["coredumpMountStatus"] == "MOUNTED"
     assert await db.events.count_documents({"sessionId": "old", "status": "UNMOUNT_FAILED"}) == 1
+
+
+async def test_repeated_coredump_failure_refreshes_current_status_without_event_spam(tmp_path, monkeypatch):
+    """相同原因限频写审计，但当前会话状态持续刷新，原因变化立即留下事件。"""
+    repo = Repository(AsyncMongoMockClient().camera_logs, Settings(
+        _env_file=None, encryption_key=Fernet.generate_key().decode(), log_root=tmp_path, node_id="node-a"))
+    task = {"id": "task-a", "runId": "run-a", "generation": 3, "nodeId": "node-a"}
+    collector = SimpleNamespace(session_id="session-a")
+    await repo.db.tasks.insert_one(task | {"sessionId": collector.session_id})
+    stamp = now()
+    monkeypatch.setattr("camera_logs.collection.coredump_lease.now", lambda: stamp)
+    logger = logging.getLogger(__name__)
+    await record_coredump_status(repo, task, collector, "FAILED", "TimeoutError", logger)
+    first = await repo.db.tasks.find_one({"id": task["id"]})
+    stamp += timedelta(seconds=60)
+    await record_coredump_status(repo, task, collector, "FAILED", "TimeoutError", logger)
+    latest = await repo.db.tasks.find_one({"id": task["id"]})
+    assert latest["coredumpCheckedAt"] > first["coredumpCheckedAt"]
+    assert await repo.db.events.count_documents({"taskId": task["id"]}) == 1
+    await record_coredump_status(repo, task, collector, "FAILED", "MountNotConfirmed", logger)
+    assert await repo.db.events.count_documents({"taskId": task["id"]}) == 2

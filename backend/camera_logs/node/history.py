@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pymongo import ReturnDocument
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from camera_logs.common.database import now
 from camera_logs.common.presentation_time import SHANGHAI
@@ -16,6 +16,9 @@ from camera_logs.node.health import measurements, node_health
 
 RETENTION = timedelta(days=7)
 BUCKET_SECONDS = 60
+HISTORY_WRITE_SECONDS = 2
+HISTORY_SAMPLE_SECONDS = 25
+HISTORY_CLEANUP_SECONDS = 5
 MAX_POINTS = 7 * 24 * 60
 HISTORY_CLEANUP_LEASE_SECONDS = 15 * 60
 HISTORY_CLEANUP_BATCH_SIZE = 1000
@@ -53,13 +56,27 @@ def snapshot(node: dict[str, Any], stamp) -> dict[str, Any]:
     }
 
 
-async def sample_once(repo) -> None:
-    """平台侧定时快照；离线节点同样留样，但缺失测量值保持 null 而非伪造零。"""
-    stamp = now()
+async def sample_once(repo, *, reference=None) -> tuple[int, int]:
+    """保留实际观测时间，单节点慢写不阻断后续节点。"""
+    stamp = reference or now()
+    saved = failed = 0
     async for node in repo.db.nodes.find({"deletedAt": None}):
         item = snapshot(node, stamp)
-        await repo.db.node_runtime_history.update_one(
-            {"nodeId": item["nodeId"], "bucket": item["bucket"]}, {"$set": item}, upsert=True)
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(HISTORY_WRITE_SECONDS):
+                    await repo.db.node_runtime_history.update_one(
+                        {"nodeId": item["nodeId"], "bucket": item["bucket"]},
+                        {"$set": item}, upsert=True)
+            except (PyMongoError, TimeoutError) as error:
+                if attempt:
+                    failed += 1
+                    logger.warning("节点历史写入失败 node=%s bucket=%s type=%s",
+                                   item["nodeId"], item["bucket"], type(error).__name__)
+            else:
+                saved += 1
+                break
+    return saved, failed
 
 
 def cleanup_cutoff(stamp: datetime) -> datetime:
@@ -139,21 +156,44 @@ async def cleanup_expired(repo, *, reference: datetime | None = None) -> dict[st
 async def history_loop(repo) -> None:
     """独立于 Worker tick 的一分钟采样；每日零点后低频清理不影响调度和采集。"""
     attempted_day: str | None = None
+    previous_bucket = None
+    clock = asyncio.get_running_loop()
     while True:
-        try:
-            stamp = now()
-            await sample_once(repo)
+        stamp = now()
+        bucket = _bucket(stamp)
+        if previous_bucket is None or bucket > previous_bucket:
+            if previous_bucket is not None and bucket - previous_bucket > timedelta(minutes=1):
+                skipped = int((bucket - previous_bucket).total_seconds() // BUCKET_SECONDS) - 1
+                logger.warning("节点历史采样跳过分钟 count=%d previous=%s current=%s",
+                               skipped, previous_bucket, bucket)
+            previous_bucket = bucket
+            started = clock.time()
+            try:
+                async with asyncio.timeout(HISTORY_SAMPLE_SECONDS):
+                    saved, failed = await sample_once(repo, reference=stamp)
+                elapsed = clock.time() - started
+                if elapsed >= HISTORY_WRITE_SECONDS or failed:
+                    logger.warning("节点历史采样延迟或部分失败 bucket=%s saved=%d failed=%d seconds=%.3f",
+                                   bucket, saved, failed, elapsed)
+            except Exception as error:  # noqa: BLE001 - 遥测异常不应终止后台采样。
+                logger.warning("节点历史采样失败 bucket=%s type=%s seconds=%.3f",
+                               bucket, type(error).__name__, clock.time() - started)
             day = cleanup_day(stamp)
-            # 每个进程每天至多尝试一次；失败不记入 attempted_day，下一分钟仍可接管。
             if day != attempted_day:
-                result = await cleanup_expired(repo, reference=stamp)
-                if result["completed"]:
-                    attempted_day = day
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:  # noqa: BLE001 - 单次遥测存档不能终止平台后台任务。
-            logger.warning("节点历史采样失败 type=%s", type(error).__name__)
-        await asyncio.sleep(BUCKET_SECONDS)
+                try:
+                    async with asyncio.timeout(HISTORY_CLEANUP_SECONDS):
+                        result = await cleanup_expired(repo, reference=stamp)
+                    if result["completed"]:
+                        attempted_day = day
+                except Exception as error:  # noqa: BLE001 - 清理故障不应终止后台采样。
+                    logger.warning("节点历史清理失败 day=%s type=%s", day, type(error).__name__)
+        current = now()
+        next_bucket = _bucket(current) + timedelta(seconds=BUCKET_SECONDS)
+        if previous_bucket is not None and _bucket(current) > previous_bucket:
+            # 上轮工作已跨分界，立即采当前真实分钟。
+            await asyncio.sleep(0)
+        else:
+            await asyncio.sleep((next_bucket - current).total_seconds())
 
 
 def aggregate_pipeline(node_id: str, start, end) -> list[dict[str, Any]]:

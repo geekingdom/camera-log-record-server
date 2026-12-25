@@ -189,7 +189,7 @@ erDiagram
     nodes ||--o{ worker_restart_requests : "受控重启"
 ```
 
-历史归档与清理要核对活动运行、端点锁、未结算命令、幂等映射和定时预算引用。[运行归档](../backend/camera_logs/common/run_archive_chunks.py)按批处理命令与预算，[过期记录清理](../backend/camera_logs/common/record_purge.py)使用书签推进候选。节点趋势仅查询近七天，按日分批回收过期分钟桶。日志原文、导出制品、业务记录与服务日志有各自的保留规则，见[数据库和文件保留](database-retention.md)。
+历史归档与清理要核对活动运行、端点锁、未结算命令、幂等映射和定时预算引用。[运行归档](../backend/camera_logs/common/run_archive_chunks.py)按批处理命令与预算，[过期记录清理](../backend/camera_logs/common/record_purge.py)使用书签推进候选。节点趋势仅查询近七天。API 以分钟边界安排采样，单节点写入可在有限时限内重试同份快照，缺失分钟保留空缺。过期分钟桶按日分批回收。日志原文、导出制品、业务记录与服务日志有各自的保留规则，见[数据库和文件保留](database-retention.md)。
 
 ## 5 对外接口详细设计
 
@@ -393,7 +393,7 @@ flowchart TD
     Q -->|结果未知| U
 ```
 
-[reserve_scheduled](../backend/camera_logs/commands/reservation.py)在事务外生成执行 ID，事务内声明当前会话，按 `scheduledBudgetRunId:commandId` 累计 `budgets.attempts`。历史任务缺少预算标识时回退到 `runId`。执行记录保留当前物理运行、会话、命令快照及 `attempt`。例如第 37 次已经预留，部署接管后下一次为 38，实际执行记录的运行 ID 可以改变。人工停止后重新启动进入新预算周期。结果未知时不回退次数，不整批重发。
+[reserve_scheduled](../backend/camera_logs/commands/reservation.py)在事务外生成执行 ID，事务内声明当前会话，按 `scheduledBudgetRunId:commandId` 累计 `budgets.attempts`。历史任务缺少预算标识时回退到 `runId`。执行记录保留当前物理运行、会话、命令快照及 `attempt`。例如第 37 次已经预留，部署接管后下一次为 38，实际执行记录的运行 ID 可以改变。人工停止后重新启动进入新预算周期。结果未知时不回退次数，不整批重发。会话关闭前已拒绝入队或仍未派发的命令不预留预算。定时协程异常作为运行结果记录，取得连接关闭和日志收尾确认后仍可写入关闭收据并释放原运行。
 
 ## 8 日志写入、归档和读取
 
@@ -565,11 +565,11 @@ sequenceDiagram
 
 [装配入口](../backend/camera_logs/collection/runtime_monitors.py)在异步查询前后核验当前采集器。Coredump 开关回调从 `attach_coredump_monitor` 经 `Collector.start_coredump_monitor` 传至[挂载监控](../backend/camera_logs/collection/coredump_monitor.py)。来源或装配失败时默认等待 5 秒后重试，不能引发主采集重连或阻止另一种监控启动。
 
-首次需要挂载且不存在已登记目标时，调度要求节点具有 NFS 能力。A 上挂载后任务切换到 B，B 可以复核并沿用已登记目标，A 继续负责扫描原目录。还有合格任务时优先移交，最后一个合格任务退出时通过原连接尽力清理。设备离线时保留清理失败信息。设备 HTTP 异常本身不能证明采集连接已断开。
+首次需要挂载且不存在已登记目标时，调度要求节点具有 NFS 能力。A 上挂载后任务切换到 B，B 无本地导出配置时可复核并沿用已登记目标。B 有本地导出配置时，旧租约释放或到期后才可切换为 B 的来源。A 继续负责扫描自己原有的目录。还有合格任务时优先移交，最后一个合格任务退出时通过原连接尽力清理。设备离线时保留清理失败信息。设备 HTTP 异常本身不能证明采集连接已断开。挂载表通过独立起止标记捕获，识别常见 NFS 输出并准确核对来源。配置后最多进行三次只读复核。
 
 ### 10.2 状态聚合
 
-[状态聚合器](../backend/camera_logs/resources/monitor_state.py)同时核对租约负责人、节点在线性、任务代次、运行、会话和采样时间。资源目录不能只根据启用开关显示健康。
+[状态聚合器](../backend/camera_logs/resources/monitor_state.py)同时核对租约负责人、节点在线性、任务代次、运行、会话和采样时间。资源目录以实际采集会话的近期观测显示健康。有有效租约的失败归属其负责人，候选失败原因用于对应的准备阶段。
 
 | 结果 | 判定依据 |
 | --- | --- |

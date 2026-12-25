@@ -16,11 +16,18 @@ from camera_logs.common.resource_monitoring import supports_resource_monitoring
 async def record_coredump_status(repo, task, collector, status, error, logger):
     """记录挂载事件和任务可见状态；记录失败不应中断日志接收或挂载重试。"""
     session_id = collector.session_id
+    stamp = now()
+    failure_signature = (session_id, error)
+    last_failure = getattr(collector, "last_coredump_failure", None)
+    repeated_failure = bool(status == "FAILED" and last_failure and last_failure[0] == failure_signature
+                            and stamp - last_failure[1] < timedelta(minutes=5))
+    if status != "FAILED":
+        collector.last_coredump_failure = None
     mounted_signature = (session_id, status, error)
     if status != "MOUNTED":
         collector.last_coredump_mounted = None
     repeated_mounted = status == "MOUNTED" and mounted_signature == getattr(collector, "last_coredump_mounted", None)
-    if not repeated_mounted:
+    if not repeated_mounted and not repeated_failure:
         try:
             await repo.db.events.insert_one({"type": "COREDUMP_MOUNT", "taskId": task["id"],
                 "runId": task["runId"], "sessionId": session_id,
@@ -31,12 +38,14 @@ async def record_coredump_status(repo, task, collector, status, error, logger):
             # 只有成功发布才允许抑制同会话的下一次正常挂载确认。
             if status == "MOUNTED":
                 collector.last_coredump_mounted = mounted_signature
+            elif status == "FAILED":
+                collector.last_coredump_failure = (failure_signature, stamp)
     try:
         # 重连沿用运行和代次，旧会话迟到的卸载结果只能保留为事件。
         current = {**owner_filter(task), "sessionId": session_id}
         await repo.db.tasks.update_one(current, {"$set": {
             "coredumpMountStatus": status, "coredumpMountError": error,
-            "coredumpMountSessionId": session_id, "coredumpMountRunId": task["runId"], "coredumpCheckedAt": now()}})
+            "coredumpMountSessionId": session_id, "coredumpMountRunId": task["runId"], "coredumpCheckedAt": stamp}})
     except Exception:  # 可选监控状态不能反向中断日志会话。
         logger.exception("coredump 任务状态记录失败 task=%s", task["id"])
 

@@ -28,9 +28,9 @@ def _state(resource, prefix, tasks, online, stamp, candidates, failures):
     """租约只证明控制权，正常还需本次连接的近期成功结果。"""
     core = prefix == "coredump"
     if not resource.get("enableCoredumpMonitor" if core else "enableResourceMonitor"):
-        return "DISABLED"
+        return "DISABLED", None
     if resource.get("deletedAt") or resource["id"] not in candidates:
-        return "WAITING"
+        return "WAITING", None
     lease = prefix + "Lease"
     task = tasks.get(resource.get(lease + "TaskId"))
     if not task or task["resourceId"] != resource["id"] or any(
@@ -38,32 +38,34 @@ def _state(resource, prefix, tasks, online, stamp, candidates, failures):
         for key in ("runId", "generation", "nodeId")
     ):
         # 节点未配置 NFS 或目录准备失败时尚未取得租约。
-        return "FAILED" if core and resource["id"] in failures else "CHECKING"
+        return ("FAILED", failures[resource["id"]]) if core and resource["id"] in failures else ("CHECKING", None)
     if task["nodeId"] not in online:
-        return "STALE"
+        return "STALE", None
     until = _utc(resource.get(lease + "Until"))
     if until <= stamp:
         # 断线释放后仍保留旧租约字段，重连在领取前失败时应展示本次失败。
         failure = failures.get(resource["id"]) if core else None
         if failure and _utc(failure["coredumpCheckedAt"]) >= until:
-            return "FAILED"
-        return "STALE"
+            return "FAILED", failure
+        return "STALE", None
     if not task.get("sessionId"):
-        return "CHECKING"
+        return "CHECKING", None
     if core:
         if task.get("coredumpMountRunId") != task["runId"] or task.get("coredumpMountSessionId") != task["sessionId"]:
-            return "CHECKING"
+            return "CHECKING", None
         checked = _utc(task.get("coredumpCheckedAt"))
         state = {"MOUNTED": "HEALTHY", "FAILED": "FAILED"}.get(task.get("coredumpMountStatus"), "CHECKING")
     else:
         result = resource.get("resourceMonitorResult") or {}
         if result.get("sessionId") != task["sessionId"] or result.get("runId") != task["runId"]:
-            return "CHECKING"
+            return "CHECKING", None
         checked = _utc(result.get("completedAt"))
         state = {"OK": "HEALTHY", "PARTIAL": "PARTIAL"}.get(result.get("status"), "FAILED")
     if checked < _utc(resource.get(prefix + "EnabledAt")):
-        return "CHECKING"
-    return state if stamp - timedelta(seconds=120) <= checked <= stamp else "STALE"
+        return "CHECKING", None
+    if stamp - timedelta(seconds=120) <= checked <= stamp:
+        return state, task
+    return "STALE", None
 
 
 def _coredump_failure_reason(state, task):
@@ -103,12 +105,12 @@ async def resource_monitor_states(db, documents):
             online = {node["id"] async for node in db.nodes.find(nodes, {"id": 1})}
     states = {}
     for row in documents:
-        coredump_state = _state(row, "coredump", tasks, online, stamp, candidates, failure_tasks)
+        coredump_state, coredump_task = _state(row, "coredump", tasks, online, stamp, candidates, failure_tasks)
         states[row["id"]] = {
             "coredumpMonitorState": coredump_state,
             "coredumpMonitorReason": _coredump_failure_reason(
-                coredump_state, failure_tasks.get(row["id"]),
+                coredump_state, coredump_task,
             ),
-            "resourceMonitorState": _state(row, "resourceMonitor", tasks, online, stamp, candidates, failure_tasks),
+            "resourceMonitorState": _state(row, "resourceMonitor", tasks, online, stamp, candidates, failure_tasks)[0],
         }
     return states

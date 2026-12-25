@@ -166,3 +166,19 @@ async def test_preparation_error_after_previous_lease_expired_is_visible():
     result = (await resource_monitor_states(db, [row]))["cam"]
     assert result["coredumpMonitorState"] == "FAILED"
     assert result["coredumpMonitorReason"] == "本机核心转储目录准备失败"
+
+
+async def test_valid_coredump_owner_supplies_failure_reason_even_with_newer_candidate():
+    """有效租约持有者的失败原因不会被其它候选任务覆盖。"""
+    db = AsyncMongoMockClient().db
+    resource, owner, node = _rows()
+    candidate = dict(owner, id="other", nodeId="other-node", coredumpMountStatus="FAILED",
+                     coredumpMountError="本机核心转储目录准备失败")
+    owner.update(coredumpMountStatus="FAILED", coredumpMountError="设备挂载检查超时",
+                 coredumpCheckedAt=owner["coredumpCheckedAt"] - timedelta(seconds=3))
+    await db.tasks.insert_many([owner, candidate])
+    await db.nodes.insert_one(node)
+
+    result = (await resource_monitor_states(db, [resource]))[resource["id"]]
+    assert result["coredumpMonitorState"] == "FAILED"
+    assert result["coredumpMonitorReason"] == "设备挂载检查超时"

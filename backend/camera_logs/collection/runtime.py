@@ -677,6 +677,11 @@ class SessionRuntime:
             await self.collector.stop()
         except PshSwitchError as exc:
             self.error = str(exc)
+        else:
+            # 只有连接和读写收尾成功后，才把命令异常交给运行结果而非隔离路径。
+            failure = getattr(self.collector, "scheduled_failure", None)
+            if failure:
+                self.error = failure
 
     def background_failure(self):
         """读取终结异常用于停止结果，不把正常取消重新抛给监督器。"""

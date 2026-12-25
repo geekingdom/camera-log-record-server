@@ -3,7 +3,6 @@
 import asyncio
 import logging
 
-import pytest
 from camera_logs.collection.collector import Collector
 from test_collector import FakeConnection
 
@@ -28,8 +27,8 @@ async def test_failed_result_callback_closes_session_and_logs_identity(tmp_path,
         assert "定时命令后台执行失败" in caplog.text
         assert "task=task" in caplog.text
         assert "command=periodic" in caplog.text
-        with pytest.raises(ValueError, match="injected invalid"):
-            await collector.stop()
+        await collector.stop()
+        assert collector.scheduled_failure == "定时命令后台执行失败（ValueError）"
     finally:
         await asyncio.gather(collector.stop(), return_exceptions=True)
 
@@ -56,8 +55,8 @@ async def test_unknown_scheduled_enqueue_failure_marks_unknown_and_closes_sessio
         await asyncio.wait_for(collector.wait_closed(), 1)
         assert connection.closed
         assert [update[1] for update in updates] == ["UNKNOWN"]
-        with pytest.raises(ConnectionError, match="outcome unknown"):
-            await collector.stop()
+        await collector.stop()
+        assert collector.scheduled_failure == "定时命令后台执行失败（ConnectionError）"
     finally:
         await asyncio.gather(collector.stop(), return_exceptions=True)
 
@@ -83,8 +82,8 @@ async def test_unreserved_scheduled_write_then_runtime_error_is_unknown_and_clos
         await asyncio.wait_for(collector.wait_closed(), 1)
         assert connection.closed and connection.sent == [b"probe\n"]
         assert [update[1] for update in updates] == ["UNKNOWN"]
-        with pytest.raises(RuntimeError, match="write completed"):
-            await collector.stop()
+        await collector.stop()
+        assert collector.scheduled_failure == "定时命令后台执行失败（RuntimeError）"
     finally:
         await asyncio.gather(collector.stop(), return_exceptions=True)
 
@@ -145,3 +144,78 @@ async def test_unsent_unexpected_enqueue_failure_records_event_and_continues(tmp
         assert len(failures) == 1 and failures[0]["errorType"] == "ValueError"
     finally:
         await collector.stop()
+
+
+async def test_worker_releases_after_uncertain_scheduled_write(tmp_path, mock_reservation_transaction):
+    """设备写入结果未知仍保留审计，完成关闭后 Worker 应能释放原运行。"""
+    from camera_logs.collection.runtime import SessionRuntime
+    from camera_logs.node.cleanup import runtime_counts
+    from camera_logs.node.worker import Worker
+    from test_debug_runtime import repository
+
+    class Device(FakeConnection):
+        async def write(self, data):
+            await super().write(data)
+            raise ConnectionError("injected write failure")
+
+        async def close(self):
+            await super().close()
+            await self._received.put(None)
+
+    repo, task = await repository(tmp_path)
+    task["generation"] = 1
+    task["scheduledCommands"] = [{"id": "periodic", "command": "probe",
+                                 "totalExecutions": 2, "intervalSeconds": .01}]
+    await repo.db.tasks.update_one({"id": task["id"]}, {"$set": task})
+    connection = Device()
+    runtime = SessionRuntime(repo, task, lambda _: connection)
+    worker = Worker(repo)
+    worker.active[task["id"]] = runtime
+    await asyncio.wait_for(runtime.background, 3)
+    await worker.finish_runtime(runtime, "release")
+
+    stored = await repo.get("tasks", task["id"])
+    assert connection.closed and connection.sent == [b"probe\n"]
+    assert stored["nodeId"] is None and stored["status"] == "ERROR"
+    assert stored["closedReceipt"]["sessionId"] == runtime.collector.session_id
+    assert await repo.db.endpoint_locks.count_documents({"taskId": task["id"]}) == 0
+    assert await repo.db.commands.count_documents({"taskId": task["id"], "status": "UNKNOWN"}) == 1
+    assert runtime_counts(worker) == {"activeTasks": 0, "cleanupTasks": 0}
+
+
+async def test_eof_during_scheduled_enqueue_does_not_record_uncertain_write(tmp_path):
+    """原会话关闭后拒绝入队时，没有发送、预算或需要隔离的运行失败。"""
+    closing = asyncio.Event()
+    allow_close = asyncio.Event()
+    attempted = asyncio.Event()
+
+    class Device(FakeConnection):
+        async def close(self):
+            closing.set()
+            await allow_close.wait()
+            await super().close()
+
+    conn, updates, reserves = Device(), [], []
+    collector = Collector({"id": "t", "runId": "r", "storageIdentity": "synthetic",
+        "scheduledCommands": [{"id": "p", "command": "probe", "totalExecutions": 1, "intervalSeconds": .02}]},
+        tmp_path, connection_factory=lambda _: conn, update_execution=lambda *args: updates.append(args),
+        reserve_execution=lambda *args: reserves.append(args))
+    original = collector._enqueue
+
+    async def enqueue(*args, **kwargs):
+        try:
+            return await original(*args, **kwargs)
+        finally:
+            attempted.set()
+
+    collector._enqueue = enqueue
+    await collector.start()
+    try:
+        await conn._received.put(None)
+        await asyncio.wait_for(closing.wait(), 1)
+        await asyncio.wait_for(attempted.wait(), 1)
+    finally:
+        allow_close.set()
+        await asyncio.wait_for(collector.stop(), 2)
+    assert collector.scheduled_failure is None
+    assert conn.sent == updates == reserves == []

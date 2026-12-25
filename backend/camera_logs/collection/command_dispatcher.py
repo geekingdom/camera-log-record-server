@@ -17,11 +17,15 @@ class BudgetExhausted(RuntimeError):
     """定时命令在写入 socket 前被持久化执行预算拒绝。"""
 
 
+class CommandNotDispatched(ConnectionError):
+    """关闭期间拒绝入队，未预留预算或写入设备。"""
+
+
 class CommandChannelBlocked(RuntimeError):
     """PSH 恢复未确认，禁止把普通命令写入可能仍等待口令的设备。"""
 
 
-CommandItem = tuple[int, int, str, str, str | None, float, Callback | None, Callback | None, bool, bool, bytes | None, int, asyncio.Future[Any]]
+CommandItem = tuple[int, int, str, str, str | None, float, Callback | None, Callback | None, bool, bool, bytes | None, bytes | None, int, asyncio.Future[Any]]
 
 
 class CommandCaptureError(ConnectionError):
@@ -31,9 +35,11 @@ class CommandCaptureError(ConnectionError):
 class _Capture:
     """由唯一接收器旁路喂入的单命令响应窗口，不拥有连接也不消费日志字节。"""
 
-    def __init__(self, marker: bytes, maximum: int, after_epoch: int) -> None:
+    def __init__(self, marker: bytes, maximum: int, after_epoch: int, start: bytes | None = None) -> None:
         self.marker, self.maximum, self.after_epoch = marker, maximum, after_epoch
         self.terminator = re.compile(re.escape(marker) + rb"([0-9]{1,3})\r?\n")
+        self.start = re.compile(re.escape(start) + rb"\r?\n") if start else None
+        self.start_limit = len(start) + 2 if start else 0
         self.data = bytearray()
         self.future: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
 
@@ -42,10 +48,19 @@ class _Capture:
         if epoch <= self.after_epoch or self.future.done():
             return
         self.data.extend(data)
-        if len(self.data) > self.maximum + len(self.marker):
+        if self.start is not None:
+            opened = self.start.search(self.data)
+            if not opened:
+                # 等待设备输出开始标记时仅留跨包匹配所需的尾部。
+                del self.data[:-self.start_limit]
+                return
+            del self.data[:opened.end()]
+            self.start = None
+        matched = self.terminator.search(self.data)
+        if (matched and matched.start() > self.maximum
+                or not matched and len(self.data) > self.maximum + len(self.marker) + 5):
             self.future.set_exception(CommandCaptureError("监控命令响应超过限制"))
             return
-        matched = self.terminator.search(self.data)
         if matched:
             if int(matched.group(1)) != 0:
                 self.future.set_exception(CommandCaptureError("监控命令返回非零状态"))
@@ -103,16 +118,16 @@ class CommandDispatcher:
         before_send: Callback | None = None,
         session_guard: Callback | None = None,
         allow_during_shutdown: bool = False, require_safe_channel: bool = False, capture_marker: bytes | None = None,
-        capture_maximum: int = 0,
+        capture_start: bytes | None = None, capture_maximum: int = 0,
     ) -> bytes | None:
         """按优先级和入队序号串行提交命令，失败始终结束本命令等待者。"""
         if not allow_during_shutdown and (not self._accepting() or self._stopping() or self._closed()):
-            raise ConnectionError("connection closed")
+            raise CommandNotDispatched("connection closed")
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._counter += 1
         await self._queue.put((priority, self._counter, command, newline, prompt, timeout_seconds,
                                before_send, session_guard, allow_during_shutdown, require_safe_channel, capture_marker,
-                               capture_maximum, future))
+                               capture_start, capture_maximum, future))
         return await future
 
     def observe_received(self, data: bytes) -> None:
@@ -154,10 +169,16 @@ class CommandDispatcher:
         """用随机结束标识完成一次有限监控响应捕获，读操作仍只发生在 reader。"""
         marker = "__CAMERA_LOGS_METRIC_" + uuid.uuid4().hex + "__"
         wrapped = f'({command}); rc=$?; printf "\\n{marker}:%s\\n" "$rc"'
+        start = None
+        if command == "mount":
+            # 完成读取后一次打印挂载表和边界，读取期间的高流量日志无需进入捕获缓冲。
+            wrapped = (f'(camera_mount="$(mount)"; rc=$?; '
+                       f'printf "\\n{marker}:BEGIN\\n%s\\n{marker}:%s\\n" "$camera_mount" "$rc")')
+            start = ("\n" + marker + ":BEGIN").encode()
         result = await self.enqueue(
             wrapped, newline, priority=3, timeout_seconds=timeout_seconds,
             session_guard=session_guard, capture_marker=("\n" + marker + ":").encode(),
-            capture_maximum=maximum,
+            capture_start=start, capture_maximum=maximum,
         )
         return result if isinstance(result, bytes) else b""
 
@@ -178,7 +199,7 @@ class CommandDispatcher:
         """独占连接写入，重检会话归属与预算后才发送业务字节。"""
         while True:
             (_, _, command, newline, prompt, timeout_seconds, before_send, session_guard,
-             allow_during_shutdown, require_safe_channel, capture_marker, capture_maximum, future) = await self._queue.get()
+             allow_during_shutdown, require_safe_channel, capture_marker, capture_start, capture_maximum, future) = await self._queue.get()
             self.sending_future = future
             prompt_future: asyncio.Future[None] | None = None
             capture: _Capture | None = None
@@ -187,13 +208,13 @@ class CommandDispatcher:
                     continue
                 connection = self._connection()
                 if connection is None or self._closed() or ((not self._accepting() or self._stopping()) and not allow_during_shutdown):
-                    raise ConnectionError("connection closed")
+                    raise CommandNotDispatched("connection closed")
                 if session_guard:
                     await _call(session_guard)
                 if future.cancelled():
                     continue
                 if self._stopping() and not allow_during_shutdown:
-                    raise ConnectionError("connection is stopping")
+                    raise CommandNotDispatched("connection is stopping")
                 if require_safe_channel and not self.can_send_shell_keepalive():
                     # 诊断/恢复命令不能在 PSH 边界自动探测或输入口令。
                     raise CommandChannelBlocked("PSH 命令通道尚未确认，跳过诊断恢复命令")
@@ -210,14 +231,14 @@ class CommandDispatcher:
                     await _call(session_guard)
                 if future.cancelled():
                     continue
-                if self._stopping() and not allow_during_shutdown:
-                    raise ConnectionError("connection is stopping")
+                if not allow_during_shutdown and (self._stopping() or not self._accepting() or self._closed()):
+                    raise CommandNotDispatched("connection is stopping")
                 if before_send and not await _call(before_send):
                     # 进入预算回调前取消不占用；回调已开始的持久预留不退回，但取消后禁写 socket。
                     raise BudgetExhausted("scheduled command budget is exhausted")
                 if future.cancelled():
                     continue
-                if self._stopping() and not allow_during_shutdown:
+                if not allow_during_shutdown and (self._stopping() or not self._accepting() or self._closed()):
                     raise ConnectionError("connection is stopping")
                 if command.strip() == "debug":
                     # 一次 debug、解密和口令输入作为一个队列项，后续命令不能穿插为口令。
@@ -234,7 +255,7 @@ class CommandDispatcher:
                 if capture_marker is not None:
                     if self._capture is not None:
                         raise CommandCaptureError("已有监控响应正在捕获")
-                    capture = self._capture = _Capture(capture_marker, capture_maximum, self._received_epoch)
+                    capture = self._capture = _Capture(capture_marker, capture_maximum, self._received_epoch, capture_start)
                 if command.strip() != "debug":
                     await connection.write((command + newline).encode())
                     await _call(self._on_command_written, command)
@@ -294,7 +315,7 @@ class CommandDispatcher:
             except asyncio.QueueEmpty:
                 return
             if not future.done():
-                future.set_exception(error)
+                future.set_exception(CommandNotDispatched(str(error)))
             self._queue.task_done()
 
     def close_debug(self) -> None:

@@ -16,7 +16,8 @@ async def supervise_scheduled(collector, position, item):
         logger.exception("定时命令后台执行失败 task=%s run=%s session=%s command=%s",
                          collector.task_id, collector.run_id, collector.session_id,
                          item.get("id", f"scheduled-{position}"))
-        collector._terminal_error = error
+        # 记录运行失败；停止仍须独立确认连接关闭和日志落盘。
+        collector.scheduled_failure = f"定时命令后台执行失败（{type(error).__name__}）"
         collector._accepting_commands = False
         try:
             # reader 的正常退出路径负责排空缓冲与归档；这里不能调用 stop 自我等待。

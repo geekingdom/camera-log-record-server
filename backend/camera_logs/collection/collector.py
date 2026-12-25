@@ -21,7 +21,12 @@ from camera_logs.common.write_metrics import WriteLatency
 from camera_logs.logs.storage import HourlyWriter
 
 from . import buffering
-from .command_dispatcher import BudgetExhausted, CommandChannelBlocked, CommandDispatcher
+from .command_dispatcher import (
+    BudgetExhausted,
+    CommandChannelBlocked,
+    CommandDispatcher,
+    CommandNotDispatched,
+)
 from .contracts import AsyncConnection, Callback, LogChunk
 from .contracts import call_callback as _call
 from .line_prefix import LinePrefixer
@@ -99,6 +104,7 @@ class Collector:
         self._command_status: dict[str, str] = {}
         self._prefixer = LinePrefixer()
         self._terminal_error: Exception | None = None
+        self.scheduled_failure: str | None = None
         self._reader_close_error: Exception | None = None
         self._slave_close_error: Exception | None = None
         # 存活判定只观察实际设备字节。时间在读协程取得字节后立刻记录，不能等待
@@ -473,7 +479,8 @@ class Collector:
                 )
                 execution += 1
                 await _call(self._update, command_id, "SENT", detail)
-            except BudgetExhausted:
+            except (BudgetExhausted, CommandNotDispatched):
+                # 关闭拒绝入队时没有预留或发送，原会话按已有关闭流程继续。
                 return
             except CommandChannelBlocked:
                 # 未进入业务发送阶段，不消耗次数；等待完整间隔后重新确认通道。

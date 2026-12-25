@@ -30,11 +30,11 @@ class Device:
     async def write(self, data):
         marker = re.search(rb"(__CAMERA_LOGS_METRIC_[0-9a-f]+__):%s", data)
         cleanup = re.search(rb"(coredump-unmount-[0-9a-f]+)\s+([0-9a-f]+)", data)
-        if marker and data.startswith(b"(mount)"):
+        if marker and data.startswith(b'(camera_mount="$(mount)"'):
             self.commands.append("mount")
             row = (self.source + b" on /core type nfs (rw)" if "gdbcfg" in self.commands
                    else b"rootfs on / type rootfs (rw)")
-            await self.queue.put(b"normal-device-log\n" + row + b"\n" + marker[1] + b":0\n")
+            await self.queue.put(b"normal-device-log\n" + marker[1] + b":BEGIN\n" + row + b"\n" + marker[1] + b":0\n")
         elif data.startswith(b"gdbcfg ") and b"--nfsmount=" + self.source + b" " in data:
             self.commands.append("gdbcfg")
         elif cleanup:

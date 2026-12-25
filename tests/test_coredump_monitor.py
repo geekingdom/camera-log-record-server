@@ -201,3 +201,42 @@ async def test_changed_source_while_mount_queued_rejects_old_command_and_adopts_
     assert statuses == [("FAILED", "采集会话或挂载租约已变更"), ("MOUNTED", None)]
     assert sent == ["debug", "mount", "mount"]
     assert cleanup._target == new
+
+
+@pytest.mark.parametrize("row", [
+    b"192.0.2.1:/export/device/ on /core type nfs (rw)",
+    b"192.0.2.1:/export/device /core nfs4 rw 0 0",
+    b"192.0.2.1:/export/device on /core type nfs4.1 (rw)",
+])
+def test_mount_table_variants_preserve_exact_export_identity(row):
+    from camera_logs.collection.coredump_monitor import mounted
+
+    assert mounted(row, "192.0.2.1:/export/device")
+    assert not mounted(row, "192.0.2.1:/export/dev")
+    assert not mounted(row, "192.0.2.2:/export/device")
+
+
+def test_mount_ipv6_text_representation_preserves_address():
+    from camera_logs.collection.coredump_monitor import mounted
+
+    row = b"2001:0db8::1:/export on /core type nfs4 (rw)"
+    assert mounted(row, "[2001:db8::1]:/export")
+    assert not mounted(row, "[2001:db8::2]:/export")
+
+
+async def test_delayed_mount_confirmation_does_not_repeat_configuration():
+    rows = iter([ABSENT, ABSENT, PRESENT])
+    commands = []
+
+    async def send(command, **kwargs):
+        commands.append(command.split()[0])
+        if command == "mount":
+            return next(rows)
+
+    async def report(status, error):
+        assert (status, error) == ("MOUNTED", None)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await monitor_mount(send, report, "10.0.0.1:/srv/core/10.0.0.34", interval=0)
+    assert commands == ["debug", "mount", "gdbcfg", "mount", "mount"]

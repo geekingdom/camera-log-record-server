@@ -235,3 +235,66 @@ def test_history_does_not_republish_expired_cpu_sample_on_fresh_heartbeat():
     item = snapshot({"id": "node-a", "heartbeat": stamp,
                      "telemetryAgeSeconds": 90, "telemetry": {"sampledAt": stamp, "cpuPercent": 77}}, stamp)
     assert item["online"] is True and item["cpuPercent"] is None
+
+
+async def test_history_loop_aligns_minute_boundary_without_fabricating_buckets(monkeypatch, caplog):
+    """采样靠近分钟末尾时在下一分钟继续，真正错过的分钟保持空缺。"""
+    import asyncio
+
+    from camera_logs.node import history
+
+    stamp = datetime(2026, 12, 7, 9, 40, 59, 800000, tzinfo=UTC)
+    samples = []
+
+    async def sample(repo, *, reference):
+        nonlocal stamp
+        samples.append(reference)
+        if len(samples) == 3:
+            raise asyncio.CancelledError
+        stamp += (timedelta(milliseconds=300) if len(samples) == 1 else timedelta(seconds=65))
+        return 2, 0
+
+    async def sleep(seconds):
+        nonlocal stamp
+        stamp += timedelta(seconds=seconds)
+
+    async def cleanup(*args, **kwargs):
+        return {"completed": True}
+
+    monkeypatch.setattr(history, "now", lambda: stamp)
+    monkeypatch.setattr(history, "sample_once", sample)
+    monkeypatch.setattr(history, "cleanup_expired", cleanup)
+    monkeypatch.setattr(history.asyncio, "sleep", sleep)
+    try:
+        await history.history_loop(None)
+    except asyncio.CancelledError:
+        pass
+    assert [value.minute for value in samples] == [40, 41, 42]
+    assert samples[1].second == 0 and samples[1].microsecond == 100000
+    assert samples[2].second == 5
+    assert "跳过分钟" not in caplog.text
+
+
+async def test_history_write_timeout_retries_actual_snapshot_and_saves_other_node(monkeypatch):
+    """数据库单条超时仅有限重试，其他节点写入保持原分钟。"""
+    import asyncio
+
+    from camera_logs.node import history
+
+    stamp = datetime(2026, 12, 7, 9, 41, 0, tzinfo=UTC)
+    writes = []
+
+    async def nodes(_query):
+        for identifier in ("slow", "healthy"):
+            yield {"id": identifier}
+
+    async def write(query, update, *, upsert):
+        writes.append((query, update, upsert))
+        if query["nodeId"] == "slow":
+            await asyncio.Event().wait()
+
+    db = SimpleNamespace(nodes=SimpleNamespace(find=nodes), node_runtime_history=SimpleNamespace(update_one=write))
+    monkeypatch.setattr(history, "HISTORY_WRITE_SECONDS", .01)
+    assert await history.sample_once(SimpleNamespace(db=db), reference=stamp) == (1, 1)
+    assert writes[0] == writes[1]
+    assert writes[-1][0] == {"nodeId": "healthy", "bucket": stamp}

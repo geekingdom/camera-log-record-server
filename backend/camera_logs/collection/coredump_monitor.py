@@ -39,21 +39,42 @@ class CoredumpDirectoryPrepareFailed(RuntimeError):
     """本节点导出目录无法安全创建或检查。"""
 
 
+def _source_identity(source: bytes) -> tuple[bytes, bytes]:
+    """归一化 IP 的等价表示及目录末尾分隔符，保留服务器和目录边界。"""
+    host, separator, path = source.partition(b":/")
+    if not separator:
+        return source, b""
+    try:
+        host = ip_address(host.decode("ascii").removeprefix("[").removesuffix("]")).compressed.encode()
+    except (UnicodeError, ValueError):
+        pass
+    return host, b"/" + path.rstrip(b"/")
+
+
 def mounted(output: bytes, target: str) -> bool:
-    """仅接受设备实际输出的完整 NFS 行，忽略命令回显、相似目录与其它文件系统。"""
-    pattern = re.compile(rb"^" + re.escape(target.encode()) + rb"[ \t]+on[ \t]+.+? type nfs4?(?:[ \t(]|$)")
-    lines = [line.strip() for line in output.splitlines()]
-    # 部分固件会回显 ``mount <source> on ... type nfs``。其文本形状恰似
-    # 挂载表，但首词是命令而非远端来源；把它当作表会导致错误地重配设备。
-    lines = [line for line in lines if not re.match(rb"^(?:mount|gdbcfg)\b", line)]
-    if not any(re.match(rb"^\S+\s+on\s+.+? type \S+", line) for line in lines):
-        # 输出为空或固件格式不支持时，不能推断挂载缺失后反复配置设备。
+    """兼容 mount 和 mounts 表，无法识别时禁止主动配置设备。"""
+    target_identity = _source_identity(target.encode())
+    found_table = False
+    for line in output.splitlines():
+        line = line.strip()
+        if re.match(rb"^(?:mount|gdbcfg|echo|printf)\b", line):
+            continue
+        row = re.fullmatch(rb"(\S+)\s+on\s+(/.+?|/)\s+type\s+(\S+)(?:\s+.*)?", line)
+        if row is None:
+            row = re.fullmatch(rb"(\S+)\s+(/\S*)\s+(\S+)\s+\S+\s+\d+\s+\d+", line)
+        if row is None:
+            continue
+        found_table = True
+        source, _, filesystem = row.groups()
+        if re.fullmatch(rb"nfs(?:4(?:\.[0-9]+)?)?", filesystem) and _source_identity(source) == target_identity:
+            return True
+    if not found_table:
         raise MountTableUnavailable
-    return any(pattern.match(line) for line in lines)
+    return False
 
 
 async def monitor_mount(send, report, target, *, interval: float = 60, guard=None, cleanup=None,
-                        wait_after_false: bool = False, ash_ready=None):
+                        wait_after_false: bool = False, ash_ready=None, task_id=None):
     """每次接管先读取挂载表，缺失才配置并复核。租约和设备错误只影响监控。"""
     if not callable(target):
         target = lambda value=target: value
@@ -61,6 +82,8 @@ async def monitor_mount(send, report, target, *, interval: float = 60, guard=Non
     debug_attempted = False
     ready = False
     failures = 0
+    last_failure = None
+    last_logged = float("-inf")
 
     source = None
 
@@ -75,6 +98,7 @@ async def monitor_mount(send, report, target, *, interval: float = 60, guard=Non
         raise CoredumpMonitorLost
 
     while True:
+        stage = "lease"
         try:
             if debug_attempted and not ready and ash_ready and not ash_ready():
                 # 不续租一个无法进入 ASH 的会话，允许同资源其它采集连接接管。
@@ -93,6 +117,7 @@ async def monitor_mount(send, report, target, *, interval: float = 60, guard=Non
             source = target()
             if cleanup is not None:
                 cleanup.reopen(source)
+            stage = "shell"
             if not ready:
                 if debug_attempted:
                     # 不自动重复提交口令。人工或其它受控流程成功切换 ASH 后继续检查。
@@ -109,6 +134,7 @@ async def monitor_mount(send, report, target, *, interval: float = 60, guard=Non
                         debug_attempted = True
                         raise
                 ready = True
+            stage = "inspect"
             present = mounted(await send("mount", session_guard=send_guard), source)
             if cleanup is not None:
                 # 接管断线遗留的有效挂载也需在停止时按租约清理。
@@ -118,14 +144,32 @@ async def monitor_mount(send, report, target, *, interval: float = 60, guard=Non
                 if confirmed:
                     await report("REMOUNTING", None)
                 confirmed = False
+                stage = "configure"
                 await send(f"gdbcfg --password=hiklinux --nfsmount={source} --open=1", session_guard=send_guard)
-                if not mounted(await send("mount", session_guard=send_guard), source):
+                stage = "verify"
+                # 设备可能异步应用配置。短间隔内只读复核，发送时仍需核验租约。
+                for delay in (0, 1, 2):
+                    if delay:
+                        await asyncio.sleep(min(delay, interval))
+                    if mounted(await send("mount", session_guard=send_guard), source):
+                        break
+                else:
                     raise MountNotConfirmed
             await report("MOUNTED", None)
             confirmed = True
             failures = 0
+            if task_id and last_failure is not None:
+                logger.info("Coredump 挂载检查恢复 task=%s", task_id)
+            last_failure = None
         except Exception as error:  # noqa: BLE001 - 不记录可能包含设备口令的异常正文。
-            await report("FAILED", public_coredump_failure_reason(error))
+            reason = public_coredump_failure_reason(error)
+            signature = (stage, reason)
+            current = asyncio.get_running_loop().time()
+            if task_id and (signature != last_failure or current - last_logged >= 60):
+                logger.warning("Coredump 挂载检查失败 task=%s stage=%s reason=%s", task_id, stage, reason)
+                last_logged = current
+            last_failure = signature
+            await report("FAILED", reason)
             if debug_attempted and not ready and ash_ready is None:
                 return
             failures = min(6, failures + 1)
@@ -180,7 +224,7 @@ async def run_monitor(collector, server: str, root: str, report, *, guard=None, 
 
     await monitor_mount(send, report, lambda: collector._coredump_target, guard=guard, cleanup=cleanup,
                         wait_after_false=wait_after_false, interval=interval,
-                        ash_ready=lambda: collector._commands.ash_ready())
+                        ash_ready=lambda: collector._commands.ash_ready(), task_id=collector.task_id)
 
 
 def start_monitor(collector, server: str, root: str, report, *, guard=None, cleanup_guard=None,
